@@ -10,7 +10,7 @@ use soroban_sdk::{contracttype, Address, Symbol};
 /// exclusively through `RoleKey::Admin` in `AdminControl` (access/admin.rs).
 /// Using a single key for the admin eliminates the aliasing risk where
 /// `StorageKey::Admin` and `RoleKey::Admin` serialized to the same bytes by
-/// coincidence â€” any future enum reordering or rename would have silently
+/// coincidence - any future enum reordering or rename would have silently
 /// broken every admin check.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]

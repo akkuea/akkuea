@@ -63,32 +63,6 @@ fn u64_to_string(env: &Env, mut val: u64) -> String {
     String::from_str(env, core::str::from_utf8(slice).unwrap())
 }
 
-// ───────────────────────────────────────────────
-// Internal Lending Helpers
-// ───────────────────────────────────────────────
-
-fn get_lending_admin(env: &Env) -> Address {
-    env.storage()
-        .instance()
-        .get(&LendingKey::Admin)
-        .expect("admin not set")
-}
-
-fn set_lending_admin(env: &Env, admin: &Address) {
-    env.storage().instance().set(&LendingKey::Admin, admin);
-    env.storage()
-        .instance()
-        .extend_ttl(lending_bump::INSTANCE_BUMP, lending_bump::INSTANCE_BUMP);
-}
-
-fn require_admin(env: &Env, caller: &Address) {
-    caller.require_auth();
-    let admin = get_lending_admin(env);
-    if *caller != admin {
-        panic!("only admin");
-    }
-}
-
 /// Accrue interest for a pool – updates the global interest index, reserves,
 /// and last-accrual timestamp. Safe to call multiple times in the same ledger.
 fn accrue_interest_internal(env: &Env, pool_id: &String) -> Result<(), ContractError> {
@@ -183,11 +157,8 @@ pub struct PropertyTokenContract;
 impl PropertyTokenContract {
     // ─── Constructor ───────────────────────────
     pub fn __constructor(env: Env, admin: Address) {
-        set_lending_admin(&env, &admin);
-        // Initialize AdminControl only if not already set (idempotent for test harness).
-        if !AdminControl::is_initialized(&env) {
-            AdminControl::initialize(&env, &admin).unwrap_or_else(|e| panic_with_error!(&env, e));
-        }
+        AdminControl::initialize(&env, &admin)
+            .unwrap_or_else(|e| panic_with_error!(&env, e));
     }
 
     // ─── Share Management (Admin) ──────────────
@@ -248,6 +219,12 @@ impl PropertyTokenContract {
         PropertyEvents::share_transfer(&env, prop_str, from, to, amount as i128);
     }
 
+    /// Set the spender's allowance to `amount`.
+    ///
+    /// **Overwrite race**: this overwrites any existing allowance in a single
+    /// transaction. A spender can observe and use the old allowance before the
+    /// new one lands. Use `increase_allowance` or `decrease_allowance` instead
+    /// when adjusting an existing allowance.
     pub fn approve(env: Env, owner: Address, spender: Address, property_id: u64, amount: u64) {
         owner.require_auth();
         set_allowance(&env, property_id, &owner, &spender, amount);
@@ -416,7 +393,8 @@ impl PropertyTokenContract {
         close_factor: i128,
         reserve_factor: u32,
     ) {
-        require_admin(&env, &admin);
+        admin.require_auth();
+        AdminControl::require_admin(&env, &admin).unwrap_or_else(|e| panic_with_error!(&env, e));
         PauseControl::require_not_paused(&env).unwrap_or_else(|e| panic_with_error!(&env, e));
         if PoolStorage::exists(&env, &pool_id) {
             panic!("pool already exists");
@@ -972,7 +950,8 @@ impl PropertyTokenContract {
     /// * `new_close_factor` – New close factor in PRECISION units (e.g., 50% = 500_000_000_000_000_000).
     /// * `caller`           – Must be the contract admin.
     pub fn set_close_factor(env: Env, caller: Address, pool_id: String, new_close_factor: i128) {
-        require_admin(&env, &caller);
+        caller.require_auth();
+        AdminControl::require_admin(&env, &caller).unwrap_or_else(|e| panic_with_error!(&env, e));
         if new_close_factor <= 0 || new_close_factor > PRECISION {
             panic!("close factor must be between 0 and 1.0 (PRECISION)");
         }
@@ -1004,7 +983,8 @@ impl PropertyTokenContract {
         to: Address,
         amount: i128,
     ) -> Result<(), ContractError> {
-        require_admin(&env, &caller);
+        caller.require_auth();
+        AdminControl::require_admin(&env, &caller).unwrap_or_else(|e| panic_with_error!(&env, e));
         if amount <= 0 {
             panic!("amount must be positive");
         }
@@ -1052,7 +1032,7 @@ impl PropertyTokenContract {
         caller.require_auth();
         AdminControl::require_admin(&env, &caller).unwrap_or_else(|e| panic_with_error!(&env, e));
         if min_price < 0 {
-            panic!("min_price must be non-negative");
+            panic_with_error!(&env, ContractError::InvalidPrice);
         }
         if max_age > 0 {
             PriceOracle::set_max_age(&env, max_age);
@@ -1220,7 +1200,8 @@ impl PropertyTokenContract {
     /// `new_admin` address.
     pub fn transfer_admin_accept(env: Env, new_admin: Address) {
         new_admin.require_auth();
-        let old_admin = AdminControl::get_admin(&env).expect("admin not set");
+        let old_admin = AdminControl::get_admin(&env)
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::NotInitialized));
         AdminControl::transfer_admin_accept(&env, &new_admin)
             .unwrap_or_else(|e| panic_with_error!(&env, e));
         PropertyEvents::admin_transfer_completed(&env, old_admin, new_admin);

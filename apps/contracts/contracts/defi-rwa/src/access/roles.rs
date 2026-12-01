@@ -1,4 +1,6 @@
-use soroban_sdk::{contracttype, Address, Env, Vec};
+use soroban_sdk::{contracttype, Address, Env};
+
+use crate::storage::shares::shares_bump;
 
 // Minimum seconds that must elapse between scheduling and executing recovery
 pub const TIMELOCK_DURATION: u64 = 86_400; // 24 hours
@@ -33,15 +35,9 @@ pub struct PendingRecoveryData {
 pub enum RoleKey {
     Admin,
     Paused,
-    /// Per-member role flag: stored in instance storage.
+    /// Per-member role flag: stored in persistent storage (#1411).
     /// Presence (= true) means the address holds the role.
     HasRole(Address, Role),
-    /// DEPRECATED: previously held a Vec<Address> of all members for a role.
-    /// Replaced by per-member HasRole keys to avoid a growing Vec in instance
-    /// storage that was scanned linearly on every grant/revoke and loaded on
-    /// every contract invocation. Kept as a variant so existing storage slots
-    /// can be cleaned up during migration, but no new writes use it (#1411).
-    RoleMembers(Role),
     PendingAdmin,
     PendingRecovery,
 }
@@ -50,37 +46,29 @@ pub struct RoleStorage;
 
 impl RoleStorage {
     /// Check whether `address` holds `role`.
-    /// Uses a per-member persistent key â€” O(1) on every call.
+    /// Uses a per-member persistent key - O(1) on every call.
     pub fn has_role(env: &Env, address: &Address, role: &Role) -> bool {
         let key = RoleKey::HasRole(address.clone(), role.clone());
-        env.storage().instance().get(&key).unwrap_or(false)
+        env.storage().persistent().get(&key).unwrap_or(false)
     }
 
     /// Grant `role` to `address`.
     ///
-    /// Writes only the per-member flag key (#1411).  The deprecated
-    /// `RoleMembers` Vec is no longer updated, so instance storage size stays
-    /// constant regardless of how many members hold a given role.
+    /// Writes the per-member flag to persistent storage and extends its TTL
+    /// so the role does not expire while the holder is active (#1411).
     pub fn grant_role(env: &Env, address: &Address, role: &Role) {
         let key = RoleKey::HasRole(address.clone(), role.clone());
-        env.storage().instance().set(&key, &true);
+        env.storage().persistent().set(&key, &true);
+        env.storage().persistent().extend_ttl(
+            &key,
+            shares_bump::PERSISTENT_THRESHOLD,
+            shares_bump::PERSISTENT_BUMP,
+        );
     }
 
     /// Revoke `role` from `address`.
     pub fn revoke_role(env: &Env, address: &Address, role: &Role) {
         let key = RoleKey::HasRole(address.clone(), role.clone());
-        env.storage().instance().remove(&key);
-    }
-
-    /// List all members of `role`.
-    ///
-    /// Reads from the deprecated `RoleMembers` Vec for backward compatibility
-    /// with any existing data. New code should not rely on this being complete
-    /// because `grant_role` no longer writes to it. This function is preserved
-    /// so off-chain tooling that reads the member list still compiles; a
-    /// follow-up migration can delete the old entries and remove this method.
-    pub fn get_role_members(env: &Env, role: &Role) -> Vec<Address> {
-        let key = RoleKey::RoleMembers(role.clone());
-        env.storage().instance().get(&key).unwrap_or(Vec::new(env))
+        env.storage().persistent().remove(&key);
     }
 }

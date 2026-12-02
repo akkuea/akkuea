@@ -32,16 +32,19 @@ pub enum DataKey {
     /// costs no additional footprint entry and lets `execute_distribution`
     /// prove it never spends another holder's reserved funds.
     TotalWithheld,
+    /// Sum of unreleased rounding dust accumulated from integer division across
+    /// distribution cycles. Instance storage, so reading or updating it adds
+    /// no additional ledger footprint entries.
+    TotalDust,
     PendingAdmin,
+    PendingOperator,
+    PendingAlly,
+    PendingPlatformFeeRecipient,
 }
 
 pub struct Storage;
 
 impl Storage {
-    pub fn is_initialized(env: &Env) -> bool {
-        env.storage().instance().has(&DataKey::Admin)
-    }
-
     pub fn set_address(env: &Env, key: &DataKey, address: &Address) {
         env.storage().instance().set(key, address);
     }
@@ -164,6 +167,35 @@ impl Storage {
             .set(&DataKey::TotalWithheld, &amount);
     }
 
+    /// Sum of unreleased rounding dust across all distribution cycles.
+    pub fn total_dust(env: &Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::TotalDust)
+            .unwrap_or(0)
+    }
+
+    pub fn set_total_dust(env: &Env, amount: i128) {
+        env.storage().instance().set(&DataKey::TotalDust, &amount);
+    }
+
+    /// Adds a cycle's rounding dust to the accumulated running total.
+    pub fn add_dust(env: &Env, amount: i128) {
+        let updated = Self::total_dust(env)
+            .checked_add(amount)
+            .unwrap_or_else(|| panic_with_error!(env, PayoutError::ArithmeticOverflow));
+        Self::set_total_dust(env, updated);
+    }
+
+    /// Deducts released dust from the accumulated running total.
+    pub fn sub_dust(env: &Env, amount: i128) {
+        let current = Self::total_dust(env);
+        let updated = current
+            .checked_sub(amount)
+            .unwrap_or_else(|| panic_with_error!(env, PayoutError::ArithmeticOverflow));
+        Self::set_total_dust(env, updated);
+    }
+
     /// The address named by the current admin as the next admin, if a
     /// transfer is in progress. Cleared on accept or cancel.
     pub fn pending_admin(env: &Env) -> Option<Address> {
@@ -178,5 +210,49 @@ impl Storage {
 
     pub fn clear_pending_admin(env: &Env) {
         env.storage().instance().remove(&DataKey::PendingAdmin);
+    }
+
+    pub fn pending_operator(env: &Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingOperator)
+    }
+
+    pub fn set_pending_operator(env: &Env, pending: &Address) {
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingOperator, pending);
+    }
+
+    pub fn clear_pending_operator(env: &Env) {
+        env.storage().instance().remove(&DataKey::PendingOperator);
+    }
+
+    pub fn pending_ally(env: &Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAlly)
+    }
+
+    pub fn set_pending_ally(env: &Env, pending: &Address) {
+        env.storage().instance().set(&DataKey::PendingAlly, pending);
+    }
+
+    pub fn clear_pending_ally(env: &Env) {
+        env.storage().instance().remove(&DataKey::PendingAlly);
+    }
+
+    pub fn pending_platform_fee_recipient(env: &Env) -> Option<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::PendingPlatformFeeRecipient)
+    }
+
+    pub fn set_pending_platform_fee_recipient(env: &Env, pending: &Address) {
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingPlatformFeeRecipient, pending);
+    }
+
+    pub fn clear_pending_platform_fee_recipient(env: &Env) {
+        env.storage()
+            .instance()
+            .remove(&DataKey::PendingPlatformFeeRecipient);
     }
 }

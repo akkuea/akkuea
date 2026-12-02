@@ -12,6 +12,10 @@ on:
       - 'apps/contracts/**'
       - '.github/workflows/contracts-ci.yml'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -116,8 +120,10 @@ jobs:
           # (js-sys, spin, wasm-bindgen) notices remain informational warnings
           # until the separate dependency-upgrade issue lands. RUSTSEC-2026-0387
           # is ignored to match the documented host-only transitive exception in
-          # apps/contracts/deny.toml.
-          cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0387
+          # apps/contracts/deny.toml. RUSTSEC-2026-0620 (curve25519-dalek AVX-512
+          # backend) is ignored for the same reason: host and test builds only,
+          # AVX-512 backend never enabled, no patched 4.x release (see deny.toml).
+          cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
 
       - name: Run cargo deny
         shell: bash

@@ -68,7 +68,10 @@ export function Navbar() {
     { name: t("lending"), href: "/lending", icon: Landmark },
   ];
 
-  const pilotIconMap: Record<string, React.ComponentType<{ className?: string }>> = {
+  const pilotIconMap: Record<
+    string,
+    React.ComponentType<{ className?: string }>
+  > = {
     pilotInvestor: HandCoins,
     pilotOnboarding: Rocket,
     pilotAlly: UserCheck,

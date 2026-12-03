@@ -74,8 +74,15 @@ describe("isNavItemActive", () => {
   });
 
   it("returns true for a child route", () => {
-    expect(isNavItemActive("/pilot/review/whitelist", "/pilot/review/whitelist")).toBe(true);
-    expect(isNavItemActive("/pilot/review/whitelist/details", "/pilot/review/whitelist")).toBe(true);
+    expect(
+      isNavItemActive("/pilot/review/whitelist", "/pilot/review/whitelist"),
+    ).toBe(true);
+    expect(
+      isNavItemActive(
+        "/pilot/review/whitelist/details",
+        "/pilot/review/whitelist",
+      ),
+    ).toBe(true);
   });
 
   it("returns false for an unrelated route", () => {

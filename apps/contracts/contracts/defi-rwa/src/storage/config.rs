@@ -10,19 +10,10 @@ use super::keys::StorageKey;
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TokenConfig {
-    /// Token symbol (e.g., "PRPT")
     pub symbol: String,
-
-    /// Token name (e.g., "Property Token")
     pub name: String,
-
-    /// Number of decimal places (typically 7 for Soroban)
     pub decimals: u32,
-
-    /// Admin address with special permissions
     pub admin: Address,
-
-    /// Whether the contract is initialized
     pub initialized: bool,
 }
 
@@ -99,20 +90,6 @@ pub fn get_admin(env: &Env) -> Option<Address> {
     TokenConfig::load(env).map(|config| config.admin)
 }
 
-/// Sets the admin address in storage
-///
-/// # Arguments
-/// * `env` - Soroban environment
-/// * `admin` - Admin address
-///
-/// # Storage Optimization
-/// This uses a dedicated storage key for quick admin lookups
-#[allow(dead_code)]
-pub fn set_admin(env: &Env, admin: &Address) {
-    let key = StorageKey::Admin;
-    env.storage().instance().set(&key, admin);
-}
-
 /// Gets the property counter for generating unique IDs
 ///
 /// # Arguments
@@ -133,9 +110,6 @@ pub fn get_property_counter(env: &Env) -> u64 {
 ///
 /// # Returns
 /// * `u64` - Next available property ID
-///
-/// # Storage Optimization
-/// Counter is stored separately for efficient ID generation
 #[allow(dead_code)]
 pub fn increment_property_counter(env: &Env) -> u64 {
     let current = get_property_counter(env);

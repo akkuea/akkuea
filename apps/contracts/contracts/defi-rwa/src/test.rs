@@ -1725,13 +1725,15 @@ fn test_borrow_with_zero_index() {
 }
 
 #[test]
-fn test_repay_partial_releases_pro_rata_collateral() {
+fn test_repay_partial_keeps_collateral_and_raises_health_factor() {
+    use soroban_sdk::testutils::Events as _;
+
     let s = setup_borrow_test();
     let usdc_token = TokenClient::new(&s.env, &s.usdc_address);
     let xlm_token = TokenClient::new(&s.env, &s.xlm_address);
 
     let mut ledger = s.env.ledger().get();
-    ledger.timestamp += SECONDS_PER_YEAR;
+    ledger.timestamp += 600;
     s.env.ledger().set(ledger);
     s.contract_client.accrue_interest(&s.pool_id);
 
@@ -1741,27 +1743,36 @@ fn test_repay_partial_releases_pro_rata_collateral() {
     let current_debt = s.env.as_contract(&s.contract_id, || {
         PositionStorage::calculate_current_debt(&s.env, &debt_before).unwrap()
     });
+    let hf_before = s.contract_client.get_health_factor(&s.borrower, &s.pool_id);
     let repay_amount = current_debt / 2;
-    let expected_collateral_release = (debt_before.collateral_amount * repay_amount) / current_debt;
 
     let repaid_position = s
         .contract_client
         .repay(&s.borrower, &s.pool_id, &repay_amount);
+    let contract_events = s.env.events().all().filter_by_contract(&s.contract_id);
+    assert!(!contract_events.events().is_empty());
 
     assert_eq!(repaid_position.principal, current_debt - repay_amount);
     assert_eq!(
         repaid_position.collateral_amount,
-        debt_before.collateral_amount - expected_collateral_release
+        debt_before.collateral_amount
+    );
+    assert_eq!(xlm_token.balance(&s.borrower), 0);
+    assert_eq!(
+        xlm_token.balance(&s.contract_id),
+        debt_before.collateral_amount
+    );
+    assert_eq!(usdc_token.balance(&s.borrower), 3_000_000_000 - repay_amount);
+    assert_eq!(
+        s.contract_client.get_total_borrows(&s.pool_id),
+        current_debt - repay_amount
     );
 
-    let borrower_xlm_balance = xlm_token.balance(&s.borrower);
-    assert_eq!(borrower_xlm_balance, expected_collateral_release);
-
-    let borrower_usdc_balance = usdc_token.balance(&s.borrower);
-    assert_eq!(borrower_usdc_balance, 3_000_000_000 - repay_amount);
-
-    let total_borrows = s.contract_client.get_total_borrows(&s.pool_id);
-    assert_eq!(total_borrows, current_debt - repay_amount);
+    let hf_after = s.contract_client.get_health_factor(&s.borrower, &s.pool_id);
+    assert!(
+        hf_after > hf_before,
+        "partial repayment must strictly increase health factor (before={hf_before}, after={hf_after})"
+    );
 }
 
 #[test]
@@ -5577,4 +5588,194 @@ fn test_reading_unlisted_property_does_not_create_listing_entries() {
         });
         assert!(!exists, "reading must not create listing key {:?}", key);
     }
+}
+
+#[test]
+#[should_panic(expected = "Position is not underwater")]
+fn test_add_collateral_lifts_underwater_position_above_liquidation() {
+    use soroban_sdk::testutils::Events as _;
+
+    let s = setup_borrow_test();
+    let xlm_token = TokenClient::new(&s.env, &s.xlm_address);
+    let xlm_sac = StellarAssetClient::new(&s.env, &s.xlm_address);
+    let oracle_id = s
+        .env
+        .as_contract(&s.contract_id, || PriceOracle::get_oracle_address(&s.env).unwrap());
+
+    // Drop XLM price from 1.0 to 0.5: collateral 2_000_000_000 * 0.5 * 0.8 / 1_000_000_000 = 0.8 (< 1.0)
+    s.env.as_contract(&oracle_id, || {
+        MockOracleContract::set_price(
+            s.env.clone(),
+            s.xlm_address.clone(),
+            PRECISION / 2,
+            s.env.ledger().timestamp(),
+        );
+    });
+    let hf_underwater = s.contract_client.get_health_factor(&s.borrower, &s.pool_id);
+    assert!(hf_underwater < PRECISION);
+
+    // Top up 1_000_000_000 XLM: collateral 3B * 0.5 * 0.8 / 1B = 1.2 >= 1.0
+    let top_up = 1_000_000_000_i128;
+    xlm_sac.mint(&s.borrower, &top_up);
+    let balance_before = xlm_token.balance(&s.contract_id);
+
+    let updated = s
+        .contract_client
+        .add_collateral(&s.borrower, &s.pool_id, &top_up);
+    let events = s.env.events().all().filter_by_contract(&s.contract_id);
+    assert!(
+        !events.events().is_empty(),
+        "add_collateral must emit CollateralAdded"
+    );
+    assert_eq!(updated.collateral_amount, 3_000_000_000);
+    assert_eq!(xlm_token.balance(&s.contract_id), balance_before + top_up);
+    assert_eq!(xlm_token.balance(&s.borrower), 0);
+
+    let hf_healthy = s.contract_client.get_health_factor(&s.borrower, &s.pool_id);
+    assert!(hf_healthy >= PRECISION);
+
+    let liquidator = Address::generate(&s.env);
+    let usdc_sac = StellarAssetClient::new(&s.env, &s.usdc_address);
+    usdc_sac.mint(&liquidator, &500_000_000);
+    s.contract_client
+        .liquidate(&liquidator, &s.pool_id, &s.borrower, &500_000_000);
+}
+
+#[test]
+fn test_add_collateral_succeeds_while_globally_and_pool_paused() {
+    use soroban_sdk::testutils::Events as _;
+
+    let s = setup_borrow_test();
+    let xlm_token = TokenClient::new(&s.env, &s.xlm_address);
+    let xlm_sac = StellarAssetClient::new(&s.env, &s.xlm_address);
+    let admin = s.env.as_contract(&s.contract_id, || {
+        AdminControl::get_admin(&s.env).unwrap()
+    });
+
+    s.contract_client.emergency_pause(&admin);
+    s.contract_client.pause_pool(&admin, &s.pool_id);
+
+    xlm_sac.mint(&s.borrower, &500_000_000);
+    let pos = s
+        .contract_client
+        .add_collateral(&s.borrower, &s.pool_id, &500_000_000);
+    let events = s.env.events().all().filter_by_contract(&s.contract_id);
+    assert!(!events.events().is_empty());
+
+    assert_eq!(pos.collateral_amount, 2_500_000_000);
+    assert_eq!(xlm_token.balance(&s.contract_id), 2_500_000_000);
+}
+
+#[test]
+fn test_withdraw_collateral_at_min_hf_and_rejects_one_unit_beyond() {
+    use soroban_sdk::testutils::Events as _;
+
+    let s = setup_borrow_test();
+    let xlm_token = TokenClient::new(&s.env, &s.xlm_address);
+    // Initial: debt = 1_000_000_000, collateral = 2_000_000_000, LT = 0.8, prices = 1.0
+    // Required collateral for HF == 1.5: collateral * 0.8 / 1_000_000_000 >= 1.5
+    // => min collateral = 1_875_000_000, so max withdrawable = 125_000_000.
+    let withdrawable = 125_000_000_i128;
+
+    let pos = s
+        .contract_client
+        .withdraw_collateral(&s.borrower, &s.pool_id, &withdrawable);
+    let events = s.env.events().all().filter_by_contract(&s.contract_id);
+    assert!(
+        !events.events().is_empty(),
+        "withdraw_collateral must emit CollateralWithdrawn"
+    );
+    assert_eq!(pos.collateral_amount, 1_875_000_000);
+    assert_eq!(xlm_token.balance(&s.borrower), withdrawable);
+    assert_eq!(xlm_token.balance(&s.contract_id), 1_875_000_000);
+
+    let hf = s.contract_client.get_health_factor(&s.borrower, &s.pool_id);
+    assert_eq!(hf, (15 * PRECISION) / 10);
+
+    // One unit beyond minimum HF must fail with ContractError::HealthFactorTooLow.
+    let beyond = s
+        .contract_client
+        .try_withdraw_collateral(&s.borrower, &s.pool_id, &1);
+    assert!(matches!(beyond, Err(Ok(ContractError::HealthFactorTooLow))));
+    assert_eq!(xlm_token.balance(&s.contract_id), 1_875_000_000);
+}
+
+#[test]
+fn test_withdraw_collateral_rejects_excess_amount_paused_and_stale_price() {
+    let s = setup_borrow_test();
+    let admin = s.env.as_contract(&s.contract_id, || {
+        AdminControl::get_admin(&s.env).unwrap()
+    });
+
+    let excess = s
+        .contract_client
+        .try_withdraw_collateral(&s.borrower, &s.pool_id, &2_000_000_001);
+    assert!(matches!(excess, Err(Ok(ContractError::InsufficientCollateral))));
+
+    s.contract_client.pause_pool(&admin, &s.pool_id);
+    assert!(s
+        .contract_client
+        .try_withdraw_collateral(&s.borrower, &s.pool_id, &10)
+        .is_err());
+    s.contract_client.unpause_pool(&admin, &s.pool_id);
+
+    // Advance beyond default 3600s oracle max_age without refreshing prices
+    let mut ledger = s.env.ledger().get();
+    ledger.timestamp += 4000;
+    s.env.ledger().set(ledger);
+
+    let stale = s
+        .contract_client
+        .try_withdraw_collateral(&s.borrower, &s.pool_id, &10);
+    assert!(matches!(stale, Err(Ok(ContractError::StalePrice))));
+}
+
+#[test]
+#[should_panic]
+fn test_add_collateral_rejects_non_borrower_caller() {
+    use soroban_sdk::IntoVal;
+
+    let s = setup_borrow_test();
+    let attacker = Address::generate(&s.env);
+    s.env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+        address: &attacker,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &s.contract_id,
+            fn_name: "add_collateral",
+            args: soroban_sdk::vec![
+                &s.env,
+                s.borrower.to_val(),
+                s.pool_id.to_val(),
+                100_i128.into_val(&s.env)
+            ],
+            sub_invokes: &[],
+        },
+    }]);
+    s.contract_client
+        .add_collateral(&s.borrower, &s.pool_id, &100);
+}
+
+#[test]
+#[should_panic]
+fn test_withdraw_collateral_rejects_non_borrower_caller() {
+    use soroban_sdk::IntoVal;
+
+    let s = setup_borrow_test();
+    let attacker = Address::generate(&s.env);
+    s.env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+        address: &attacker,
+        invoke: &soroban_sdk::testutils::MockAuthInvoke {
+            contract: &s.contract_id,
+            fn_name: "withdraw_collateral",
+            args: soroban_sdk::vec![
+                &s.env,
+                s.borrower.to_val(),
+                s.pool_id.to_val(),
+                100_i128.into_val(&s.env)
+            ],
+            sub_invokes: &[],
+        },
+    }]);
+    s.contract_client
+        .withdraw_collateral(&s.borrower, &s.pool_id, &100);
 }

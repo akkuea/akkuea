@@ -50,6 +50,16 @@ pub enum ContractError {
     InvestorNotApproved = 32,
     /// A liquidation would repay no debt or seize no collateral
     LiquidationAmountZero = 33,
+    /// Collateral top-up or withdrawal amount must be strictly positive
+    InvalidCollateralAmount = 34,
+    /// Requested withdrawal exceeds position collateral
+    InsufficientCollateral = 35,
+    /// Resulting health factor is below the minimum required threshold
+    HealthFactorTooLow = 36,
+    /// Borrow position does not exist
+    BorrowPositionNotFound = 37,
+    /// Pool does not exist or is inactive
+    PoolNotAvailable = 38,
 }
 
 pub struct AdminControl;

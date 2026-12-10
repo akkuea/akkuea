@@ -5607,12 +5607,12 @@ fn test_reading_unlisted_property_does_not_create_listing_entries() {
 #[test]
 fn test_oracle_deviation_guard_spike_drop_accept_and_gradual_move() {
     let s = setup_borrow_test();
-    let oracle_id = s
-        .env
-        .as_contract(&s.contract_id, || PriceOracle::get_oracle_address(&s.env).unwrap());
-    let admin = s.env.as_contract(&s.contract_id, || {
-        AdminControl::get_admin(&s.env).unwrap()
+    let oracle_id = s.env.as_contract(&s.contract_id, || {
+        PriceOracle::get_oracle_address(&s.env).unwrap()
     });
+    let admin = s
+        .env
+        .as_contract(&s.contract_id, || AdminControl::get_admin(&s.env).unwrap());
     let oracle_client = MockOracleContractClient::new(&s.env, &oracle_id);
     let now = 10_000_u64;
     s.env.ledger().with_mut(|li| li.timestamp = now);
@@ -5643,12 +5643,16 @@ fn test_oracle_deviation_guard_spike_drop_accept_and_gradual_move() {
 
     // 1) Inside 10% limit (+8% -> 1.08) passes in borrow and get_health_factor
     oracle_client.set_price(&s.xlm_address, &((108 * PRECISION) / 100), &now);
-    assert!(s.contract_client.try_get_health_factor(&s.borrower, &s.pool_id).is_ok());
+    assert!(s
+        .contract_client
+        .try_get_health_factor(&s.borrower, &s.pool_id)
+        .is_ok());
 
     // 2) Spike above +10% (+20% -> 1.20) rejected in get_health_factor, borrow, and liquidate
     oracle_client.set_price(&s.xlm_address, &((120 * PRECISION) / 100), &now);
     assert_eq!(
-        s.contract_client.try_get_health_factor(&s.borrower, &s.pool_id),
+        s.contract_client
+            .try_get_health_factor(&s.borrower, &s.pool_id),
         Err(Ok(ContractError::PriceDeviationExceeded))
     );
     let borrow_spike = s.contract_client.try_borrow(
@@ -5658,24 +5662,34 @@ fn test_oracle_deviation_guard_spike_drop_accept_and_gradual_move() {
         &s.xlm_address,
         &200_000_000,
     );
-    assert!(matches!(borrow_spike, Err(Ok(ContractError::PriceDeviationExceeded))));
+    assert!(matches!(
+        borrow_spike,
+        Err(Ok(ContractError::PriceDeviationExceeded))
+    ));
 
     let liquidator = Address::generate(&s.env);
-    let liq_spike = s
-        .contract_client
-        .try_liquidate(&liquidator, &s.pool_id, &s.borrower, &100_000_000);
-    assert!(matches!(liq_spike, Err(Ok(ContractError::PriceDeviationExceeded))));
+    let liq_spike =
+        s.contract_client
+            .try_liquidate(&liquidator, &s.pool_id, &s.borrower, &100_000_000);
+    assert!(matches!(
+        liq_spike,
+        Err(Ok(ContractError::PriceDeviationExceeded))
+    ));
 
     // 3) Drop below -10% (-50% -> 0.50) rejected in borrow & liquidate (no bypass via sudden crash)
     oracle_client.set_price(&s.xlm_address, &(PRECISION / 2), &now);
     assert_eq!(
-        s.contract_client.try_get_health_factor(&s.borrower, &s.pool_id),
+        s.contract_client
+            .try_get_health_factor(&s.borrower, &s.pool_id),
         Err(Ok(ContractError::PriceDeviationExceeded))
     );
-    let liq_drop = s
-        .contract_client
-        .try_liquidate(&liquidator, &s.pool_id, &s.borrower, &100_000_000);
-    assert!(matches!(liq_drop, Err(Ok(ContractError::PriceDeviationExceeded))));
+    let liq_drop =
+        s.contract_client
+            .try_liquidate(&liquidator, &s.pool_id, &s.borrower, &100_000_000);
+    assert!(matches!(
+        liq_drop,
+        Err(Ok(ContractError::PriceDeviationExceeded))
+    ));
 
     // 4) Gradual move across records (1.00 -> 1.08 -> 1.15, median 1.08; latest 1.16 is within 10% of 1.08)
     let mut gradual = soroban_sdk::Vec::new(&s.env);
@@ -5691,14 +5705,19 @@ fn test_oracle_deviation_guard_spike_drop_accept_and_gradual_move() {
     }
     oracle_client.set_prices(&s.xlm_address, &gradual);
     oracle_client.set_price(&s.xlm_address, &((116 * PRECISION) / 100), &now);
-    assert!(s.contract_client.try_get_health_factor(&s.borrower, &s.pool_id).is_ok());
+    assert!(s
+        .contract_client
+        .try_get_health_factor(&s.borrower, &s.pool_id)
+        .is_ok());
 }
 
 #[test]
 fn test_oracle_deviation_history_too_few_and_excludes_stale_records() {
     let t = setup_oracle_test();
     let client = PropertyTokenContractClient::new(&t.env, &t.contract_id);
-    let admin = t.env.as_contract(&t.contract_id, || AdminControl::get_admin(&t.env).unwrap());
+    let admin = t
+        .env
+        .as_contract(&t.contract_id, || AdminControl::get_admin(&t.env).unwrap());
     let now = 20_000_u64;
     t.env.ledger().with_mut(|li| li.timestamp = now);
     let oracle_client = MockOracleContractClient::new(&t.env, &t.oracle_id);
@@ -5716,9 +5735,18 @@ fn test_oracle_deviation_history_too_few_and_excludes_stale_records() {
 
     // Only 1 fresh record + 2 stale records -> fewer than MIN_DEVIATION_RECORDS (2)
     let mut too_few = soroban_sdk::Vec::new(&t.env);
-    too_few.push_back(PriceData { price: PRECISION, timestamp: now - 1000 }); // stale
-    too_few.push_back(PriceData { price: PRECISION, timestamp: now - 500 });  // stale
-    too_few.push_back(PriceData { price: PRECISION, timestamp: now - 60 });   // fresh (only 1!)
+    too_few.push_back(PriceData {
+        price: PRECISION,
+        timestamp: now - 1000,
+    }); // stale
+    too_few.push_back(PriceData {
+        price: PRECISION,
+        timestamp: now - 500,
+    }); // stale
+    too_few.push_back(PriceData {
+        price: PRECISION,
+        timestamp: now - 60,
+    }); // fresh (only 1!)
     oracle_client.set_prices(&t.asset_address, &too_few);
 
     let err = t.env.as_contract(&t.contract_id, || {
@@ -5729,9 +5757,18 @@ fn test_oracle_deviation_history_too_few_and_excludes_stale_records() {
     // Add stale corrupt outlier (1000x) alongside 2 fresh records at PRECISION:
     // stale outlier must be ignored so latest PRECISION passes cleanly.
     let mut mixed = soroban_sdk::Vec::new(&t.env);
-    mixed.push_back(PriceData { price: 1000 * PRECISION, timestamp: now - 900 }); // stale spike ignored
-    mixed.push_back(PriceData { price: PRECISION, timestamp: now - 100 });
-    mixed.push_back(PriceData { price: PRECISION, timestamp: now - 50 });
+    mixed.push_back(PriceData {
+        price: 1000 * PRECISION,
+        timestamp: now - 900,
+    }); // stale spike ignored
+    mixed.push_back(PriceData {
+        price: PRECISION,
+        timestamp: now - 100,
+    });
+    mixed.push_back(PriceData {
+        price: PRECISION,
+        timestamp: now - 50,
+    });
     oracle_client.set_prices(&t.asset_address, &mixed);
 
     let ok = t.env.as_contract(&t.contract_id, || {
@@ -5744,7 +5781,9 @@ fn test_oracle_deviation_history_too_few_and_excludes_stale_records() {
 fn test_oracle_per_asset_bounds_orders_of_magnitude_apart_and_fallback() {
     let t = setup_oracle_test();
     let client = PropertyTokenContractClient::new(&t.env, &t.contract_id);
-    let admin = t.env.as_contract(&t.contract_id, || AdminControl::get_admin(&t.env).unwrap());
+    let admin = t
+        .env
+        .as_contract(&t.contract_id, || AdminControl::get_admin(&t.env).unwrap());
     let now = 5_000_u64;
     t.env.ledger().with_mut(|li| li.timestamp = now);
     let oracle_client = MockOracleContractClient::new(&t.env, &t.oracle_id);
@@ -5779,9 +5818,18 @@ fn test_oracle_per_asset_bounds_orders_of_magnitude_apart_and_fallback() {
     oracle_client.set_price(&unconfigured, &(PRECISION / 2), &now);
 
     t.env.as_contract(&t.contract_id, || {
-        assert_eq!(PriceOracle::try_get_price(&t.env, &btc), Ok(60_000 * PRECISION));
-        assert_eq!(PriceOracle::try_get_price(&t.env, &penny), Ok(PRECISION / 10));
-        assert_eq!(PriceOracle::try_get_price(&t.env, &unconfigured), Ok(PRECISION / 2));
+        assert_eq!(
+            PriceOracle::try_get_price(&t.env, &btc),
+            Ok(60_000 * PRECISION)
+        );
+        assert_eq!(
+            PriceOracle::try_get_price(&t.env, &penny),
+            Ok(PRECISION / 10)
+        );
+        assert_eq!(
+            PriceOracle::try_get_price(&t.env, &unconfigured),
+            Ok(PRECISION / 2)
+        );
 
         // Exceeds BTC ceiling ($200,000) -> PriceAboveCeiling; Penny above $0.50 -> PriceAboveCeiling
         MockOracleContract::set_price(t.env.clone(), btc.clone(), 200_000 * PRECISION, now);
@@ -5800,7 +5848,10 @@ fn test_oracle_per_asset_bounds_orders_of_magnitude_apart_and_fallback() {
             PriceOracle::try_get_price(&t.env, &penny),
             Err(ContractError::PriceBelowFloor)
         );
-        assert_eq!(PriceOracle::try_get_price(&t.env, &unconfigured), Ok(PRECISION / 2));
+        assert_eq!(
+            PriceOracle::try_get_price(&t.env, &unconfigured),
+            Ok(PRECISION / 2)
+        );
     });
 
     oracle_client.set_price(&unconfigured, &(PRECISION / 10), &now);
@@ -5817,17 +5868,20 @@ fn test_oracle_config_zero_resets_max_age_emits_events_and_no_view_writes() {
     use soroban_sdk::testutils::Events as _;
 
     let s = setup_borrow_test();
-    let admin = s.env.as_contract(&s.contract_id, || {
-        AdminControl::get_admin(&s.env).unwrap()
-    });
-    let oracle_id = s
+    let admin = s
         .env
-        .as_contract(&s.contract_id, || PriceOracle::get_oracle_address(&s.env).unwrap());
+        .as_contract(&s.contract_id, || AdminControl::get_admin(&s.env).unwrap());
+    let oracle_id = s.env.as_contract(&s.contract_id, || {
+        PriceOracle::get_oracle_address(&s.env).unwrap()
+    });
 
     // Set non-default max_age, then pass max_age=0 to restore default 3600
     s.contract_client.set_oracle_config(&admin, &120_u64, &0);
     let ev1 = s.env.events().all().filter_by_contract(&s.contract_id);
-    assert!(!ev1.events().is_empty(), "set_oracle_config must emit event");
+    assert!(
+        !ev1.events().is_empty(),
+        "set_oracle_config must emit event"
+    );
     assert_eq!(s.contract_client.get_oracle_config(), (120, 0));
 
     s.contract_client.set_oracle_config(&admin, &0_u64, &0);
@@ -5837,21 +5891,37 @@ fn test_oracle_config_zero_resets_max_age_emits_events_and_no_view_writes() {
     let ev2 = s.env.events().all().filter_by_contract(&s.contract_id);
     assert!(!ev2.events().is_empty(), "set_oracle must emit event");
 
-    s.contract_client
-        .set_asset_oracle_config(&admin, &s.xlm_address, &900, &1, &(100 * PRECISION), &500, &3);
+    s.contract_client.set_asset_oracle_config(
+        &admin,
+        &s.xlm_address,
+        &900,
+        &1,
+        &(100 * PRECISION),
+        &500,
+        &3,
+    );
     let ev3 = s.env.events().all().filter_by_contract(&s.contract_id);
-    assert!(!ev3.events().is_empty(), "set_asset_oracle_config must emit event");
+    assert!(
+        !ev3.events().is_empty(),
+        "set_asset_oracle_config must emit event"
+    );
 
     // Populate history so get_health_factor succeeds and ensure LastOraclePrice stays absent
     let now = s.env.ledger().timestamp();
     let oracle_client = MockOracleContractClient::new(&s.env, &oracle_id);
     let mut history = soroban_sdk::Vec::new(&s.env);
     for ts in [now, now] {
-        history.push_back(PriceData { price: PRECISION, timestamp: ts });
+        history.push_back(PriceData {
+            price: PRECISION,
+            timestamp: ts,
+        });
     }
     oracle_client.set_prices(&s.xlm_address, &history);
 
-    assert!(s.contract_client.try_get_health_factor(&s.borrower, &s.pool_id).is_ok());
+    assert!(s
+        .contract_client
+        .try_get_health_factor(&s.borrower, &s.pool_id)
+        .is_ok());
     s.env.as_contract(&s.contract_id, || {
         assert!(PriceOracle::get_last_oracle_price(&s.env, &s.xlm_address).is_none());
         assert!(PriceOracle::get_last_oracle_price(&s.env, &s.usdc_address).is_none());

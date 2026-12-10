@@ -621,10 +621,5 @@ fn budget_check_borrow_with_deviation_guard() {
         &10_000_000_i128,
     );
     assert_invocation_ok!(res, "borrow_with_deviation_guard");
-    assert_budget(
-        &s.env,
-        "borrow_with_deviation_guard",
-        15_000_000,
-        5_000_000,
-    );
+    assert_budget(&s.env, "borrow_with_deviation_guard", 15_000_000, 5_000_000);
 }

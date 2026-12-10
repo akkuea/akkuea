@@ -74,11 +74,35 @@ impl MockOracleContract {
         let price_data = PriceData { price, timestamp };
         env.storage().persistent().set(&key, &price_data);
     }
+    pub fn set_prices(env: Env, asset: Address, records: soroban_sdk::Vec<PriceData>) {
+        let key = (Symbol::new(&env, "prices"), asset);
+        env.storage().persistent().set(&key, &records);
+    }
     pub fn lastprice(env: Env, asset: Asset) -> Option<PriceData> {
         match asset {
             Asset::Stellar(addr) => {
                 let key = (Symbol::new(&env, "price"), addr);
                 env.storage().persistent().get(&key)
+            }
+            Asset::Other(_) => None,
+        }
+    }
+    pub fn prices(env: Env, asset: Asset, records: u32) -> Option<soroban_sdk::Vec<PriceData>> {
+        match asset {
+            Asset::Stellar(addr) => {
+                let key = (Symbol::new(&env, "prices"), addr);
+                let all: Option<soroban_sdk::Vec<PriceData>> = env.storage().persistent().get(&key);
+                all.map(|list| {
+                    let mut out = soroban_sdk::Vec::new(&env);
+                    let len = list.len();
+                    let start = len.saturating_sub(records);
+                    for i in start..len {
+                        if let Some(item) = list.get(i) {
+                            out.push_back(item);
+                        }
+                    }
+                    out
+                })
             }
             Asset::Other(_) => None,
         }
@@ -510,4 +534,97 @@ fn budget_check_repay() {
     let res = s.client.try_repay(&borrower, &pool_id, &500_000_i128);
     assert_invocation_ok!(res, "repay");
     assert_budget(&s.env, "repay", BUDGET_CPU_REPAY, BUDGET_MEM_REPAY);
+}
+
+#[test]
+fn budget_check_borrow_with_deviation_guard() {
+    let s = budget_setup();
+    let pool_id = String::from_str(&s.env, "DEV-POOL");
+
+    let collateral_admin = Address::generate(&s.env);
+    let collateral_address = s
+        .env
+        .register_stellar_asset_contract_v2(collateral_admin.clone())
+        .address()
+        .clone();
+
+    s.client.create_pool(
+        &s.admin,
+        &pool_id,
+        &String::from_str(&s.env, "Deviation Guard Pool"),
+        &String::from_str(&s.env, "USDC"),
+        &s.token_address,
+        &750_000_000_000_000_000_i128,
+        &800_000_000_000_000_000_i128,
+        &50_000_000_000_000_000_i128,
+        &500_000_000_000_000_000_i128,
+        &1000_u32,
+    );
+
+    let oracle_address = s.env.register(MockOracleContract, ());
+    let oracle_client = MockOracleContractClient::new(&s.env, &oracle_address);
+    s.client.set_oracle(&oracle_address, &s.admin);
+    oracle_client.set_price(&collateral_address, &(2 * PRECISION), &1000_u64);
+    oracle_client.set_price(&s.token_address, &PRECISION, &1000_u64);
+
+    let mut col_history = soroban_sdk::Vec::new(&s.env);
+    let mut pool_history = soroban_sdk::Vec::new(&s.env);
+    for ts in [900_u64, 925, 950, 975, 1000] {
+        col_history.push_back(PriceData {
+            price: 2 * PRECISION,
+            timestamp: ts,
+        });
+        pool_history.push_back(PriceData {
+            price: PRECISION,
+            timestamp: ts,
+        });
+    }
+    oracle_client.set_prices(&collateral_address, &col_history);
+    oracle_client.set_prices(&s.token_address, &pool_history);
+
+    s.client.set_asset_oracle_config(
+        &s.admin,
+        &collateral_address,
+        &3600_u64,
+        &(PRECISION / 10),
+        &(100 * PRECISION),
+        &1000_u32, // 10%
+        &5_u32,
+    );
+    s.client.set_asset_oracle_config(
+        &s.admin,
+        &s.token_address,
+        &3600_u64,
+        &(PRECISION / 10),
+        &(10 * PRECISION),
+        &1000_u32,
+        &5_u32,
+    );
+
+    let lp = Address::generate(&s.env);
+    let sac = StellarAssetClient::new(&s.env, &s.token_address);
+    sac.mint(&lp, &100_000_000_i128);
+    s.client.deposit(&lp, &pool_id, &50_000_000_i128);
+
+    let borrower = Address::generate(&s.env);
+    let col_sac = StellarAssetClient::new(&s.env, &collateral_address);
+    col_sac.mint(&borrower, &100_000_000_i128);
+
+    s.env.ledger().with_mut(|li| li.timestamp = 1000);
+
+    s.env.cost_estimate().budget().reset_unlimited();
+    let res = s.client.try_borrow(
+        &borrower,
+        &pool_id,
+        &1_000_000_i128,
+        &collateral_address,
+        &10_000_000_i128,
+    );
+    assert_invocation_ok!(res, "borrow_with_deviation_guard");
+    assert_budget(
+        &s.env,
+        "borrow_with_deviation_guard",
+        15_000_000,
+        5_000_000,
+    );
 }

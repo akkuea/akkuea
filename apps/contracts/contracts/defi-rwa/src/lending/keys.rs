@@ -13,6 +13,25 @@ pub struct OraclePriceSnapshot {
     pub timestamp: u64,
 }
 
+/// Per-asset oracle guardrail parameters.
+///
+/// Any asset without a stored config falls back to the contract's global
+/// instance settings (`OracleMaxAge`, `OracleMinPrice`, no ceiling/deviation).
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct AssetOracleConfig {
+    /// Max age in seconds; 0 inherits the global max age (default 3600)
+    pub max_age: u64,
+    /// Minimum normalized price (18 decimals); 0 disables floor
+    pub min_price: i128,
+    /// Maximum normalized price (18 decimals); 0 disables ceiling
+    pub max_price: i128,
+    /// Max allowed basis-point deviation from recent median; 0 disables check
+    pub max_deviation_bps: u32,
+    /// Number of recent records to query from SEP-40 `prices()` (0 disables)
+    pub history_records: u32,
+}
+
 /// Storage key types for the lending module
 #[derive(Clone)]
 #[contracttype]
@@ -112,6 +131,10 @@ pub enum LendingKey {
     /// Debt below which a liquidation may close the whole position
     /// Storage: Persistent
     PoolMinPositionDebt(String),
+
+    /// Per-asset oracle guard configuration
+    /// Storage: Persistent
+    AssetOracleConfig(Address),
 }
 
 /// TTL bump amounts for lending storage

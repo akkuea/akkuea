@@ -50,6 +50,14 @@ pub enum ContractError {
     InvestorNotApproved = 32,
     /// A liquidation would repay no debt or seize no collateral
     LiquidationAmountZero = 33,
+    /// Normalized oracle price exceeds the configured maximum ceiling
+    PriceAboveCeiling = 34,
+    /// Latest oracle price deviates from recent reference beyond limit
+    PriceDeviationExceeded = 35,
+    /// Not enough valid non-stale oracle history records for deviation guard
+    InsufficientPriceHistory = 36,
+    /// Oracle guardrail configuration parameters are invalid
+    InvalidOracleConfig = 37,
 }
 
 pub struct AdminControl;

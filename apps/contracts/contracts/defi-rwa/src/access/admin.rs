@@ -50,6 +50,16 @@ pub enum ContractError {
     InvestorNotApproved = 32,
     /// A liquidation would repay no debt or seize no collateral
     LiquidationAmountZero = 33,
+    /// Lending pool risk parameters failed bounds validation
+    InvalidPoolParameters = 34,
+    /// Interest rate model parameters failed bounds validation
+    InvalidInterestRateModel = 35,
+    /// Operation is disabled because the lending pool is inactive
+    PoolNotActive = 36,
+    /// Collateral asset is not on the pool allowlist
+    CollateralNotAllowed = 37,
+    /// Pool collateral allowlist has reached its maximum size
+    CollateralAllowlistFull = 38,
 }
 
 pub struct AdminControl;

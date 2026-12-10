@@ -423,6 +423,8 @@ fn budget_check_borrow() {
     let oracle_address = s.env.register(MockOracleContract, ());
     let oracle_client = MockOracleContractClient::new(&s.env, &oracle_address);
     s.client.set_oracle(&oracle_address, &s.admin);
+    s.client
+        .add_collateral_asset(&s.admin, &pool_id, &collateral_address);
     oracle_client.set_price(&collateral_address, &(2 * PRECISION), &1000_u64);
     oracle_client.set_price(&s.token_address, &PRECISION, &1000_u64);
 
@@ -481,6 +483,8 @@ fn budget_check_repay() {
     let oracle_address = s.env.register(MockOracleContract, ());
     let oracle_client = MockOracleContractClient::new(&s.env, &oracle_address);
     s.client.set_oracle(&oracle_address, &s.admin);
+    s.client
+        .add_collateral_asset(&s.admin, &pool_id, &collateral_address);
     oracle_client.set_price(&collateral_address, &(2 * PRECISION), &1000_u64);
     oracle_client.set_price(&s.token_address, &PRECISION, &1000_u64);
 

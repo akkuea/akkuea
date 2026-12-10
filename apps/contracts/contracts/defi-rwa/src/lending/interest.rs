@@ -7,6 +7,9 @@ use super::keys::{lending_bump, LendingKey};
 /// Precision for fixed-point calculations (18 decimals)
 pub const PRECISION: i128 = 1_000_000_000_000_000_000;
 
+/// Upper bound on annualized borrow rate at 100% utilization (1000% APR).
+pub const MAX_BORROW_RATE: i128 = 10 * PRECISION;
+
 /// Seconds per year for APY calculations
 pub const SECONDS_PER_YEAR: u64 = 31_536_000;
 
@@ -39,6 +42,26 @@ impl Default for InterestRateModel {
 }
 
 impl InterestRateModel {
+    /// Validate rate bounds: non-negative base and slopes, optimal utilization
+    /// strictly inside `(0, PRECISION)`, and max rate at 100% utilization <= MAX_BORROW_RATE.
+    pub fn validate(&self) -> Result<(), ContractError> {
+        if self.base_rate < 0 || self.slope1 < 0 || self.slope2 < 0 {
+            return Err(ContractError::InvalidInterestRateModel);
+        }
+        if self.optimal_utilization <= 0 || self.optimal_utilization >= PRECISION {
+            return Err(ContractError::InvalidInterestRateModel);
+        }
+        let max_rate = self
+            .base_rate
+            .checked_add(self.slope1)
+            .and_then(|value| value.checked_add(self.slope2))
+            .ok_or(ContractError::InvalidInterestRateModel)?;
+        if max_rate > MAX_BORROW_RATE {
+            return Err(ContractError::InvalidInterestRateModel);
+        }
+        Ok(())
+    }
+
     /// Calculate borrow rate based on utilization
     /// Uses checked arithmetic to prevent overflow
     pub fn calculate_borrow_rate(&self, utilization: i128) -> Result<i128, ContractError> {

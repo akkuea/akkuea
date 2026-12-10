@@ -139,6 +139,7 @@ fn setup_reentrancy_env() -> ReentrancyTestEnv<'static> {
         InterestStorage::set_model(&env, &pool_id, &model);
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+        PoolStorage::add_collateral_asset(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
     });
 

@@ -1762,7 +1762,10 @@ fn test_repay_partial_keeps_collateral_and_raises_health_factor() {
         xlm_token.balance(&s.contract_id),
         debt_before.collateral_amount
     );
-    assert_eq!(usdc_token.balance(&s.borrower), 3_000_000_000 - repay_amount);
+    assert_eq!(
+        usdc_token.balance(&s.borrower),
+        3_000_000_000 - repay_amount
+    );
     assert_eq!(
         s.contract_client.get_total_borrows(&s.pool_id),
         current_debt - repay_amount
@@ -5598,9 +5601,9 @@ fn test_add_collateral_lifts_underwater_position_above_liquidation() {
     let s = setup_borrow_test();
     let xlm_token = TokenClient::new(&s.env, &s.xlm_address);
     let xlm_sac = StellarAssetClient::new(&s.env, &s.xlm_address);
-    let oracle_id = s
-        .env
-        .as_contract(&s.contract_id, || PriceOracle::get_oracle_address(&s.env).unwrap());
+    let oracle_id = s.env.as_contract(&s.contract_id, || {
+        PriceOracle::get_oracle_address(&s.env).unwrap()
+    });
 
     // Drop XLM price from 1.0 to 0.5: collateral 2_000_000_000 * 0.5 * 0.8 / 1_000_000_000 = 0.8 (< 1.0)
     s.env.as_contract(&oracle_id, || {
@@ -5648,9 +5651,9 @@ fn test_add_collateral_succeeds_while_globally_and_pool_paused() {
     let s = setup_borrow_test();
     let xlm_token = TokenClient::new(&s.env, &s.xlm_address);
     let xlm_sac = StellarAssetClient::new(&s.env, &s.xlm_address);
-    let admin = s.env.as_contract(&s.contract_id, || {
-        AdminControl::get_admin(&s.env).unwrap()
-    });
+    let admin = s
+        .env
+        .as_contract(&s.contract_id, || AdminControl::get_admin(&s.env).unwrap());
 
     s.contract_client.emergency_pause(&admin);
     s.contract_client.pause_pool(&admin, &s.pool_id);
@@ -5703,14 +5706,17 @@ fn test_withdraw_collateral_at_min_hf_and_rejects_one_unit_beyond() {
 #[test]
 fn test_withdraw_collateral_rejects_excess_amount_paused_and_stale_price() {
     let s = setup_borrow_test();
-    let admin = s.env.as_contract(&s.contract_id, || {
-        AdminControl::get_admin(&s.env).unwrap()
-    });
+    let admin = s
+        .env
+        .as_contract(&s.contract_id, || AdminControl::get_admin(&s.env).unwrap());
 
     let excess = s
         .contract_client
         .try_withdraw_collateral(&s.borrower, &s.pool_id, &2_000_000_001);
-    assert!(matches!(excess, Err(Ok(ContractError::InsufficientCollateral))));
+    assert!(matches!(
+        excess,
+        Err(Ok(ContractError::InsufficientCollateral))
+    ));
 
     s.contract_client.pause_pool(&admin, &s.pool_id);
     assert!(s

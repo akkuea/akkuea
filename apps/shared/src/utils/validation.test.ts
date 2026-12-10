@@ -3,7 +3,8 @@ import { Keypair } from "@stellar/stellar-sdk";
 import { ValidationService } from "./validation.js";
 
 const VALID_ACCOUNT = Keypair.random().publicKey();
-const VALID_CONTRACT = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+const VALID_CONTRACT =
+  "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
 
 const validValuation = () => ({
   propertyId: "prop-1",
@@ -50,7 +51,9 @@ describe("ValidationService", () => {
         }).isValid,
       ).toBe(false);
 
-      expect(ValidationService.validatePropertyInfo({}).errors.length).toBeGreaterThanOrEqual(4);
+      expect(
+        ValidationService.validatePropertyInfo({}).errors.length,
+      ).toBeGreaterThanOrEqual(4);
     });
   });
 
@@ -144,10 +147,18 @@ describe("ValidationService", () => {
 
   describe("validateStellarAddress and validateContractAddress", () => {
     it("keeps owner/sender validation G-only and validates C... contract addresses separately", () => {
-      expect(ValidationService.validateStellarAddress(VALID_ACCOUNT)).toBe(true);
-      expect(ValidationService.validateStellarAddress(VALID_CONTRACT)).toBe(false);
-      expect(ValidationService.validateContractAddress(VALID_CONTRACT)).toBe(true);
-      expect(ValidationService.validateContractAddress(VALID_ACCOUNT)).toBe(false);
+      expect(ValidationService.validateStellarAddress(VALID_ACCOUNT)).toBe(
+        true,
+      );
+      expect(ValidationService.validateStellarAddress(VALID_CONTRACT)).toBe(
+        false,
+      );
+      expect(ValidationService.validateContractAddress(VALID_CONTRACT)).toBe(
+        true,
+      );
+      expect(ValidationService.validateContractAddress(VALID_ACCOUNT)).toBe(
+        false,
+      );
     });
   });
 
@@ -162,7 +173,9 @@ describe("ValidationService", () => {
 
   describe("validateValuationPayload", () => {
     it("accepts valid payloads and rejects invalid timestamps, NaN/non-numeric price, and NaN confidence", () => {
-      expect(ValidationService.validateValuationPayload(validValuation())).toEqual({
+      expect(
+        ValidationService.validateValuationPayload(validValuation()),
+      ).toEqual({
         isValid: true,
         errors: [],
       });
@@ -199,9 +212,9 @@ describe("ValidationService", () => {
 
   describe("sanitizeString", () => {
     it("trims whitespace and strips angle brackets", () => {
-      expect(ValidationService.sanitizeString("  <script>hello</script>  ")).toBe(
-        "scripthello/script",
-      );
+      expect(
+        ValidationService.sanitizeString("  <script>hello</script>  "),
+      ).toBe("scripthello/script");
     });
   });
 });

@@ -550,15 +550,19 @@ impl PropertyTokenContract {
         liquidation_penalty: i128,
         close_factor: i128,
         reserve_factor: u32,
-    ) {
+    ) -> Result<(), ContractError> {
         require_admin(&env, &admin);
-        PauseControl::require_not_paused(&env).unwrap_or_else(|e| panic_with_error!(&env, e));
+        PauseControl::require_not_paused(&env)?;
         if PoolStorage::exists(&env, &pool_id) {
             panic!("pool already exists");
         }
-        if reserve_factor > 10_000 {
-            panic!("reserve factor cannot exceed 10000 basis points");
-        }
+        validate_pool_risk_params(
+            collateral_factor,
+            liquidation_threshold,
+            liquidation_penalty,
+            close_factor,
+            reserve_factor,
+        )?;
         let asset_decimals = token::Client::new(&env, &asset_address).decimals();
 
         let pool = LendingPool {
@@ -590,6 +594,7 @@ impl PropertyTokenContract {
         PoolStorage::set_reserves(&env, &pool_id, 0);
 
         lending_events::emit_pool_created(&env, &admin, &pool_id);
+        Ok(())
     }
 
     // ─── Lending Operations ─────────────────────
@@ -607,7 +612,7 @@ impl PropertyTokenContract {
         }
         let pool = PoolStorage::get(&env, &pool_id).expect("pool not found");
         if !pool.is_active {
-            panic!("pool is not active");
+            return Err(ContractError::PoolNotActive);
         }
         PoolStorage::require_not_paused(&env, &pool_id)?;
 
@@ -728,9 +733,12 @@ impl PropertyTokenContract {
         PauseControl::require_not_paused(&env)?;
         let pool = PoolStorage::get(&env, &pool_id).expect("Pool not found");
         if !pool.is_active {
-            panic!("Pool is not active");
+            return Err(ContractError::PoolNotActive);
         }
         PoolStorage::require_not_paused(&env, &pool_id)?;
+        if !PoolStorage::is_collateral_allowed(&env, &pool_id, &collateral_asset) {
+            return Err(ContractError::CollateralNotAllowed);
+        }
 
         accrue_interest_internal(&env, &pool_id)?;
 
@@ -791,10 +799,7 @@ impl PropertyTokenContract {
             valuation.debt_value,
             pool.liquidation_threshold,
         )?;
-        let min_health_factor = 15_i128
-            .checked_mul(PRECISION)
-            .and_then(|value| value.checked_div(10))
-            .ok_or(ContractError::BalanceOverflow)?;
+        let min_health_factor = PoolStorage::get_min_health_factor(&env, &pool_id);
         if health_factor < min_health_factor {
             panic!("Health factor too low");
         }
@@ -886,9 +891,6 @@ impl PropertyTokenContract {
         }
 
         let pool = PoolStorage::get(&env, &pool_id).expect("Pool not found");
-        if !pool.is_active {
-            panic!("Pool is not active");
-        }
         PoolStorage::require_not_paused(&env, &pool_id)?;
 
         accrue_interest_internal(&env, &pool_id)?;
@@ -1111,9 +1113,6 @@ impl PropertyTokenContract {
         }
 
         let pool = PoolStorage::get(&env, &pool_id).expect("Pool not found");
-        if !pool.is_active {
-            panic!("Pool is not active");
-        }
         // Deliberately not gated by either the global or the per-pool pause:
         // repay only reduces the caller's own debt, so blocking it would trap
         // borrowers under an accruing balance, and could force a liquidation
@@ -1235,6 +1234,254 @@ impl PropertyTokenContract {
     /// Return the debt below which a liquidation may close the whole position.
     pub fn get_min_position_debt(env: Env, pool_id: String) -> i128 {
         PoolStorage::get_min_position_debt(&env, &pool_id)
+    }
+
+    /// Update a pool's risk parameters as admin after accruing interest.
+    pub fn update_pool_risk_params(
+        env: Env,
+        caller: Address,
+        pool_id: String,
+        collateral_factor: i128,
+        liquidation_threshold: i128,
+        liquidation_penalty: i128,
+        reserve_factor: u32,
+    ) -> Result<(), ContractError> {
+        require_admin(&env, &caller);
+        let mut pool = PoolStorage::get(&env, &pool_id).expect("pool not found");
+        validate_pool_risk_params(
+            collateral_factor,
+            liquidation_threshold,
+            liquidation_penalty,
+            pool.close_factor,
+            reserve_factor,
+        )?;
+        accrue_interest_internal(&env, &pool_id)?;
+
+        if pool.collateral_factor != collateral_factor {
+            let old = pool.collateral_factor;
+            pool.collateral_factor = collateral_factor;
+            LendingEvents::pool_updated(
+                &env,
+                pool_id.clone(),
+                String::from_str(&env, "collateral_factor"),
+                old,
+                collateral_factor,
+            );
+        }
+        if pool.liquidation_threshold != liquidation_threshold {
+            let old = pool.liquidation_threshold;
+            pool.liquidation_threshold = liquidation_threshold;
+            LendingEvents::pool_updated(
+                &env,
+                pool_id.clone(),
+                String::from_str(&env, "liquidation_threshold"),
+                old,
+                liquidation_threshold,
+            );
+        }
+        if pool.liquidation_penalty != liquidation_penalty {
+            let old = pool.liquidation_penalty;
+            pool.liquidation_penalty = liquidation_penalty;
+            LendingEvents::pool_updated(
+                &env,
+                pool_id.clone(),
+                String::from_str(&env, "liquidation_penalty"),
+                old,
+                liquidation_penalty,
+            );
+        }
+        if pool.reserve_factor != reserve_factor {
+            let old = i128::from(pool.reserve_factor);
+            pool.reserve_factor = reserve_factor;
+            LendingEvents::pool_updated(
+                &env,
+                pool_id.clone(),
+                String::from_str(&env, "reserve_factor"),
+                old,
+                i128::from(reserve_factor),
+            );
+        }
+
+        PoolStorage::set(&env, &pool);
+        Ok(())
+    }
+
+    /// Update a pool's interest rate model as admin after accruing interest under the previous model.
+    pub fn set_interest_rate_model(
+        env: Env,
+        caller: Address,
+        pool_id: String,
+        base_rate: i128,
+        slope1: i128,
+        slope2: i128,
+        optimal_utilization: i128,
+    ) -> Result<(), ContractError> {
+        require_admin(&env, &caller);
+        PoolStorage::get(&env, &pool_id).expect("pool not found");
+        let new_model = InterestRateModel {
+            base_rate,
+            slope1,
+            slope2,
+            optimal_utilization,
+        };
+        new_model.validate()?;
+
+        accrue_interest_internal(&env, &pool_id)?;
+        let old_model = InterestStorage::get_model(&env, &pool_id);
+        InterestStorage::set_model(&env, &pool_id, &new_model);
+
+        if old_model.base_rate != base_rate {
+            LendingEvents::pool_updated(
+                &env,
+                pool_id.clone(),
+                String::from_str(&env, "base_rate"),
+                old_model.base_rate,
+                base_rate,
+            );
+        }
+        if old_model.slope1 != slope1 {
+            LendingEvents::pool_updated(
+                &env,
+                pool_id.clone(),
+                String::from_str(&env, "slope1"),
+                old_model.slope1,
+                slope1,
+            );
+        }
+        if old_model.slope2 != slope2 {
+            LendingEvents::pool_updated(
+                &env,
+                pool_id.clone(),
+                String::from_str(&env, "slope2"),
+                old_model.slope2,
+                slope2,
+            );
+        }
+        if old_model.optimal_utilization != optimal_utilization {
+            LendingEvents::pool_updated(
+                &env,
+                pool_id,
+                String::from_str(&env, "optimal_utilization"),
+                old_model.optimal_utilization,
+                optimal_utilization,
+            );
+        }
+        Ok(())
+    }
+
+    /// Return the configured interest rate model for a pool.
+    pub fn get_interest_rate_model(env: Env, pool_id: String) -> InterestRateModel {
+        PoolStorage::get(&env, &pool_id).expect("pool not found");
+        InterestStorage::get_model(&env, &pool_id)
+    }
+
+    /// Activate or deactivate a pool. Inactive pools reject new deposits and borrows
+    /// while leaving repay, withdraw, and liquidate open so existing positions can unwind.
+    pub fn set_pool_active(
+        env: Env,
+        caller: Address,
+        pool_id: String,
+        is_active: bool,
+    ) -> Result<(), ContractError> {
+        require_admin(&env, &caller);
+        let mut pool = PoolStorage::get(&env, &pool_id).expect("pool not found");
+        if pool.is_active != is_active {
+            let old = i128::from(pool.is_active);
+            pool.is_active = is_active;
+            PoolStorage::set(&env, &pool);
+            LendingEvents::pool_updated(
+                &env,
+                pool_id,
+                String::from_str(&env, "is_active"),
+                old,
+                i128::from(is_active),
+            );
+        }
+        Ok(())
+    }
+
+    /// Allowlist a collateral asset for borrowing against this pool.
+    pub fn add_collateral_asset(
+        env: Env,
+        caller: Address,
+        pool_id: String,
+        asset: Address,
+    ) -> Result<(), ContractError> {
+        require_admin(&env, &caller);
+        PoolStorage::get(&env, &pool_id).expect("pool not found");
+        let added = PoolStorage::add_collateral_asset(&env, &pool_id, &asset)?;
+        if added {
+            LendingEvents::pool_updated(
+                &env,
+                pool_id,
+                String::from_str(&env, "collateral_added"),
+                0,
+                1,
+            );
+        }
+        Ok(())
+    }
+
+    /// Remove a collateral asset from this pool's allowlist.
+    /// Existing positions remain repayable and liquidatable.
+    pub fn remove_collateral_asset(
+        env: Env,
+        caller: Address,
+        pool_id: String,
+        asset: Address,
+    ) -> Result<(), ContractError> {
+        require_admin(&env, &caller);
+        PoolStorage::get(&env, &pool_id).expect("pool not found");
+        let removed = PoolStorage::remove_collateral_asset(&env, &pool_id, &asset);
+        if removed {
+            LendingEvents::pool_updated(
+                &env,
+                pool_id,
+                String::from_str(&env, "collateral_removed"),
+                1,
+                0,
+            );
+        }
+        Ok(())
+    }
+
+    /// List allowlisted collateral assets for a pool.
+    pub fn get_collateral_assets(env: Env, pool_id: String) -> Vec<Address> {
+        PoolStorage::get(&env, &pool_id).expect("pool not found");
+        PoolStorage::get_collateral_assets(&env, &pool_id)
+    }
+
+    /// Set the minimum health factor required for borrows on this pool (`>= PRECISION`).
+    pub fn set_min_health_factor(
+        env: Env,
+        caller: Address,
+        pool_id: String,
+        min_health_factor: i128,
+    ) -> Result<(), ContractError> {
+        require_admin(&env, &caller);
+        if min_health_factor < PRECISION {
+            return Err(ContractError::InvalidPoolParameters);
+        }
+        PoolStorage::get(&env, &pool_id).expect("pool not found");
+        accrue_interest_internal(&env, &pool_id)?;
+        let old = PoolStorage::get_min_health_factor(&env, &pool_id);
+        if old != min_health_factor {
+            PoolStorage::set_min_health_factor(&env, &pool_id, min_health_factor);
+            LendingEvents::pool_updated(
+                &env,
+                pool_id,
+                String::from_str(&env, "min_health_factor"),
+                old,
+                min_health_factor,
+            );
+        }
+        Ok(())
+    }
+
+    /// Return the minimum health factor enforced on borrows for this pool.
+    pub fn get_min_health_factor(env: Env, pool_id: String) -> i128 {
+        PoolStorage::get(&env, &pool_id).expect("pool not found");
+        PoolStorage::get_min_health_factor(&env, &pool_id)
     }
 
     pub fn accrue_interest(env: Env, pool_id: String) -> Result<(), ContractError> {

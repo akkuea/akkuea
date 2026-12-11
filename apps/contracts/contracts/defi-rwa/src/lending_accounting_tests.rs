@@ -98,6 +98,8 @@ fn setup_accounting() -> AccountingSetup<'static> {
     );
     client.set_oracle(&oracle, &admin);
     client.set_oracle_config(&admin, &u64::MAX, &0_i128);
+    client.add_collateral_asset(&admin, &pool_id, &collateral);
+    client.add_collateral_asset(&admin, &pool_id, &other_collateral);
 
     env.as_contract(&oracle, || {
         AccountingOracle::set_price(
@@ -947,6 +949,7 @@ fn liquidation_outcome(pool_decimals: u32, collateral_decimals: u32) -> (i128, i
     );
     client.set_oracle(&oracle, &admin);
     client.set_oracle_config(&admin, &u64::MAX, &0_i128);
+    client.add_collateral_asset(&admin, &pool_id, &collateral);
     let set = |asset: &Address, price: i128| {
         env.as_contract(&oracle, || {
             AccountingOracle::set_price(

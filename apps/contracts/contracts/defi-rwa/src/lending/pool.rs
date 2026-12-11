@@ -9,6 +9,51 @@ use super::keys::{lending_bump, LendingKey};
 /// the whole position regardless of the close factor (1 token at 7 decimals).
 pub const DEFAULT_MIN_POSITION_DEBT: i128 = 10_000_000;
 
+/// Maximum number of allowlisted collateral assets per pool.
+pub const MAX_COLLATERAL_ASSETS: u32 = 32;
+
+/// Default minimum health factor enforced on borrows (1.5x in PRECISION units).
+pub const DEFAULT_MIN_HEALTH_FACTOR: i128 = 1_500_000_000_000_000_000;
+
+/// Validate lending pool risk parameters against protocol safety bounds.
+pub fn validate_pool_risk_params(
+    collateral_factor: i128,
+    liquidation_threshold: i128,
+    liquidation_penalty: i128,
+    close_factor: i128,
+    reserve_factor: u32,
+) -> Result<(), ContractError> {
+    if collateral_factor <= 0 || collateral_factor > PRECISION {
+        return Err(ContractError::InvalidPoolParameters);
+    }
+    if liquidation_threshold <= 0 || liquidation_threshold > PRECISION {
+        return Err(ContractError::InvalidPoolParameters);
+    }
+    if collateral_factor >= liquidation_threshold {
+        return Err(ContractError::InvalidPoolParameters);
+    }
+    if liquidation_penalty < 0 {
+        return Err(ContractError::InvalidPoolParameters);
+    }
+    let penalty_factor = PRECISION
+        .checked_add(liquidation_penalty)
+        .ok_or(ContractError::InvalidPoolParameters)?;
+    let covered_threshold = liquidation_threshold
+        .checked_mul(penalty_factor)
+        .and_then(|value| value.checked_div(PRECISION))
+        .ok_or(ContractError::InvalidPoolParameters)?;
+    if covered_threshold >= PRECISION {
+        return Err(ContractError::InvalidPoolParameters);
+    }
+    if close_factor <= 0 || close_factor > PRECISION {
+        return Err(ContractError::InvalidPoolParameters);
+    }
+    if reserve_factor > 10_000 {
+        return Err(ContractError::InvalidPoolParameters);
+    }
+    Ok(())
+}
+
 /// Lending pool configuration and state
 #[derive(Clone)]
 #[contracttype]
@@ -217,5 +262,110 @@ impl PoolStorage {
             return Err(ContractError::ContractPaused);
         }
         Ok(())
+    }
+
+    /// Return the collateral assets allowlisted for this pool.
+    pub fn get_collateral_assets(env: &Env, pool_id: &String) -> Vec<Address> {
+        let key = LendingKey::PoolCollateralAllowlist(pool_id.clone());
+        if env.storage().persistent().has(&key) {
+            env.storage().persistent().extend_ttl(
+                &key,
+                lending_bump::PERSISTENT_BUMP,
+                lending_bump::PERSISTENT_BUMP,
+            );
+            env.storage()
+                .persistent()
+                .get(&key)
+                .unwrap_or(Vec::new(env))
+        } else {
+            Vec::new(env)
+        }
+    }
+
+    /// Check whether a collateral asset is on the pool allowlist.
+    pub fn is_collateral_allowed(env: &Env, pool_id: &String, asset: &Address) -> bool {
+        let assets = Self::get_collateral_assets(env, pool_id);
+        for i in 0..assets.len() {
+            if let Some(existing) = assets.get(i) {
+                if existing == *asset {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Add a collateral asset to the pool allowlist, respecting `MAX_COLLATERAL_ASSETS`.
+    pub fn add_collateral_asset(
+        env: &Env,
+        pool_id: &String,
+        asset: &Address,
+    ) -> Result<bool, ContractError> {
+        let mut assets = Self::get_collateral_assets(env, pool_id);
+        for i in 0..assets.len() {
+            if let Some(existing) = assets.get(i) {
+                if existing == *asset {
+                    return Ok(false);
+                }
+            }
+        }
+        if assets.len() >= MAX_COLLATERAL_ASSETS {
+            return Err(ContractError::CollateralAllowlistFull);
+        }
+        assets.push_back(asset.clone());
+        let key = LendingKey::PoolCollateralAllowlist(pool_id.clone());
+        env.storage().persistent().set(&key, &assets);
+        env.storage().persistent().extend_ttl(
+            &key,
+            lending_bump::PERSISTENT_BUMP,
+            lending_bump::PERSISTENT_BUMP,
+        );
+        Ok(true)
+    }
+
+    /// Remove a collateral asset from the pool allowlist.
+    pub fn remove_collateral_asset(env: &Env, pool_id: &String, asset: &Address) -> bool {
+        let assets = Self::get_collateral_assets(env, pool_id);
+        let mut next = Vec::new(env);
+        let mut removed = false;
+        for i in 0..assets.len() {
+            if let Some(existing) = assets.get(i) {
+                if existing == *asset {
+                    removed = true;
+                } else {
+                    next.push_back(existing);
+                }
+            }
+        }
+        if removed {
+            let key = LendingKey::PoolCollateralAllowlist(pool_id.clone());
+            env.storage().persistent().set(&key, &next);
+            env.storage().persistent().extend_ttl(
+                &key,
+                lending_bump::PERSISTENT_BUMP,
+                lending_bump::PERSISTENT_BUMP,
+            );
+        }
+        removed
+    }
+
+    /// Get the minimum health factor required for borrows on this pool.
+    pub fn get_min_health_factor(env: &Env, pool_id: &String) -> i128 {
+        let key = LendingKey::PoolMinHealthFactor(pool_id.clone());
+        env.storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(DEFAULT_MIN_HEALTH_FACTOR)
+    }
+
+    /// Set the minimum health factor required for borrows on this pool.
+    pub fn set_min_health_factor(env: &Env, pool_id: &String, min_health_factor: i128) {
+        let key = LendingKey::PoolMinHealthFactor(pool_id.clone());
+        env.storage().persistent().set(&key, &min_health_factor);
+        env.storage().persistent().extend_ttl(
+            &key,
+            lending_bump::PERSISTENT_BUMP,
+            lending_bump::PERSISTENT_BUMP,
+        );
     }
 }

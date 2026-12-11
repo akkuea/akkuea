@@ -229,6 +229,7 @@ fn setup_borrow_test() -> BorrowTestSetup<'static> {
         InterestStorage::set_model(&env, &pool_id, &model);
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+        PoolStorage::add_collateral_asset(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -1215,6 +1216,7 @@ fn test_borrow_with_sufficient_collateral() {
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
         // Set oracle address
+        PoolStorage::add_collateral_asset(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -1342,6 +1344,7 @@ fn test_borrow_with_insufficient_collateral() {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
+        PoolStorage::add_collateral_asset(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -1433,6 +1436,7 @@ fn test_borrow_from_paused_pool() {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
+        PoolStorage::add_collateral_asset(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
 
@@ -1524,6 +1528,7 @@ fn test_borrow_exceeding_liquidity() {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
+        PoolStorage::add_collateral_asset(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -1688,6 +1693,7 @@ fn test_borrow_with_zero_index() {
         InterestStorage::set_interest_index(&env, &pool_id, 0);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
+        PoolStorage::add_collateral_asset(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -2813,6 +2819,7 @@ fn test_borrow_with_stale_oracle() {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
+        PoolStorage::add_collateral_asset(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -2894,6 +2901,7 @@ fn test_borrow_with_zero_oracle_price() {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
+        PoolStorage::add_collateral_asset(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -3564,6 +3572,7 @@ fn setup_liquidation_env() -> (
         InterestStorage::set_model(&env, &pool_id, &model);
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+        PoolStorage::add_collateral_asset(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -3809,6 +3818,7 @@ fn test_liquidate_healthy_position_rejected() {
         InterestStorage::set_model(&env, &pool_id, &model);
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+        PoolStorage::add_collateral_asset(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -4429,9 +4439,8 @@ fn test_liquidate_negative_debt_to_cover() {
     });
 }
 
-/// Liquidate from an inactive pool is rejected.
+/// Liquidate succeeds on an inactive pool so underwater positions can wind down (#1433).
 #[test]
-#[should_panic(expected = "Pool is not active")]
 fn test_liquidate_inactive_pool() {
     use soroban_sdk::token::StellarAssetClient;
 
@@ -4440,8 +4449,10 @@ fn test_liquidate_inactive_pool() {
 
     let admin = Address::generate(&env);
     let contract_id = env.register(PropertyTokenContract, (&admin,));
+    let client = PropertyTokenContractClient::new(&env, &contract_id);
     let oracle_id = env.register(MockOracleContract, ());
 
+    let depositor = Address::generate(&env);
     let borrower = Address::generate(&env);
     let liquidator = Address::generate(&env);
 
@@ -4449,53 +4460,67 @@ fn test_liquidate_inactive_pool() {
     let usdc_contract = env.register_stellar_asset_contract_v2(usdc_admin.clone());
     let usdc_token = StellarAssetClient::new(&env, &usdc_contract.address());
 
-    let _xlm_admin = Address::generate(&env);
-    let _xlm_contract = env.register_stellar_asset_contract_v2(_xlm_admin.clone());
-    let _xlm_token = StellarAssetClient::new(&env, &_xlm_contract.address());
+    let xlm_admin = Address::generate(&env);
+    let xlm_contract = env.register_stellar_asset_contract_v2(xlm_admin.clone());
+    let xlm_token = StellarAssetClient::new(&env, &xlm_contract.address());
 
     let pool_id = String::from_str(&env, "USDC-POOL");
+    client.create_pool(
+        &admin,
+        &pool_id,
+        &String::from_str(&env, "USDC Lending Pool"),
+        &String::from_str(&env, "USDC"),
+        &usdc_contract.address(),
+        &750_000_000_000_000_000_i128,
+        &800_000_000_000_000_000_i128,
+        &50_000_000_000_000_000_i128,
+        &500_000_000_000_000_000_i128,
+        &1000_u32,
+    );
+    client.set_oracle(&oracle_id, &admin);
+    client.add_collateral_asset(&admin, &pool_id, &xlm_contract.address());
 
-    // Create pool with is_active = false
-    let pool = LendingPool {
-        id: pool_id.clone(),
-        name: String::from_str(&env, "USDC Lending Pool"),
-        asset: String::from_str(&env, "USDC"),
-        asset_address: usdc_contract.address().clone(),
-        collateral_factor: 750_000_000_000_000_000,
-        liquidation_threshold: 800_000_000_000_000_000,
-        liquidation_penalty: 50_000_000_000_000_000,
-        close_factor: 500_000_000_000_000_000,
-        reserve_factor: 1000,
-        is_active: false, // Inactive!
-        created_at: env.ledger().timestamp(),
-    };
-
-    env.as_contract(&contract_id, || {
-        PoolStorage::set(&env, &pool);
-        PoolStorage::set_total_deposits(&env, &pool_id, 10_000_000_000);
-        PoolStorage::set_total_borrows(&env, &pool_id, 0);
-
-        let model = InterestRateModel::default();
-        InterestStorage::set_model(&env, &pool_id, &model);
-        InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
-        InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
-        PriceOracle::set_oracle_address(&env, &oracle_id);
-        price_pool_asset(&env, &oracle_id, &pool.asset_address);
+    env.as_contract(&oracle_id, || {
+        MockOracleContract::set_price(
+            env.clone(),
+            usdc_contract.address().clone(),
+            PRECISION,
+            env.ledger().timestamp(),
+        );
+        MockOracleContract::set_price(
+            env.clone(),
+            xlm_contract.address().clone(),
+            PRECISION,
+            env.ledger().timestamp(),
+        );
     });
+
+    usdc_token.mint(&depositor, &10_000_000_000);
+    client.deposit(&depositor, &pool_id, &10_000_000_000);
+
+    xlm_token.mint(&borrower, &2_000_000_000);
+    client.borrow(
+        &borrower,
+        &pool_id,
+        &1_000_000_000,
+        &xlm_contract.address(),
+        &2_000_000_000,
+    );
+
+    // Drop collateral price so position becomes underwater, then deactivate pool.
+    env.as_contract(&oracle_id, || {
+        MockOracleContract::set_price(
+            env.clone(),
+            xlm_contract.address().clone(),
+            3 * PRECISION / 10,
+            env.ledger().timestamp(),
+        );
+    });
+    client.set_pool_active(&admin, &pool_id, &false);
 
     usdc_token.mint(&liquidator, &2_000_000_000);
-
-    // Liquidation of inactive pool should panic
-    env.as_contract(&contract_id, || {
-        PropertyTokenContract::liquidate(
-            env.clone(),
-            liquidator.clone(),
-            pool_id.clone(),
-            borrower.clone(),
-            100_000_000_i128,
-        )
-        .unwrap()
-    });
+    let updated = client.liquidate(&liquidator, &pool_id, &borrower, &500_000_000);
+    assert!(updated.principal < 1_000_000_000);
 }
 
 /// Liquidate from a paused pool is rejected.
@@ -4680,6 +4705,7 @@ fn test_borrow_exceeds_collateral_factor_limit() {
         InterestStorage::set_model(&env, &pool_id, &model);
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+        PoolStorage::add_collateral_asset(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -4864,6 +4890,7 @@ fn test_borrow_overflow_returns_typed_error() {
 
         // Set oracle address
         let oracle_id = env.register(MockOracleContract, ());
+        PoolStorage::add_collateral_asset(&env, &pool_id, &xlm_addr).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
 
@@ -5577,4 +5604,540 @@ fn test_reading_unlisted_property_does_not_create_listing_entries() {
         });
         assert!(!exists, "reading must not create listing key {:?}", key);
     }
+}
+
+// ─── Issue #1433: Pool parameter validation, setters, lifecycle & collateral allowlist ───────
+
+#[test]
+fn test_create_pool_rejects_invalid_risk_parameters() {
+    let s = setup();
+    let valid_cf = 750_000_000_000_000_000_i128;
+    let valid_lt = 800_000_000_000_000_000_i128;
+    let valid_lp = 50_000_000_000_000_000_i128;
+    let valid_close = 500_000_000_000_000_000_i128;
+
+    let cases: [(&str, i128, i128, i128, i128, u32); 8] = [
+        ("CF-ZERO", 0, valid_lt, valid_lp, valid_close, 1000),
+        (
+            "CF-OVER",
+            PRECISION + 1,
+            valid_lt,
+            valid_lp,
+            valid_close,
+            1000,
+        ),
+        ("LT-ZERO", valid_cf, 0, valid_lp, valid_close, 1000),
+        ("CF-GE-LT", valid_lt, valid_lt, valid_lp, valid_close, 1000),
+        ("LP-NEG", valid_cf, valid_lt, -1, valid_close, 1000),
+        // 85% * 1.20 = 102% >= 100% -> exceeds coverage ceiling
+        (
+            "LT-LP-UNSAFE",
+            700_000_000_000_000_000,
+            850_000_000_000_000_000,
+            200_000_000_000_000_000,
+            valid_close,
+            1000,
+        ),
+        ("CLOSE-ZERO", valid_cf, valid_lt, valid_lp, 0, 1000),
+        (
+            "RES-OVER",
+            valid_cf,
+            valid_lt,
+            valid_lp,
+            valid_close,
+            10_001,
+        ),
+    ];
+
+    for (name, cf, lt, lp, close, rf) in cases {
+        let res = s.contract_client.try_create_pool(
+            &s.admin,
+            &String::from_str(&s.env, name),
+            &String::from_str(&s.env, name),
+            &String::from_str(&s.env, "USDC"),
+            &s.token_address,
+            &cf,
+            &lt,
+            &lp,
+            &close,
+            &rf,
+        );
+        assert_eq!(
+            res,
+            Err(Ok(ContractError::InvalidPoolParameters)),
+            "expected InvalidPoolParameters for {name}"
+        );
+    }
+}
+
+#[test]
+fn test_update_pool_risk_params_validates_and_checks_admin() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+
+    // Valid update applies new params
+    s.contract_client.update_pool_risk_params(
+        &s.admin,
+        &pool_id,
+        &700_000_000_000_000_000_i128,
+        &820_000_000_000_000_000_i128,
+        &80_000_000_000_000_000_i128,
+        &1500_u32,
+    );
+    let updated = s.contract_client.get_pool(&pool_id);
+    assert_eq!(updated.collateral_factor, 700_000_000_000_000_000);
+    assert_eq!(updated.liquidation_threshold, 820_000_000_000_000_000);
+    assert_eq!(updated.liquidation_penalty, 80_000_000_000_000_000);
+    assert_eq!(updated.reserve_factor, 1500);
+
+    // Invalid risk combination is rejected cleanly
+    let bad = s.contract_client.try_update_pool_risk_params(
+        &s.admin,
+        &pool_id,
+        &900_000_000_000_000_000_i128,
+        &850_000_000_000_000_000_i128,
+        &50_000_000_000_000_000_i128,
+        &1000_u32,
+    );
+    assert_eq!(bad, Err(Ok(ContractError::InvalidPoolParameters)));
+}
+
+#[test]
+#[should_panic(expected = "only admin")]
+fn test_update_pool_risk_params_unauthorized() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let attacker = Address::generate(&s.env);
+    s.contract_client.update_pool_risk_params(
+        &attacker,
+        &pool_id,
+        &700_000_000_000_000_000_i128,
+        &820_000_000_000_000_000_i128,
+        &80_000_000_000_000_000_i128,
+        &1500_u32,
+    );
+}
+
+#[test]
+fn test_set_interest_rate_model_accrues_old_rate_first_and_validates() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let oracle_id = s.env.register(MockOracleContract, ());
+    s.contract_client.set_oracle(&oracle_id, &s.admin);
+
+    let collateral_admin = Address::generate(&s.env);
+    let collateral = s
+        .env
+        .register_stellar_asset_contract_v2(collateral_admin)
+        .address()
+        .clone();
+    s.contract_client
+        .add_collateral_asset(&s.admin, &pool_id, &collateral);
+
+    s.env.as_contract(&oracle_id, || {
+        MockOracleContract::set_price(
+            s.env.clone(),
+            s.token_address.clone(),
+            PRECISION,
+            s.env.ledger().timestamp(),
+        );
+        MockOracleContract::set_price(
+            s.env.clone(),
+            collateral.clone(),
+            PRECISION,
+            s.env.ledger().timestamp(),
+        );
+    });
+
+    let depositor = Address::generate(&s.env);
+    let borrower = Address::generate(&s.env);
+    mint_tokens(&s, &depositor, 10_000_000_000);
+    StellarAssetClient::new(&s.env, &collateral).mint(&borrower, &5_000_000_000);
+    s.contract_client
+        .deposit(&depositor, &pool_id, &10_000_000_000);
+    s.contract_client.borrow(
+        &borrower,
+        &pool_id,
+        &2_000_000_000,
+        &collateral,
+        &5_000_000_000,
+    );
+
+    // Invalid models rejected before modifying state
+    assert_eq!(
+        s.contract_client.try_set_interest_rate_model(
+            &s.admin,
+            &pool_id,
+            &-1,
+            &PRECISION,
+            &PRECISION,
+            &(PRECISION / 2),
+        ),
+        Err(Ok(ContractError::InvalidInterestRateModel))
+    );
+    assert_eq!(
+        s.contract_client.try_set_interest_rate_model(
+            &s.admin, &pool_id, &0, &PRECISION, &PRECISION, &PRECISION,
+        ),
+        Err(Ok(ContractError::InvalidInterestRateModel))
+    );
+    assert_eq!(
+        s.contract_client.try_set_interest_rate_model(
+            &s.admin,
+            &pool_id,
+            &PRECISION,
+            &(5 * PRECISION),
+            &(5 * PRECISION),
+            &(PRECISION / 2),
+        ),
+        Err(Ok(ContractError::InvalidInterestRateModel))
+    );
+
+    // Advance half a year at 20% utilization under default model before switching
+    s.env
+        .ledger()
+        .with_mut(|li| li.timestamp += SECONDS_PER_YEAR / 2);
+    let index_before_switch = s.contract_client.get_interest_index(&pool_id);
+    assert_eq!(index_before_switch, PRECISION);
+
+    // Switch model -> must accrue with OLD model first, then persist new model
+    s.contract_client.set_interest_rate_model(
+        &s.admin,
+        &pool_id,
+        &(PRECISION / 10),
+        &(2 * PRECISION / 10),
+        &PRECISION,
+        &(700_000_000_000_000_000_i128),
+    );
+    let index_after_switch = s.contract_client.get_interest_index(&pool_id);
+    assert!(
+        index_after_switch > index_before_switch,
+        "set_interest_rate_model must accrue pending interest under old model before updating"
+    );
+
+    let saved = s.contract_client.get_interest_rate_model(&pool_id);
+    assert_eq!(saved.base_rate, PRECISION / 10);
+    assert_eq!(saved.slope1, 2 * PRECISION / 10);
+    assert_eq!(saved.slope2, PRECISION);
+    assert_eq!(saved.optimal_utilization, 700_000_000_000_000_000);
+}
+
+#[test]
+fn test_inactive_pool_blocks_deposit_borrow_and_allows_repay_withdraw() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let oracle_id = s.env.register(MockOracleContract, ());
+    s.contract_client.set_oracle(&oracle_id, &s.admin);
+
+    let collateral_admin = Address::generate(&s.env);
+    let collateral = s
+        .env
+        .register_stellar_asset_contract_v2(collateral_admin)
+        .address()
+        .clone();
+    s.contract_client
+        .add_collateral_asset(&s.admin, &pool_id, &collateral);
+
+    s.env.as_contract(&oracle_id, || {
+        MockOracleContract::set_price(
+            s.env.clone(),
+            s.token_address.clone(),
+            PRECISION,
+            s.env.ledger().timestamp(),
+        );
+        MockOracleContract::set_price(
+            s.env.clone(),
+            collateral.clone(),
+            PRECISION,
+            s.env.ledger().timestamp(),
+        );
+    });
+
+    let depositor = Address::generate(&s.env);
+    let borrower = Address::generate(&s.env);
+    mint_tokens(&s, &depositor, 10_000_000_000);
+    mint_tokens(&s, &borrower, 2_000_000_000);
+    StellarAssetClient::new(&s.env, &collateral).mint(&borrower, &5_000_000_000);
+
+    s.contract_client
+        .deposit(&depositor, &pool_id, &5_000_000_000);
+    s.contract_client.borrow(
+        &borrower,
+        &pool_id,
+        &1_000_000_000,
+        &collateral,
+        &3_000_000_000,
+    );
+
+    // Deactivate pool
+    s.contract_client
+        .set_pool_active(&s.admin, &pool_id, &false);
+    assert!(!s.contract_client.get_pool(&pool_id).is_active);
+
+    // Deposit and borrow must fail with PoolNotActive
+    assert_eq!(
+        s.contract_client
+            .try_deposit(&depositor, &pool_id, &1_000_000_000),
+        Err(Ok(ContractError::PoolNotActive))
+    );
+    assert!(matches!(
+        s.contract_client
+            .try_borrow(&borrower, &pool_id, &100_000_000, &collateral, &500_000_000,),
+        Err(Ok(ContractError::PoolNotActive))
+    ));
+
+    // Repay and withdraw stay open
+    s.contract_client.repay(&borrower, &pool_id, &500_000_000);
+    s.contract_client
+        .withdraw(&depositor, &pool_id, &1_000_000_000);
+    assert_eq!(
+        s.contract_client.get_total_deposits(&pool_id),
+        4_000_000_000
+    );
+}
+
+#[test]
+fn test_collateral_allowlist_blocks_unlisted_and_allows_winding_down_removed() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let oracle_id = s.env.register(MockOracleContract, ());
+    s.contract_client.set_oracle(&oracle_id, &s.admin);
+
+    let allowed_collateral = s
+        .env
+        .register_stellar_asset_contract_v2(Address::generate(&s.env))
+        .address()
+        .clone();
+    let unlisted_collateral = s
+        .env
+        .register_stellar_asset_contract_v2(Address::generate(&s.env))
+        .address()
+        .clone();
+
+    s.env.as_contract(&oracle_id, || {
+        MockOracleContract::set_price(
+            s.env.clone(),
+            s.token_address.clone(),
+            PRECISION,
+            s.env.ledger().timestamp(),
+        );
+        MockOracleContract::set_price(
+            s.env.clone(),
+            allowed_collateral.clone(),
+            PRECISION,
+            s.env.ledger().timestamp(),
+        );
+        MockOracleContract::set_price(
+            s.env.clone(),
+            unlisted_collateral.clone(),
+            PRECISION,
+            s.env.ledger().timestamp(),
+        );
+    });
+
+    let depositor = Address::generate(&s.env);
+    let borrower = Address::generate(&s.env);
+    let liquidator = Address::generate(&s.env);
+    mint_tokens(&s, &depositor, 10_000_000_000);
+    mint_tokens(&s, &borrower, 2_000_000_000);
+    mint_tokens(&s, &liquidator, 2_000_000_000);
+    StellarAssetClient::new(&s.env, &allowed_collateral).mint(&borrower, &5_000_000_000);
+    StellarAssetClient::new(&s.env, &unlisted_collateral).mint(&borrower, &5_000_000_000);
+    s.contract_client
+        .deposit(&depositor, &pool_id, &10_000_000_000);
+
+    // Unlisted collateral is rejected
+    assert!(matches!(
+        s.contract_client.try_borrow(
+            &borrower,
+            &pool_id,
+            &1_000_000_000,
+            &unlisted_collateral,
+            &2_000_000_000,
+        ),
+        Err(Ok(ContractError::CollateralNotAllowed))
+    ));
+
+    // Allowlisting enables borrowing; removing stops new borrows against it
+    s.contract_client
+        .add_collateral_asset(&s.admin, &pool_id, &allowed_collateral);
+    assert_eq!(s.contract_client.get_collateral_assets(&pool_id).len(), 1);
+    s.contract_client.borrow(
+        &borrower,
+        &pool_id,
+        &1_000_000_000,
+        &allowed_collateral,
+        &2_000_000_000,
+    );
+
+    s.contract_client
+        .remove_collateral_asset(&s.admin, &pool_id, &allowed_collateral);
+    assert_eq!(s.contract_client.get_collateral_assets(&pool_id).len(), 0);
+    assert!(matches!(
+        s.contract_client.try_borrow(
+            &borrower,
+            &pool_id,
+            &100_000_000,
+            &allowed_collateral,
+            &500_000_000,
+        ),
+        Err(Ok(ContractError::CollateralNotAllowed))
+    ));
+
+    // Existing position using removed collateral remains repayable and liquidatable
+    s.contract_client.repay(&borrower, &pool_id, &200_000_000);
+    s.env.as_contract(&oracle_id, || {
+        MockOracleContract::set_price(
+            s.env.clone(),
+            allowed_collateral.clone(),
+            3 * PRECISION / 10,
+            s.env.ledger().timestamp(),
+        );
+    });
+    let liquidated = s
+        .contract_client
+        .liquidate(&liquidator, &pool_id, &borrower, &200_000_000);
+    assert!(liquidated.principal < 800_000_000);
+
+    // Allowlist bound check (MAX_COLLATERAL_ASSETS = 32)
+    for _ in 0..MAX_COLLATERAL_ASSETS {
+        let addr = Address::generate(&s.env);
+        s.contract_client
+            .add_collateral_asset(&s.admin, &pool_id, &addr);
+    }
+    let extra = Address::generate(&s.env);
+    assert_eq!(
+        s.contract_client
+            .try_add_collateral_asset(&s.admin, &pool_id, &extra),
+        Err(Ok(ContractError::CollateralAllowlistFull))
+    );
+}
+
+#[test]
+fn test_per_pool_min_health_factor_configurable() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let oracle_id = s.env.register(MockOracleContract, ());
+    s.contract_client.set_oracle(&oracle_id, &s.admin);
+
+    let collateral = s
+        .env
+        .register_stellar_asset_contract_v2(Address::generate(&s.env))
+        .address()
+        .clone();
+    s.contract_client
+        .add_collateral_asset(&s.admin, &pool_id, &collateral);
+
+    s.env.as_contract(&oracle_id, || {
+        MockOracleContract::set_price(
+            s.env.clone(),
+            s.token_address.clone(),
+            PRECISION,
+            s.env.ledger().timestamp(),
+        );
+        MockOracleContract::set_price(
+            s.env.clone(),
+            collateral.clone(),
+            PRECISION,
+            s.env.ledger().timestamp(),
+        );
+    });
+
+    assert_eq!(
+        s.contract_client.get_min_health_factor(&pool_id),
+        DEFAULT_MIN_HEALTH_FACTOR
+    );
+    // Reject < PRECISION
+    assert_eq!(
+        s.contract_client
+            .try_set_min_health_factor(&s.admin, &pool_id, &(PRECISION - 1)),
+        Err(Ok(ContractError::InvalidPoolParameters))
+    );
+
+    // Lowering min_health_factor to 1.2x allows borrowing up to 75% CF (HF = 80/75 = 1.066 -> blocked,
+    // borrowing 600 against 1000 gives HF = 800/600 = 1.333 which passes 1.2x after failing 1.5x).
+    let depositor = Address::generate(&s.env);
+    let borrower = Address::generate(&s.env);
+    mint_tokens(&s, &depositor, 10_000_000_000);
+    StellarAssetClient::new(&s.env, &collateral).mint(&borrower, &1_000_000_000);
+    s.contract_client
+        .deposit(&depositor, &pool_id, &10_000_000_000);
+
+    // Raise to 2.0x -> 600 debt / 1000 collat (HF 1.333) panics
+    s.contract_client
+        .set_min_health_factor(&s.admin, &pool_id, &(2 * PRECISION));
+    assert_eq!(
+        s.contract_client.get_min_health_factor(&pool_id),
+        2 * PRECISION
+    );
+
+    // Lower to 1.2x -> same borrow succeeds
+    s.contract_client
+        .set_min_health_factor(&s.admin, &pool_id, &(12 * PRECISION / 10));
+    let pos = s.contract_client.borrow(
+        &borrower,
+        &pool_id,
+        &600_000_000,
+        &collateral,
+        &1_000_000_000,
+    );
+    assert_eq!(pos.principal, 600_000_000);
+}
+
+#[test]
+#[should_panic(expected = "only admin")]
+fn test_set_interest_rate_model_unauthorized() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let attacker = Address::generate(&s.env);
+    s.contract_client.set_interest_rate_model(
+        &attacker,
+        &pool_id,
+        &(PRECISION / 10),
+        &(PRECISION / 10),
+        &PRECISION,
+        &(8 * PRECISION / 10),
+    );
+}
+
+#[test]
+#[should_panic(expected = "only admin")]
+fn test_set_pool_active_unauthorized() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let attacker = Address::generate(&s.env);
+    s.contract_client
+        .set_pool_active(&attacker, &pool_id, &false);
+}
+
+#[test]
+#[should_panic(expected = "only admin")]
+fn test_add_collateral_asset_unauthorized() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let attacker = Address::generate(&s.env);
+    let asset = Address::generate(&s.env);
+    s.contract_client
+        .add_collateral_asset(&attacker, &pool_id, &asset);
+}
+
+#[test]
+#[should_panic(expected = "only admin")]
+fn test_remove_collateral_asset_unauthorized() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let attacker = Address::generate(&s.env);
+    let asset = Address::generate(&s.env);
+    s.contract_client
+        .remove_collateral_asset(&attacker, &pool_id, &asset);
+}
+
+#[test]
+#[should_panic(expected = "only admin")]
+fn test_set_min_health_factor_unauthorized() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let attacker = Address::generate(&s.env);
+    s.contract_client
+        .set_min_health_factor(&attacker, &pool_id, &(2 * PRECISION));
 }

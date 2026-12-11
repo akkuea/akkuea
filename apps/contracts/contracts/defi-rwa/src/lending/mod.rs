@@ -10,9 +10,14 @@ mod pool;
 mod positions;
 mod valuation;
 
-pub use interest::{InterestRateModel, InterestStorage, PRECISION, SECONDS_PER_YEAR};
+pub use interest::{
+    InterestRateModel, InterestStorage, MAX_BORROW_RATE, PRECISION, SECONDS_PER_YEAR,
+};
 pub use keys::{lending_bump, LendingKey, OraclePriceSnapshot};
 pub use oracle::PriceOracle;
-pub use pool::{LendingPool, PoolStorage, DEFAULT_MIN_POSITION_DEBT};
+pub use pool::{
+    validate_pool_risk_params, LendingPool, PoolStorage, DEFAULT_MIN_HEALTH_FACTOR,
+    DEFAULT_MIN_POSITION_DEBT, MAX_COLLATERAL_ASSETS,
+};
 pub use positions::{BorrowPosition, DepositPosition, PositionStorage};
 pub use valuation::{Rounding, Valuation};

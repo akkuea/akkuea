@@ -112,6 +112,14 @@ pub enum LendingKey {
     /// Debt below which a liquidation may close the whole position
     /// Storage: Persistent
     PoolMinPositionDebt(String),
+
+    /// Allowlisted collateral asset addresses for a pool
+    /// Storage: Persistent
+    PoolCollateralAllowlist(String),
+
+    /// Minimum health factor enforced when opening or expanding a borrow
+    /// Storage: Persistent
+    PoolMinHealthFactor(String),
 }
 
 /// TTL bump amounts for lending storage

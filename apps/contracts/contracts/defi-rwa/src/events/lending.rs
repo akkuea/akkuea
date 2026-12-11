@@ -88,6 +88,36 @@ pub struct PoolPauseToggled {
     pub by_admin: Address,
 }
 
+/// Emitted when the SEP-40 oracle contract address changes
+#[contractevent]
+pub struct OracleUpdated {
+    pub old_oracle: Option<Address>,
+    pub new_oracle: Address,
+    pub by_admin: Address,
+}
+
+/// Emitted when global oracle guardrail config changes
+#[contractevent]
+pub struct OracleConfigUpdated {
+    pub old_max_age: u64,
+    pub new_max_age: u64,
+    pub old_min_price: i128,
+    pub new_min_price: i128,
+    pub by_admin: Address,
+}
+
+/// Emitted when per-asset oracle guardrail config is set or updated
+#[contractevent]
+pub struct AssetOracleConfigUpdated {
+    pub asset: Address,
+    pub max_age: u64,
+    pub min_price: i128,
+    pub max_price: i128,
+    pub max_deviation_bps: u32,
+    pub history_records: u32,
+    pub by_admin: Address,
+}
+
 /// Event helper functions for lending operations
 pub struct LendingEvents;
 
@@ -248,6 +278,63 @@ impl LendingEvents {
         PoolPauseToggled {
             pool_id,
             paused,
+            by_admin,
+        }
+        .publish(env);
+    }
+
+    /// Emitted when oracle contract address changes
+    pub fn oracle_updated(
+        env: &Env,
+        old_oracle: Option<Address>,
+        new_oracle: Address,
+        by_admin: Address,
+    ) {
+        OracleUpdated {
+            old_oracle,
+            new_oracle,
+            by_admin,
+        }
+        .publish(env);
+    }
+
+    /// Emitted when global oracle config changes
+    pub fn oracle_config_updated(
+        env: &Env,
+        old_max_age: u64,
+        new_max_age: u64,
+        old_min_price: i128,
+        new_min_price: i128,
+        by_admin: Address,
+    ) {
+        OracleConfigUpdated {
+            old_max_age,
+            new_max_age,
+            old_min_price,
+            new_min_price,
+            by_admin,
+        }
+        .publish(env);
+    }
+
+    /// Emitted when per-asset oracle config is set or updated
+    pub fn asset_oracle_config_updated(
+        env: &Env,
+        asset: Address,
+        max_age: u64,
+        min_price: i128,
+        max_price: i128,
+        max_deviation_bps: u32,
+        history_records: u32,
+        by_admin: Address,
+    ) {
+        AssetOracleConfigUpdated {
+            asset,
+            max_age,
+            min_price,
+            max_price,
+            max_deviation_bps,
+            history_records,
             by_admin,
         }
         .publish(env);

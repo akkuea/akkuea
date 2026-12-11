@@ -196,6 +196,12 @@ impl PositionStorage {
         Self::add_to_user_borrows(env, &position.borrower, &position.pool_id);
     }
 
+    /// Get borrow position without mutating persistent storage TTLs (for pure views)
+    pub fn peek_borrow(env: &Env, borrower: &Address, pool_id: &String) -> Option<BorrowPosition> {
+        let key = LendingKey::BorrowPosition(borrower.clone(), pool_id.clone());
+        env.storage().persistent().get(&key)
+    }
+
     /// Get borrow position
     pub fn get_borrow(env: &Env, borrower: &Address, pool_id: &String) -> Option<BorrowPosition> {
         let key = LendingKey::BorrowPosition(borrower.clone(), pool_id.clone());

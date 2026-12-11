@@ -11,7 +11,7 @@ mod positions;
 mod valuation;
 
 pub use interest::{InterestRateModel, InterestStorage, PRECISION, SECONDS_PER_YEAR};
-pub use keys::{lending_bump, LendingKey, OraclePriceSnapshot};
+pub use keys::{lending_bump, AssetOracleConfig, LendingKey, OraclePriceSnapshot};
 pub use oracle::PriceOracle;
 pub use pool::{LendingPool, PoolStorage, DEFAULT_MIN_POSITION_DEBT};
 pub use positions::{BorrowPosition, DepositPosition, PositionStorage};

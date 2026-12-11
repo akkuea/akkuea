@@ -20,8 +20,9 @@ pub use lending::{
         BadDebtWrittenOffEvent, DepositEvent, PoolCreatedEvent, ReservesWithdrawnEvent,
         WithdrawEvent,
     },
-    lending_bump, BorrowPosition, DepositPosition, InterestRateModel, InterestStorage, LendingKey,
-    LendingPool, OraclePriceSnapshot, PoolStorage, PositionStorage, PRECISION, SECONDS_PER_YEAR,
+    lending_bump, AssetOracleConfig, BorrowPosition, DepositPosition, InterestRateModel,
+    InterestStorage, LendingKey, LendingPool, OraclePriceSnapshot, PoolStorage, PositionStorage,
+    PRECISION, SECONDS_PER_YEAR,
 };
 
 pub use access::*;
@@ -1288,30 +1289,91 @@ impl PropertyTokenContract {
     pub fn set_oracle(env: Env, oracle_address: Address, caller: Address) {
         caller.require_auth();
         AdminControl::require_admin(&env, &caller).unwrap_or_else(|e| panic_with_error!(&env, e));
+        let old_oracle = PriceOracle::get_oracle_address(&env).ok();
         PriceOracle::set_oracle_address(&env, &oracle_address);
+        LendingEvents::oracle_updated(&env, old_oracle, oracle_address, caller);
     }
 
-    /// Configure oracle guardrail parameters.
+    /// Configure global oracle guardrail parameters.
     ///
-    /// * `max_age`   – maximum acceptable price age in seconds (0 = use default 3600).
-    /// * `min_price` – minimum normalized price (floor). Set to 0 to disable.
+    /// * `max_age`   - maximum acceptable price age in seconds (0 resets to default 3600).
+    /// * `min_price` - minimum normalized price (floor). Set to 0 to disable.
     pub fn set_oracle_config(env: Env, caller: Address, max_age: u64, min_price: i128) {
         caller.require_auth();
         AdminControl::require_admin(&env, &caller).unwrap_or_else(|e| panic_with_error!(&env, e));
-        if max_age > 0 {
-            PriceOracle::set_max_age(&env, max_age);
+        if min_price < 0 {
+            panic_with_error!(&env, ContractError::InvalidOracleConfig);
         }
+        let old_max_age = PriceOracle::get_max_age(&env);
+        let old_min_price = PriceOracle::get_min_price(&env);
+        PriceOracle::set_max_age(&env, max_age);
         PriceOracle::set_min_price(&env, min_price);
+        let new_max_age = PriceOracle::get_max_age(&env);
+        LendingEvents::oracle_config_updated(
+            &env,
+            old_max_age,
+            new_max_age,
+            old_min_price,
+            min_price,
+            caller,
+        );
+    }
+
+    /// Configure per-asset oracle guardrails (staleness, bounds, deviation check).
+    pub fn set_asset_oracle_config(
+        env: Env,
+        caller: Address,
+        asset: Address,
+        max_age: u64,
+        min_price: i128,
+        max_price: i128,
+        max_deviation_bps: u32,
+        history_records: u32,
+    ) -> Result<(), ContractError> {
+        caller.require_auth();
+        AdminControl::require_admin(&env, &caller)?;
+        let config = AssetOracleConfig {
+            max_age,
+            min_price,
+            max_price,
+            max_deviation_bps,
+            history_records,
+        };
+        PriceOracle::set_asset_config(&env, &asset, &config)?;
+        LendingEvents::asset_oracle_config_updated(
+            &env,
+            asset,
+            max_age,
+            min_price,
+            max_price,
+            max_deviation_bps,
+            history_records,
+            caller,
+        );
+        Ok(())
+    }
+
+    /// Remove per-asset oracle overrides so the asset falls back to global defaults.
+    pub fn clear_asset_oracle_config(env: Env, caller: Address, asset: Address) {
+        caller.require_auth();
+        AdminControl::require_admin(&env, &caller).unwrap_or_else(|e| panic_with_error!(&env, e));
+        PriceOracle::clear_asset_config(&env, &asset);
+        LendingEvents::asset_oracle_config_updated(&env, asset, 0, 0, 0, 0, 0, caller);
     }
 
     // ─── Query Views ────────────────────────────
 
-    /// Return the current oracle guardrail parameters: `(max_age, min_price)`.
+    /// Return the current global oracle guardrail parameters: `(max_age, min_price)`.
     pub fn get_oracle_config(env: Env) -> (u64, i128) {
         (
             PriceOracle::get_max_age(&env),
             PriceOracle::get_min_price(&env),
         )
+    }
+
+    /// Return the per-asset oracle guardrail parameters if configured.
+    pub fn get_asset_oracle_config(env: Env, asset: Address) -> Option<AssetOracleConfig> {
+        PriceOracle::get_asset_config(&env, &asset)
     }
 
     pub fn get_balance(env: Env, property_id: u64, owner: Address) -> u64 {
@@ -1368,7 +1430,7 @@ impl PropertyTokenContract {
         pool_id: String,
     ) -> Result<i128, ContractError> {
         let position =
-            PositionStorage::get_borrow(&env, &user, &pool_id).expect("borrow position not found");
+            PositionStorage::peek_borrow(&env, &user, &pool_id).expect("borrow position not found");
         let pool = PoolStorage::get(&env, &pool_id).expect("pool not found");
         let current_debt = PositionStorage::calculate_current_debt(&env, &position)?;
         let valuation = value_position(

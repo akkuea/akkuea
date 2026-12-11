@@ -248,11 +248,7 @@ impl PositionStorage {
         let collateral_released = if remaining_debt == 0 {
             position.collateral_amount
         } else {
-            position
-                .collateral_amount
-                .checked_mul(repaid_amount)
-                .and_then(|value| value.checked_div(current_debt))
-                .ok_or(ContractError::BalanceOverflow)?
+            0
         };
 
         if remaining_debt == 0 {

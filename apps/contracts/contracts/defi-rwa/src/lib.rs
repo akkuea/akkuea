@@ -842,6 +842,108 @@ impl PropertyTokenContract {
         Ok(position)
     }
 
+    /// Add collateral to an existing borrow position without taking new debt.
+    ///
+    /// Works even while the contract or pool is paused because adding collateral
+    /// strictly improves position solvency. Does not require an oracle price.
+    pub fn add_collateral(
+        env: Env,
+        borrower: Address,
+        pool_id: String,
+        amount: i128,
+    ) -> Result<BorrowPosition, ContractError> {
+        borrower.require_auth();
+        if amount <= 0 {
+            return Err(ContractError::InvalidCollateralAmount);
+        }
+
+        let pool = PoolStorage::get(&env, &pool_id).ok_or(ContractError::PoolNotAvailable)?;
+        if !pool.is_active {
+            return Err(ContractError::PoolNotAvailable);
+        }
+
+        let mut position = PositionStorage::get_borrow(&env, &borrower, &pool_id)
+            .ok_or(ContractError::BorrowPositionNotFound)?;
+        let new_collateral = position
+            .collateral_amount
+            .checked_add(amount)
+            .ok_or(ContractError::BalanceOverflow)?;
+        position.collateral_amount = new_collateral;
+
+        // Effects before interactions: persist position before pulling tokens.
+        PositionStorage::set_borrow(&env, &position);
+
+        let collateral_token = token::Client::new(&env, &position.collateral_asset);
+        collateral_token.transfer(&borrower, &env.current_contract_address(), &amount);
+
+        LendingEvents::collateral_added(&env, pool_id, borrower, amount, new_collateral);
+        Ok(position)
+    }
+
+    /// Withdraw excess collateral from an existing borrow position while keeping
+    /// the health factor at or above the minimum threshold enforced by `borrow`.
+    pub fn withdraw_collateral(
+        env: Env,
+        borrower: Address,
+        pool_id: String,
+        amount: i128,
+    ) -> Result<BorrowPosition, ContractError> {
+        borrower.require_auth();
+        PauseControl::require_not_paused(&env)?;
+        if amount <= 0 {
+            return Err(ContractError::InvalidCollateralAmount);
+        }
+
+        let pool = PoolStorage::get(&env, &pool_id).ok_or(ContractError::PoolNotAvailable)?;
+        if !pool.is_active {
+            return Err(ContractError::PoolNotAvailable);
+        }
+        PoolStorage::require_not_paused(&env, &pool_id)?;
+
+        accrue_interest_internal(&env, &pool_id)?;
+
+        let mut position = PositionStorage::get_borrow(&env, &borrower, &pool_id)
+            .ok_or(ContractError::BorrowPositionNotFound)?;
+        if amount > position.collateral_amount {
+            return Err(ContractError::InsufficientCollateral);
+        }
+        let new_collateral = position
+            .collateral_amount
+            .checked_sub(amount)
+            .ok_or(ContractError::InsufficientCollateral)?;
+
+        let current_debt = PositionStorage::calculate_current_debt(&env, &position)?;
+        let valuation = value_position(
+            &env,
+            &pool,
+            &position.collateral_asset,
+            new_collateral,
+            current_debt,
+        )?;
+        let health_factor = PositionStorage::calculate_health_factor(
+            valuation.collateral_value,
+            valuation.debt_value,
+            pool.liquidation_threshold,
+        )?;
+        let min_health_factor = 15_i128
+            .checked_mul(PRECISION)
+            .and_then(|value| value.checked_div(10))
+            .ok_or(ContractError::BalanceOverflow)?;
+        if health_factor < min_health_factor {
+            return Err(ContractError::HealthFactorTooLow);
+        }
+
+        position.collateral_amount = new_collateral;
+        // Effects before interactions: persist position before releasing tokens.
+        PositionStorage::set_borrow(&env, &position);
+
+        let collateral_token = token::Client::new(&env, &position.collateral_asset);
+        collateral_token.transfer(&env.current_contract_address(), &borrower, &amount);
+
+        LendingEvents::collateral_withdrawn(&env, pool_id, borrower, amount, new_collateral);
+        Ok(position)
+    }
+
     /// Liquidate an underwater borrow position.
     ///
     /// A position is eligible for liquidation when its health factor drops below 1.0
@@ -1131,12 +1233,14 @@ impl PropertyTokenContract {
         let pool_token = token::Client::new(&env, &pool.asset_address);
         pool_token.transfer(&borrower, &env.current_contract_address(), &repaid_amount);
 
-        let collateral_token = token::Client::new(&env, &position.collateral_asset);
-        collateral_token.transfer(
-            &env.current_contract_address(),
-            &borrower,
-            &collateral_released,
-        );
+        if collateral_released > 0 {
+            let collateral_token = token::Client::new(&env, &position.collateral_asset);
+            collateral_token.transfer(
+                &env.current_contract_address(),
+                &borrower,
+                &collateral_released,
+            );
+        }
 
         let current_index = InterestStorage::get_interest_index(&env, &pool_id);
         let result_position = match &updated_position {

@@ -13,6 +13,7 @@ import {
 } from '../db/schema';
 import type { DbTransaction } from '../db/types';
 import { BaseRepository } from './BaseRepository';
+import { ApiError } from '../errors/ApiError';
 
 export interface LendingPoolFilter {
   asset?: string;
@@ -135,18 +136,32 @@ export class LendingRepository extends BaseRepository<
         .where(
           and(eq(depositPositions.poolId, poolId), eq(depositPositions.depositorId, depositorId)),
         )
+        .for('update')
         .limit(1);
 
       if (!existing) return undefined;
 
-      const newAmount = parseFloat(existing.amount) - parseFloat(amount);
-      const newShares = parseFloat(existing.shares) - parseFloat(amount);
+      const toMicro = (val: string): bigint => {
+        const [whole = '0', frac = ''] = val.trim().split('.');
+        const padded = (frac + '0000000').slice(0, 7);
+        return BigInt(whole || '0') * 10_000_000n + BigInt(padded);
+      };
+
+      const existingMicro = toMicro(existing.amount);
+      const withdrawMicro = toMicro(amount);
+      if (withdrawMicro > existingMicro) {
+        throw new ApiError(
+          400,
+          'INSUFFICIENT_BALANCE',
+          'Withdrawal amount exceeds user deposit balance',
+        );
+      }
 
       const [updated] = await tx
         .update(depositPositions)
         .set({
-          amount: Math.max(0, newAmount).toFixed(7),
-          shares: Math.max(0, newShares).toFixed(7),
+          amount: sql`${depositPositions.amount}::numeric - ${amount}::numeric`,
+          shares: sql`GREATEST(${depositPositions.shares}::numeric - ${amount}::numeric, 0)`,
         })
         .where(eq(depositPositions.id, existing.id))
         .returning();

@@ -4,6 +4,10 @@ import { z } from "zod";
 import { verifyPrivyWalletOwnership } from "@/lib/privy-server";
 import { PRIVY_APP_CREDENTIAL_ENV, PRIVY_APP_ID_ENV } from "@/lib/privy-env";
 import { pilotNetworkPassphrase } from "@/services/pilot/config";
+import {
+  SIGNING_POLICY_REJECTED,
+  validateSigningPolicy,
+} from "@/lib/privy-sign-policy";
 
 const isStellarPublicKey = (val: string): boolean => {
   try {
@@ -145,6 +149,28 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // Reject fee bump envelopes before deserializing, so the policy error code
+  // is used instead of the generic "Invalid transaction XDR." and Privy is
+  // never called.
+  let envelopeType: string | undefined;
+  try {
+    const env = xdr.TransactionEnvelope.fromXdr(txXdr, "base64");
+    envelopeType = env.type;
+  } catch {
+    // Will be caught below as invalid XDR.
+  }
+  if (envelopeType === "envelopeTypeTxFeeBump") {
+    console.error("[privy/sign] Signing policy rejected: fee bump envelope");
+    return NextResponse.json(
+      {
+        error: "Transaction not allowed for signing.",
+        code: SIGNING_POLICY_REJECTED,
+        reason: "Fee bump transactions are not allowed.",
+      },
+      { status: 400 },
+    );
+  }
+
   let tx: Transaction;
   try {
     tx = new Transaction(txXdr, networkPassphrase);
@@ -171,6 +197,20 @@ export async function POST(req: NextRequest) {
   if (hasInvalidOpSource) {
     return NextResponse.json(
       { error: "Operation source account does not match wallet address." },
+      { status: 400 },
+    );
+  }
+
+  // Signing policy: restrict to the app's own contract calls only.
+  const policy = validateSigningPolicy(tx);
+  if (!policy.ok) {
+    console.error(`[privy/sign] Signing policy rejected: ${policy.reason}`);
+    return NextResponse.json(
+      {
+        error: "Transaction not allowed for signing.",
+        code: policy.code,
+        reason: policy.reason,
+      },
       { status: 400 },
     );
   }

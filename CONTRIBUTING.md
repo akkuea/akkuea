@@ -64,7 +64,7 @@ These rules apply on GitHub and in the [Akkuea Telegram group](https://t.me/Akku
 - **Be respectful at all times.** See the [Code of Conduct](#code-of-conduct).
 - **No calls.** Do not call maintainers or other contributors through Telegram, WhatsApp, or a phone number. Calls will very likely get you blocked.
 - **Private messages do not raise your chances.** Messaging a maintainer privately does not get you assigned sooner. Ask questions in the Telegram group or in the issue thread, where everyone benefits from the answer.
-- **Apply through the official platform.** Drips Wave issues are applied for on the [Drips](https://drips.network) website. GrantFox campaign issues are applied for on the [GrantFox](https://grantfox.xyz) website. A comment, a Telegram message, or a DM is not an application.
+- **Apply through the official platform.** Drips Wave issues are applied for on the [Drips Wave](https://www.drips.network/wave) website. GrantFox campaign issues are applied for on the [GrantFox](https://contribute.grantfox.xyz) website. A comment, a Telegram message, or a DM is not an application.
 - **Work only on issues assigned to you.** A pull request that closes an issue assigned to someone else is closed automatically.
 - **Verify before you open a pull request.** Make sure the pull request does what the issue asks and that every workflow passes. Run `make check` locally first.
 - **Stay active.** If you go quiet after being assigned or after a review, you get a reminder. If there is still no reply, you are unassigned and the pull request is closed.

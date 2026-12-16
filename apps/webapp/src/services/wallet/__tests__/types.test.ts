@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
   canSignAuthEntries,
+  canSignMessages,
   isSignableWalletProvider,
   type WalletProvider,
 } from "../types";
@@ -59,5 +60,33 @@ describe("canSignAuthEntries", () => {
       signAuthEntry: async () => "signed-auth-entry",
     };
     expect(canSignAuthEntries(provider)).toBe(true);
+  });
+});
+
+describe("canSignMessages", () => {
+  it("is false for a provider without signMessage", () => {
+    const txOnlyProvider = {
+      ...baseProvider(),
+      signTransaction: async () => "signed-tx",
+    };
+    expect(canSignMessages(baseProvider())).toBe(false);
+    expect(canSignMessages(txOnlyProvider)).toBe(false);
+  });
+
+  it("is false for a provider that exposes signMessage without signTransaction", () => {
+    const partialProvider = {
+      ...baseProvider(),
+      signMessage: async () => "signed-message",
+    };
+    expect(canSignMessages(partialProvider)).toBe(false);
+  });
+
+  it("is true for a provider implementing both signTransaction and signMessage", () => {
+    const provider = {
+      ...baseProvider(),
+      signTransaction: async () => "signed-tx",
+      signMessage: async () => "signed-message",
+    };
+    expect(canSignMessages(provider)).toBe(true);
   });
 });

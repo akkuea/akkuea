@@ -78,3 +78,35 @@ export function canSignAuthEntries(
     typeof provider.signAuthEntry === "function"
   );
 }
+
+/**
+ * Optional extension for providers that can sign a UTF-8 message following
+ * SEP-53 (`sha256("Stellar Signed Message:\n" + message)`).
+ *
+ * Used for API session authentication (`/auth/challenge` -> `/auth/session`).
+ * Providers that only sign transactions (Privy, smart accounts, Pollar) do not
+ * implement this interface.
+ */
+export interface MessageSigningProvider extends SignableWalletProvider {
+  /**
+   * @param message - Exact challenge message issued by the API.
+   * @param address - Stellar address expected to sign the message.
+   * @param networkPassphrase - Network passphrase for the active session.
+   * @returns Base64-encoded SEP-53 Ed25519 signature.
+   */
+  signMessage: (
+    message: string,
+    address: string,
+    networkPassphrase: string,
+  ) => Promise<string>;
+}
+
+export function canSignMessages(
+  provider: WalletProvider,
+): provider is MessageSigningProvider {
+  return (
+    isSignableWalletProvider(provider) &&
+    "signMessage" in provider &&
+    typeof provider.signMessage === "function"
+  );
+}

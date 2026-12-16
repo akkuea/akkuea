@@ -1,5 +1,6 @@
 export * from "./types";
 export * from "./client";
+export * from "./auth";
 export { propertyApi } from "./properties";
 export { lendingApi } from "./lending";
 export { userApi } from "./users";

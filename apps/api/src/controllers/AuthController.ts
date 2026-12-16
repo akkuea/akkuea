@@ -1,11 +1,36 @@
+import { createHash } from 'node:crypto';
 import { Keypair } from '@stellar/stellar-sdk';
 import { ApiError } from '../errors/ApiError';
 import { userRepository } from '../repositories/UserRepository';
 
-// In-memory store for challenges (nonce)
-// Format: Map<stellarAddress, { nonce: string, expiresAt: number }>
+const SEP53_MESSAGE_PREFIX = 'Stellar Signed Message:\n';
+
+/**
+ * Formats the human-readable sign-in message for a challenge nonce so wallets
+ * display the app name and purpose to the user before signing.
+ */
+export function formatSignInMessage(nonce: string): string {
+  return `Akkuea sign-in: ${nonce}`;
+}
+
+/**
+ * Computes the SEP-53 message digest: sha256("Stellar Signed Message:\n" + message).
+ */
+export function hashSep53Message(message: string): Buffer {
+  return createHash('sha256')
+    .update(
+      Buffer.concat([Buffer.from(SEP53_MESSAGE_PREFIX, 'utf8'), Buffer.from(message, 'utf8')]),
+    )
+    .digest();
+}
+
+// In-memory store for challenges (nonce + exact message to sign)
+// Format: Map<stellarAddress, { nonce: string, message: string, expiresAt: number }>
 /** @internal Exported for test access only - do not use outside of test suites. */
-export const challengeStore = new Map<string, { nonce: string; expiresAt: number }>();
+export const challengeStore = new Map<
+  string,
+  { nonce: string; message: string; expiresAt: number }
+>();
 
 const CHALLENGE_EXPIRATION_MS = 1000 * 60 * 5; // 5 minutes
 
@@ -99,13 +124,14 @@ export class AuthController {
       );
     }
 
-    // Generate a secure random nonce
+    // Generate a secure random nonce and human-readable sign-in message
     const nonce = crypto.randomUUID();
+    const message = formatSignInMessage(nonce);
     const expiresAt = Date.now() + CHALLENGE_EXPIRATION_MS;
 
-    challengeStore.set(stellarAddress, { nonce, expiresAt });
+    challengeStore.set(stellarAddress, { nonce, message, expiresAt });
 
-    return this.jsonResponse({ nonce, expiresAt });
+    return this.jsonResponse({ nonce, message, expiresAt });
   }
 
   /**
@@ -146,18 +172,23 @@ export class AuthController {
 
     try {
       const keypair = Keypair.fromPublicKey(stellarAddress);
-      // signature is usually base64 or hex encoded in API requests. Assuming hex or base64.
-      // The client signs the nonce (string). We need to verify it.
-      // Usually signature is passed as base64 string.
-      const isValid = keypair.verify(
-        Buffer.from(challenge.nonce),
-        Buffer.from(signature, 'base64'),
-      );
+      const signatureBytes = Buffer.from(signature, 'base64');
+      if (signatureBytes.length !== 64) {
+        throw new ApiError(401, 'INVALID_SIGNATURE', 'Signature verification failed');
+      }
+      // Verify the SEP-53 signature over sha256("Stellar Signed Message:\n" + message).
+      // Raw-bytes signatures are intentionally rejected so every session signature
+      // is bound to the app name, sign-in purpose, and SEP-53 domain separator.
+      const messageHash = hashSep53Message(challenge.message);
+      const isValid = keypair.verify(messageHash, signatureBytes);
 
       if (!isValid) {
         throw new ApiError(401, 'INVALID_SIGNATURE', 'Signature verification failed');
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof ApiError) {
+        throw error;
+      }
       throw new ApiError(401, 'INVALID_SIGNATURE', 'Failed to parse signature or public key');
     }
 

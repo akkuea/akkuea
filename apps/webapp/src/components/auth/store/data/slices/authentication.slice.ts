@@ -13,6 +13,7 @@ const initialState = {
   pendingAction: null,
   selectedWalletId: null,
   network: "testnet" as const,
+  apiAuthStatus: "idle" as const,
 };
 
 export const useAuthenticationStore = create<AuthenticationStore>()(
@@ -27,6 +28,7 @@ export const useAuthenticationStore = create<AuthenticationStore>()(
       setIsConnecting: (isConnecting) => set({ isConnecting }),
       setSelectedWalletId: (walletId) => set({ selectedWalletId: walletId }),
       setNetwork: (network) => set({ network }),
+      setApiAuthStatus: (apiAuthStatus) => set({ apiAuthStatus }),
       setPendingAction: (action) => set({ pendingAction: action }),
       triggerReconnectionPrompt: (action) =>
         set((state) => ({
@@ -43,6 +45,7 @@ export const useAuthenticationStore = create<AuthenticationStore>()(
           balanceError: null,
           isConnected: false,
           selectedWalletId: null,
+          apiAuthStatus: "idle",
         }),
       reset: () => set(initialState),
     }),

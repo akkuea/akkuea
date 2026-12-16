@@ -63,8 +63,12 @@ function invocation(
   functionName: string,
   args: unknown[],
   contractAddress: string = PAYOUT_CONTRACT_ID,
+  envelope: { source?: string; sequence?: string; fee?: string } = {},
 ) {
   return {
+    source: envelope.source ?? "GOPERATOR",
+    sequence: envelope.sequence ?? "1",
+    fee: envelope.fee ?? "100",
     operations: [
       {
         type: "invokeHostFunction",
@@ -681,6 +685,7 @@ describe("finalizeAndSubmitExecuteDistribution", () => {
     await expect(
       finalizeAndSubmitExecuteDistribution({
         payloadJson: "payload",
+        expectedPayloadJson: "prepared-payload",
         operatorAddress: "GSOMEONEELSE",
         signTransaction: async (xdr: string) => xdr,
       }),
@@ -701,13 +706,177 @@ describe("finalizeAndSubmitExecuteDistribution", () => {
     await expect(
       finalizeAndSubmitExecuteDistribution({
         payloadJson: "payload",
+        expectedPayloadJson: "prepared-payload",
         operatorAddress: OPERATOR,
         signTransaction: async (xdr: string) => xdr,
       }),
     ).rejects.toMatchObject({ reason: "not_ready_to_finalize" });
   });
 
-  it("signs and submits once every signature is collected", async () => {
+  it("signs and submits once every signature is collected and only the ally auth entry differs", async () => {
+    mockPayout.fromJSON.execute_distribution = (json) =>
+      makeTx({
+        built: invocation("execute_distribution", [
+          OPERATOR,
+          ALLY,
+          "2026-03",
+          BigInt(9_108_000),
+        ]),
+        needsNonInvokerSigningBy: () =>
+          json === "prepared-payload" ? [ALLY] : [],
+      });
+    mockPayout.get_evidence = async () => ({
+      result: { status: { tag: "Approved" } },
+    });
+    const { hash } = await finalizeAndSubmitExecuteDistribution({
+      payloadJson: "returned-payload",
+      expectedPayloadJson: "prepared-payload",
+      operatorAddress: OPERATOR,
+      signTransaction: async (xdr: string) => xdr,
+    });
+    expect(hash).toBe("abcdef123456");
+  });
+
+  it("rejects a returned payload whose invocation argument differs before signing", async () => {
+    const signMock = mock(async () => {});
+    const walletSignMock = mock(async (xdr: string) => xdr);
+    mockPayout.fromJSON.execute_distribution = (json) =>
+      makeTx({
+        built: invocation("execute_distribution", [
+          OPERATOR,
+          ALLY,
+          json === "prepared-payload" ? "2026-03" : "2026-04",
+          BigInt(9_108_000),
+        ]),
+        needsNonInvokerSigningBy: () =>
+          json === "prepared-payload" ? [ALLY] : [],
+        sign: signMock,
+      });
+    await expect(
+      finalizeAndSubmitExecuteDistribution({
+        payloadJson: "tampered-payload",
+        expectedPayloadJson: "prepared-payload",
+        operatorAddress: OPERATOR,
+        signTransaction: walletSignMock,
+      }),
+    ).rejects.toMatchObject({ reason: "payload_mismatch" });
+    expect(signMock).not.toHaveBeenCalled();
+    expect(walletSignMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a returned payload with a lowered EURC floor before signing", async () => {
+    const signMock = mock(async () => {});
+    const walletSignMock = mock(async (xdr: string) => xdr);
+    mockPayout.fromJSON.execute_distribution = (json) =>
+      makeTx({
+        built: invocation("execute_distribution", [
+          OPERATOR,
+          ALLY,
+          "2026-03",
+          json === "prepared-payload" ? BigInt(9_108_000) : BigInt(0),
+        ]),
+        needsNonInvokerSigningBy: () =>
+          json === "prepared-payload" ? [ALLY] : [],
+        sign: signMock,
+      });
+    await expect(
+      finalizeAndSubmitExecuteDistribution({
+        payloadJson: "tampered-payload",
+        expectedPayloadJson: "prepared-payload",
+        operatorAddress: OPERATOR,
+        signTransaction: walletSignMock,
+      }),
+    ).rejects.toMatchObject({ reason: "payload_mismatch" });
+    expect(signMock).not.toHaveBeenCalled();
+    expect(walletSignMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a returned payload with a different contract id or function name before signing", async () => {
+    const signMock = mock(async () => {});
+    const walletSignMock = mock(async (xdr: string) => xdr);
+
+    mockPayout.fromJSON.execute_distribution = (json) =>
+      makeTx({
+        built: invocation(
+          "execute_distribution",
+          [OPERATOR, ALLY, "2026-03", BigInt(0)],
+          json === "prepared-payload" ? PAYOUT_CONTRACT_ID : "CIMPOSTOR",
+        ),
+        needsNonInvokerSigningBy: () => [],
+        sign: signMock,
+      });
+    await expect(
+      finalizeAndSubmitExecuteDistribution({
+        payloadJson: "tampered-contract",
+        expectedPayloadJson: "prepared-payload",
+        operatorAddress: OPERATOR,
+        signTransaction: walletSignMock,
+      }),
+    ).rejects.toMatchObject({ reason: "payload_mismatch" });
+
+    mockPayout.fromJSON.execute_distribution = (json) =>
+      makeTx({
+        built: invocation(
+          json === "prepared-payload" ? "execute_distribution" : "exit",
+          json === "prepared-payload"
+            ? [OPERATOR, ALLY, "2026-03", BigInt(0)]
+            : [OPERATOR, ALLY, "hijack"],
+        ),
+        needsNonInvokerSigningBy: () => [],
+        sign: signMock,
+      });
+    await expect(
+      finalizeAndSubmitExecuteDistribution({
+        payloadJson: "tampered-function",
+        expectedPayloadJson: "prepared-payload",
+        operatorAddress: OPERATOR,
+        signTransaction: walletSignMock,
+      }),
+    ).rejects.toMatchObject({ reason: "payload_mismatch" });
+
+    expect(signMock).not.toHaveBeenCalled();
+    expect(walletSignMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a returned payload whose envelope source account, sequence, or fee differs before signing", async () => {
+    const cases: Array<{
+      label: string;
+      envelope: { source?: string; sequence?: string; fee?: string };
+    }> = [
+      { label: "source", envelope: { source: "GATTACKER" } },
+      { label: "sequence", envelope: { sequence: "999" } },
+      { label: "fee", envelope: { fee: "99999999" } },
+    ];
+
+    for (const { envelope } of cases) {
+      const signMock = mock(async () => {});
+      const walletSignMock = mock(async (xdr: string) => xdr);
+      mockPayout.fromJSON.execute_distribution = (json) =>
+        makeTx({
+          built: invocation(
+            "execute_distribution",
+            [OPERATOR, ALLY, "2026-03", BigInt(0)],
+            PAYOUT_CONTRACT_ID,
+            json === "prepared-payload" ? {} : envelope,
+          ),
+          needsNonInvokerSigningBy: () =>
+            json === "prepared-payload" ? [ALLY] : [],
+          sign: signMock,
+        });
+      await expect(
+        finalizeAndSubmitExecuteDistribution({
+          payloadJson: "tampered-envelope",
+          expectedPayloadJson: "prepared-payload",
+          operatorAddress: OPERATOR,
+          signTransaction: walletSignMock,
+        }),
+      ).rejects.toMatchObject({ reason: "payload_mismatch" });
+      expect(signMock).not.toHaveBeenCalled();
+      expect(walletSignMock).not.toHaveBeenCalled();
+    }
+  });
+
+  it("throws when the network returns no transaction hash", async () => {
     mockPayout.fromJSON.execute_distribution = () =>
       makeTx({
         built: invocation("execute_distribution", [
@@ -717,16 +886,21 @@ describe("finalizeAndSubmitExecuteDistribution", () => {
           BigInt(0),
         ]),
         needsNonInvokerSigningBy: () => [],
+        send: async () => ({ sendTransactionResponse: {} }),
       });
     mockPayout.get_evidence = async () => ({
       result: { status: { tag: "Approved" } },
     });
-    const { hash } = await finalizeAndSubmitExecuteDistribution({
-      payloadJson: "payload",
-      operatorAddress: OPERATOR,
-      signTransaction: async (xdr: string) => xdr,
-    });
-    expect(hash).toBe("abcdef123456");
+    await expect(
+      finalizeAndSubmitExecuteDistribution({
+        payloadJson: "payload",
+        expectedPayloadJson: "prepared-payload",
+        operatorAddress: OPERATOR,
+        signTransaction: async (xdr: string) => xdr,
+      }),
+    ).rejects.toThrow(
+      "The transaction was signed but the network returned no transaction hash, so it cannot be confirmed as submitted. Check the explorer before trying again.",
+    );
   });
 
   it("refuses to finalize once the cycle's evidence status has changed since the request was prepared", async () => {
@@ -746,6 +920,7 @@ describe("finalizeAndSubmitExecuteDistribution", () => {
     await expect(
       finalizeAndSubmitExecuteDistribution({
         payloadJson: "payload",
+        expectedPayloadJson: "prepared-payload",
         operatorAddress: OPERATOR,
         signTransaction: async (xdr: string) => xdr,
       }),
@@ -776,6 +951,7 @@ describe("finalizeAndSubmitExecuteDistribution", () => {
     await expect(
       finalizeAndSubmitExecuteDistribution({
         payloadJson: "payload",
+        expectedPayloadJson: "prepared-payload",
         operatorAddress: OPERATOR,
         signTransaction: async (xdr: string) => xdr,
       }),
@@ -908,6 +1084,84 @@ describe("coSignRecordEvidenceAsAlly", () => {
 });
 
 describe("finalizeAndSubmitRecordEvidence", () => {
+  it("signs and submits when the returned payload matches the prepared one and only the ally auth entry differs", async () => {
+    mockPayout.fromJSON.record_evidence = (json) =>
+      makeTx({
+        built: invocation("record_evidence", [
+          OPERATOR,
+          ALLY,
+          "2026-03",
+          new Uint8Array(32).fill(7),
+          "https://example.com/statement",
+          BigInt(500_0000000),
+        ]),
+        needsNonInvokerSigningBy: () =>
+          json === "prepared-payload" ? [ALLY] : [],
+      });
+    const { hash } = await finalizeAndSubmitRecordEvidence({
+      payloadJson: "returned-payload",
+      expectedPayloadJson: "prepared-payload",
+      operatorAddress: OPERATOR,
+      signTransaction: async (xdr: string) => xdr,
+    });
+    expect(hash).toBe("abcdef123456");
+  });
+
+  it("rejects a returned payload with a mismatched argument before signing", async () => {
+    const signMock = mock(async () => {});
+    const walletSignMock = mock(async (xdr: string) => xdr);
+    mockPayout.fromJSON.record_evidence = (json) =>
+      makeTx({
+        built: invocation("record_evidence", [
+          OPERATOR,
+          ALLY,
+          "2026-03",
+          new Uint8Array(32).fill(json === "prepared-payload" ? 7 : 8),
+          "https://example.com/statement",
+          BigInt(500_0000000),
+        ]),
+        needsNonInvokerSigningBy: () =>
+          json === "prepared-payload" ? [ALLY] : [],
+        sign: signMock,
+      });
+    await expect(
+      finalizeAndSubmitRecordEvidence({
+        payloadJson: "tampered-payload",
+        expectedPayloadJson: "prepared-payload",
+        operatorAddress: OPERATOR,
+        signTransaction: walletSignMock,
+      }),
+    ).rejects.toMatchObject({ reason: "payload_mismatch" });
+    expect(signMock).not.toHaveBeenCalled();
+    expect(walletSignMock).not.toHaveBeenCalled();
+  });
+
+  it("throws when the network returns no transaction hash", async () => {
+    mockPayout.fromJSON.record_evidence = () =>
+      makeTx({
+        built: invocation("record_evidence", [
+          OPERATOR,
+          ALLY,
+          "2026-03",
+          new Uint8Array(32),
+          "https://example.com/statement",
+          BigInt(500_0000000),
+        ]),
+        needsNonInvokerSigningBy: () => [],
+        send: async () => ({ sendTransactionResponse: undefined }),
+      });
+    await expect(
+      finalizeAndSubmitRecordEvidence({
+        payloadJson: "payload",
+        expectedPayloadJson: "prepared-payload",
+        operatorAddress: OPERATOR,
+        signTransaction: async (xdr: string) => xdr,
+      }),
+    ).rejects.toThrow(
+      "The transaction was signed but the network returned no transaction hash, so it cannot be confirmed as submitted. Check the explorer before trying again.",
+    );
+  });
+
   it("refuses to finalize once evidence has already been recorded for this cycle since the request was prepared", async () => {
     mockPayout.fromJSON.record_evidence = () =>
       makeTx({
@@ -927,6 +1181,7 @@ describe("finalizeAndSubmitRecordEvidence", () => {
     await expect(
       finalizeAndSubmitRecordEvidence({
         payloadJson: "payload",
+        expectedPayloadJson: "prepared-payload",
         operatorAddress: OPERATOR,
         signTransaction: async (xdr: string) => xdr,
       }),
@@ -956,6 +1211,7 @@ describe("finalizeAndSubmitRecordEvidence", () => {
     await expect(
       finalizeAndSubmitRecordEvidence({
         payloadJson: "payload",
+        expectedPayloadJson: "prepared-payload",
         operatorAddress: OPERATOR,
         signTransaction: async (xdr: string) => xdr,
       }),
@@ -1043,6 +1299,67 @@ describe("coSignExitAsAlly", () => {
 });
 
 describe("finalizeAndSubmitExit", () => {
+  it("signs and submits when the returned payload matches the prepared one and only the ally auth entry differs", async () => {
+    mockPayout.fromJSON.exit = (json) =>
+      makeTx({
+        built: invocation("exit", [OPERATOR, ALLY, "winding down"]),
+        needsNonInvokerSigningBy: () =>
+          json === "prepared-payload" ? [ALLY] : [],
+      });
+    const { hash } = await finalizeAndSubmitExit({
+      payloadJson: "returned-payload",
+      expectedPayloadJson: "prepared-payload",
+      operatorAddress: OPERATOR,
+      signTransaction: async (xdr: string) => xdr,
+    });
+    expect(hash).toBe("abcdef123456");
+  });
+
+  it("rejects a returned payload with a mismatched reason before signing", async () => {
+    const signMock = mock(async () => {});
+    const walletSignMock = mock(async (xdr: string) => xdr);
+    mockPayout.fromJSON.exit = (json) =>
+      makeTx({
+        built: invocation("exit", [
+          OPERATOR,
+          ALLY,
+          json === "prepared-payload" ? "winding down" : "different reason",
+        ]),
+        needsNonInvokerSigningBy: () =>
+          json === "prepared-payload" ? [ALLY] : [],
+        sign: signMock,
+      });
+    await expect(
+      finalizeAndSubmitExit({
+        payloadJson: "tampered-payload",
+        expectedPayloadJson: "prepared-payload",
+        operatorAddress: OPERATOR,
+        signTransaction: walletSignMock,
+      }),
+    ).rejects.toMatchObject({ reason: "payload_mismatch" });
+    expect(signMock).not.toHaveBeenCalled();
+    expect(walletSignMock).not.toHaveBeenCalled();
+  });
+
+  it("throws when the network returns no transaction hash", async () => {
+    mockPayout.fromJSON.exit = () =>
+      makeTx({
+        built: invocation("exit", [OPERATOR, ALLY, "winding down"]),
+        needsNonInvokerSigningBy: () => [],
+        send: async () => ({ sendTransactionResponse: { hash: "" } }),
+      });
+    await expect(
+      finalizeAndSubmitExit({
+        payloadJson: "payload",
+        expectedPayloadJson: "prepared-payload",
+        operatorAddress: OPERATOR,
+        signTransaction: async (xdr: string) => xdr,
+      }),
+    ).rejects.toThrow(
+      "The transaction was signed but the network returned no transaction hash, so it cannot be confirmed as submitted. Check the explorer before trying again.",
+    );
+  });
+
   it("refuses to finalize once the pilot has already exited since the request was prepared", async () => {
     mockPayout.fromJSON.exit = () =>
       makeTx({
@@ -1055,6 +1372,7 @@ describe("finalizeAndSubmitExit", () => {
     await expect(
       finalizeAndSubmitExit({
         payloadJson: "payload",
+        expectedPayloadJson: "prepared-payload",
         operatorAddress: OPERATOR,
         signTransaction: async (xdr: string) => xdr,
       }),
@@ -1077,6 +1395,7 @@ describe("finalizeAndSubmitExit", () => {
     await expect(
       finalizeAndSubmitExit({
         payloadJson: "payload",
+        expectedPayloadJson: "prepared-payload",
         operatorAddress: OPERATOR,
         signTransaction: async (xdr: string) => xdr,
       }),

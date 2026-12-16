@@ -11,6 +11,17 @@ const DEFAULT_TIMEOUT = 30000; // 30 seconds
 const DEFAULT_RETRIES = 3;
 const DEFAULT_RETRY_DELAY = 1000; // 1 second
 
+// Matches MAX_IDEMPOTENCY_KEY_LENGTH in apps/api/src/middleware/idempotency.ts.
+const MAX_IDEMPOTENCY_KEY_LENGTH = 198;
+
+function generateIdempotencyKey(): string {
+  const key =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return key.slice(0, MAX_IDEMPOTENCY_KEY_LENGTH);
+}
+
 /**
  * Base API client configuration
  */
@@ -107,7 +118,7 @@ export function createApiClient(config: ApiClientConfig) {
         const body = await response.json();
         return new ApiRequestError(
           response.status,
-          body.code || "UNKNOWN_ERROR",
+          body.code || body.error || "UNKNOWN_ERROR",
           body.message || response.statusText,
           body.details,
         );
@@ -143,6 +154,18 @@ export function createApiClient(config: ApiClientConfig) {
     const url = `${baseUrl}${path}`;
     const headers = buildHeaders(customHeaders);
 
+    const isIdempotentMethod = method === "GET" || method === "HEAD";
+
+    // One Idempotency-Key per logical non-idempotent call. A caller-supplied
+    // key takes precedence, and all retry attempts reuse the same header.
+    if (!isIdempotentMethod && !headers.has("Idempotency-Key")) {
+      headers.set("Idempotency-Key", generateIdempotencyKey());
+    }
+    const hasIdempotencyKey = headers.has("Idempotency-Key");
+    // A non-idempotent request is only safe to retry after a timeout or
+    // network error when it carries an idempotency key.
+    const canRetryTransportError = isIdempotentMethod || hasIdempotencyKey;
+
     const options: RequestInit = {
       method,
       headers,
@@ -166,8 +189,20 @@ export function createApiClient(config: ApiClientConfig) {
         if (!response.ok) {
           const error = await parseErrorResponse(response);
 
-          // Retry on server errors
-          if (isRetryable(response.status) && attempt < retries) {
+          // A retry that reaches the API while the first attempt is still
+          // running gets 409 IDEMPOTENCY_CONFLICT. Retry it so the caller
+          // receives the replayed result. Never retry a conflict on the
+          // first attempt.
+          const isConflictOnRetry =
+            response.status === 409 &&
+            error.code === "IDEMPOTENCY_CONFLICT" &&
+            attempt > 0;
+
+          // Retry on server errors or a conflict on a retried attempt
+          if (
+            (isRetryable(response.status) || isConflictOnRetry) &&
+            attempt < retries
+          ) {
             lastError = error;
             attempt++;
             await sleep(retryDelay * attempt);
@@ -215,7 +250,7 @@ export function createApiClient(config: ApiClientConfig) {
         }
 
         if (error instanceof TimeoutError) {
-          if (attempt < retries) {
+          if (canRetryTransportError && attempt < retries) {
             lastError = error;
             attempt++;
             await sleep(retryDelay * attempt);
@@ -225,7 +260,7 @@ export function createApiClient(config: ApiClientConfig) {
         }
 
         // Network error
-        if (attempt < retries) {
+        if (canRetryTransportError && attempt < retries) {
           lastError = error instanceof Error ? error : new Error(String(error));
           attempt++;
           await sleep(retryDelay * attempt);

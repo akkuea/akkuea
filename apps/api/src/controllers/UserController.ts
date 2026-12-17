@@ -2,7 +2,7 @@ import type { User, Transaction, PropertyInfo } from '@real-estate-defi/shared';
 import type { AuthContext } from '../middleware/auth';
 import { userRepository } from '../repositories/UserRepository';
 import { ApiError } from '../errors/ApiError';
-import { CreateUserDto, UpdateUserDto } from '../dto/user.dto';
+import { UpdateUserDto } from '../dto/user.dto';
 import { StellarService } from '../services/StellarService';
 
 export class UserController {
@@ -14,35 +14,6 @@ export class UserController {
       status,
       headers: { 'Content-Type': 'application/json' },
     });
-  }
-
-  /**
-   * Create new user
-   */
-  static async create(ctx: { body: unknown }): Promise<Response> {
-    const validationResult = CreateUserDto.safeParse(ctx.body);
-
-    if (!validationResult.success) {
-      throw new ApiError(400, 'VALIDATION_ERROR', 'Invalid user data', {
-        errors: validationResult.error.format(),
-      });
-    }
-
-    const { walletAddress, email, displayName } = validationResult.data;
-
-    // Check for existing wallet
-    const exists = await userRepository.walletExists(walletAddress);
-    if (exists) {
-      throw new ApiError(409, 'WALLET_EXISTS', 'User with this wallet address already exists');
-    }
-
-    const user = await userRepository.createUser({
-      walletAddress,
-      email,
-      displayName,
-    });
-
-    return this.jsonResponse(user, 201);
   }
 
   /**
@@ -132,21 +103,6 @@ export class UserController {
     if (!user) {
       throw new ApiError(404, 'NOT_FOUND', 'User not found');
     }
-
-    return this.jsonResponse(user);
-  }
-
-  /**
-   * Authenticate user by wallet (get or create)
-   */
-  static async authenticateByWallet(ctx: { body: unknown }): Promise<Response> {
-    const { walletAddress } = ctx.body as { walletAddress?: string };
-
-    if (!walletAddress || !/^G[A-Z2-7]{55}$/.test(walletAddress)) {
-      throw new ApiError(400, 'INVALID_ADDRESS', 'Invalid Stellar address format');
-    }
-
-    const user = await userRepository.getOrCreateByWallet(walletAddress);
 
     return this.jsonResponse(user);
   }

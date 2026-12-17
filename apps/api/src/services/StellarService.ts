@@ -17,6 +17,7 @@ import {
   createNodeContractSigner,
   DefiLendingContractClient,
   RealEstateTokenContractClient,
+  WhitelistError,
 } from '@akkuea/shared';
 import { ApiError } from '../errors/ApiError';
 import { getRealEstateTokenContractId } from '../config/contracts';
@@ -87,6 +88,8 @@ export interface VerifiedPurchaseTransaction {
 
 /** Event name that identifies the `SharePurchase` event (snake_case topic 0). */
 const SHARE_PURCHASE_EVENT = 'share_purchase';
+const WHITELIST_TRANSACTION_TIMEOUT_MS = 60_000;
+const WHITELIST_TRANSACTION_POLL_INTERVAL_MS = 1_000;
 
 /** Contract events as parsed by the Soroban RPC client from `getTransaction`. */
 type RpcContractEvent =
@@ -111,7 +114,7 @@ export class StellarService {
     this.sorobanRpcServer = sorobanRpcServer ?? null;
   }
 
-  /** Lazily built Soroban RPC client, used to verify submitted purchases. */
+  /** Lazily built Soroban RPC client, used for submitted transaction flows. */
   private getSorobanRpcServer(): InstanceType<typeof SorobanRpc.Server> {
     if (!this.sorobanRpcServer) {
       this.sorobanRpcServer = new SorobanRpc.Server(this.sorobanRpcUrl, {
@@ -569,23 +572,13 @@ export class StellarService {
     adminSecret: string,
     walletAddress: string,
   ): Promise<string> {
-    this.assertValidContractId(contractId);
-    this.assertValidAddress(adminPublicKey);
-    this.assertValidAddress(walletAddress);
-
-    const adminScVal = nativeToScVal(adminPublicKey, { type: 'address' });
-    const walletScVal = nativeToScVal(walletAddress, { type: 'address' });
-
-    const unsignedXdr = await this.callContractLegacy(
+    return this.submitWhitelistMutation(
       contractId,
-      'approve',
-      [adminScVal, walletScVal],
       adminPublicKey,
+      adminSecret,
+      walletAddress,
+      'approve',
     );
-    const transaction = TransactionBuilder.fromXDR(unsignedXdr, this.networkPassphrase);
-    const signer = Keypair.fromSecret(adminSecret);
-    transaction.sign(signer);
-    return this.submitTransaction(transaction.toXDR());
   }
 
   async submitWhitelistRevoke(
@@ -594,23 +587,126 @@ export class StellarService {
     adminSecret: string,
     walletAddress: string,
   ): Promise<string> {
+    return this.submitWhitelistMutation(
+      contractId,
+      adminPublicKey,
+      adminSecret,
+      walletAddress,
+      'revoke',
+    );
+  }
+
+  private async submitWhitelistMutation(
+    contractId: string,
+    adminPublicKey: string,
+    adminSecret: string,
+    walletAddress: string,
+    method: 'approve' | 'revoke',
+  ): Promise<string> {
     this.assertValidContractId(contractId);
     this.assertValidAddress(adminPublicKey);
     this.assertValidAddress(walletAddress);
 
-    const adminScVal = nativeToScVal(adminPublicKey, { type: 'address' });
-    const walletScVal = nativeToScVal(walletAddress, { type: 'address' });
-
-    const unsignedXdr = await this.callContractLegacy(
-      contractId,
-      'revoke',
-      [adminScVal, walletScVal],
-      adminPublicKey,
-    );
-    const transaction = TransactionBuilder.fromXDR(unsignedXdr, this.networkPassphrase);
     const signer = Keypair.fromSecret(adminSecret);
-    transaction.sign(signer);
-    return this.submitTransaction(transaction.toXDR());
+    if (signer.publicKey() !== adminPublicKey) {
+      throw ApiError.internal('Configured admin secret does not match the admin public key');
+    }
+
+    try {
+      const rpcServer = this.getSorobanRpcServer();
+      const account = await rpcServer.getAccount(adminPublicKey);
+      const contract = new Contract(contractId);
+      const transaction = new TransactionBuilder(account, {
+        fee: '100',
+        networkPassphrase: this.networkPassphrase,
+      })
+        .addOperation(
+          toOperation(
+            contract.call(
+              method,
+              nativeToScVal(adminPublicKey, { type: 'address' }),
+              nativeToScVal(walletAddress, { type: 'address' }),
+            ),
+          ),
+        )
+        .setTimeout(30)
+        .build();
+
+      let preparedTransaction: Transaction;
+      try {
+        preparedTransaction = await rpcServer.prepareTransaction(transaction);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const contractErrorCode = message.match(/Error\(Contract,\s*#?(\d+)\)/)?.[1];
+        const contractError = contractErrorCode
+          ? Object.entries(WhitelistError).find(([code]) => code === contractErrorCode)?.[1].message
+          : undefined;
+        const detail = contractError
+          ? `${contractError} (contract error ${contractErrorCode})`
+          : message;
+        throw new ApiError(
+          502,
+          'WHITELIST_SIMULATION_FAILED',
+          `Whitelist ${method} simulation failed: ${detail}`,
+        );
+      }
+
+      preparedTransaction.sign(signer);
+      const submission = await rpcServer.sendTransaction(preparedTransaction);
+      if (submission.status === 'ERROR') {
+        throw new ApiError(
+          502,
+          'WHITELIST_SUBMISSION_FAILED',
+          `Soroban RPC rejected the whitelist ${method} transaction`,
+        );
+      }
+      if (submission.status !== 'PENDING' && submission.status !== 'DUPLICATE') {
+        throw new ApiError(
+          503,
+          'WHITELIST_SUBMISSION_UNAVAILABLE',
+          `Soroban RPC could not accept the whitelist ${method} transaction`,
+        );
+      }
+
+      const deadline = Date.now() + WHITELIST_TRANSACTION_TIMEOUT_MS;
+      while (Date.now() < deadline) {
+        const result = await rpcServer.getTransaction(submission.hash);
+        if (result.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
+          return result.txHash;
+        }
+        if (result.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
+          throw new ApiError(
+            502,
+            'WHITELIST_TRANSACTION_FAILED',
+            `Soroban whitelist ${method} transaction ${submission.hash} failed`,
+          );
+        }
+
+        const remainingTime = deadline - Date.now();
+        if (remainingTime > 0) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, Math.min(WHITELIST_TRANSACTION_POLL_INTERVAL_MS, remainingTime)),
+          );
+        }
+      }
+
+      throw new ApiError(
+        504,
+        'WHITELIST_TRANSACTION_TIMEOUT',
+        `Soroban whitelist ${method} transaction ${submission.hash} was not confirmed before timeout`,
+      );
+    } catch (error) {
+      if (error instanceof ApiError) {
+        throw error;
+      }
+      throw new ApiError(
+        503,
+        'WHITELIST_RPC_UNAVAILABLE',
+        `Soroban RPC failed during whitelist ${method}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
   }
 
   createKeypair(): { publicKey: string; secretKey: string } {
@@ -746,7 +842,6 @@ export class StellarService {
           amount: this.asBigInt(args[3]),
         });
       // SEP-41 token transfer allowance, not the pilot-whitelist approve.
-      // Pilot-whitelist approvals bypass this switch and use the legacy XDR path.
       case 'approve':
         return tokenClient.approve({
           owner: this.asAddress(args[0]),

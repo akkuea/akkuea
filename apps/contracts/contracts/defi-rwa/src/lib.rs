@@ -1261,15 +1261,17 @@ impl PropertyTokenContract {
 
         let reserves = PoolStorage::get_reserves(&env, &pool_id);
         let deposits = PoolStorage::get_total_deposits(&env, &pool_id);
+        let borrows = PoolStorage::get_total_borrows(&env, &pool_id);
+        // Interest adds equally to borrows and to deposits plus reserves.
+        // Their difference is this pool's cash, excluding other pools and collateral.
+        let pool_cash = deposits
+            .checked_add(reserves)
+            .and_then(|assets| assets.checked_sub(borrows))
+            .ok_or(ContractError::BalanceOverflow)?
+            .max(0);
         let token_client = token::Client::new(&env, &pool.asset_address);
         let cash = token_client.balance(&env.current_contract_address());
-        let withdrawable_cash = if cash > deposits {
-            cash.checked_sub(deposits)
-                .ok_or(ContractError::BalanceOverflow)?
-        } else {
-            0
-        };
-        if amount > reserves || amount > withdrawable_cash {
+        if amount > reserves || amount > pool_cash || amount > cash {
             panic_with_error!(&env, ContractError::InsufficientReserves);
         }
 

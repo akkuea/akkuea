@@ -35,6 +35,7 @@ import {
 } from '../db/schema';
 import { users } from '../db/schema/users';
 import { eq, and } from 'drizzle-orm';
+import type { BorrowPosition } from '../db/schema/lending';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -445,7 +446,7 @@ describe.skipIf(skipIfNoDatabase)('E2E: tokenization → share purchase → coll
       );
 
       expect(response.status).toBe(200);
-      const position = (await response.json()) as any;
+      const position = (await response.json()) as BorrowPosition;
       expect(position.poolId).toBe(poolId);
       expect(position.borrowerId).toBe(buyerKycOkId);
       expect(parseFloat(position.principal)).toBe(300);

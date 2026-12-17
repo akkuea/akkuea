@@ -6,7 +6,17 @@ import { jwt } from '@elysiajs/jwt';
 import { spyOn } from 'bun:test';
 import { userRepository } from '../repositories/UserRepository';
 import { errorHandler } from '../middleware/errorHandler';
-import { challengeStore, sweepExpiredChallenges } from '../controllers/AuthController';
+import {
+  challengeStore,
+  formatSignInMessage,
+  hashSep53Message,
+  sweepExpiredChallenges,
+} from '../controllers/AuthController';
+
+function signSep53(keypair: Keypair, message: string): string {
+  const signatureBuffer = keypair.sign(hashSep53Message(message));
+  return Buffer.from(signatureBuffer).toString('base64');
+}
 
 describe('Auth Routes Integration Tests', () => {
   const app = new Elysia()
@@ -45,8 +55,7 @@ describe('Auth Routes Integration Tests', () => {
     getOrCreateByWalletSpy.mockRestore();
   });
 
-  it('POST /auth/challenge should return a nonce', async () => {
-    console.log('stellarAddress:', stellarAddress);
+  it('POST /auth/challenge should return a nonce and app-scoped sign-in message', async () => {
     const response = await app.handle(
       new Request('http://localhost/auth/challenge', {
         method: 'POST',
@@ -55,16 +64,22 @@ describe('Auth Routes Integration Tests', () => {
       }),
     );
 
-    const data = (await response.json()) as { nonce: string; expiresAt: number };
-    if (response.status !== 200) console.log(data);
+    const data = (await response.json()) as {
+      nonce: string;
+      message: string;
+      expiresAt: number;
+    };
     expect(response.status).toBe(200);
     expect(data.nonce).toBeDefined();
     expect(typeof data.nonce).toBe('string');
+    expect(data.message).toBe(formatSignInMessage(data.nonce));
+    expect(data.message).toContain('Akkuea');
+    expect(data.message).toContain('sign-in');
+    expect(data.message).toContain(data.nonce);
     expect(data.expiresAt).toBeDefined();
   });
 
-  it('POST /auth/session should return JWT for valid signature', async () => {
-    // 1. Get challenge
+  it('POST /auth/session should return JWT for valid SEP-53 signature of the issued message', async () => {
     const challengeRes = await app.handle(
       new Request('http://localhost/auth/challenge', {
         method: 'POST',
@@ -72,13 +87,13 @@ describe('Auth Routes Integration Tests', () => {
         body: JSON.stringify({ stellarAddress }),
       }),
     );
-    const { nonce } = (await challengeRes.json()) as { nonce: string };
+    const { message } = (await challengeRes.json()) as {
+      nonce: string;
+      message: string;
+    };
 
-    // 2. Sign challenge
-    const signatureBuffer = keypair.sign(Buffer.from(nonce));
-    const signature = Buffer.from(signatureBuffer).toString('base64');
+    const signature = signSep53(keypair, message);
 
-    // 3. Verify session
     const sessionRes = await app.handle(
       new Request('http://localhost/auth/session', {
         method: 'POST',
@@ -94,8 +109,7 @@ describe('Auth Routes Integration Tests', () => {
     expect(sessionData.user.walletAddress).toBe(stellarAddress);
   });
 
-  it('POST /auth/session should reject invalid signature', async () => {
-    // 1. Get challenge
+  it('POST /auth/session should reject a signature produced by another key', async () => {
     const challengeRes = await app.handle(
       new Request('http://localhost/auth/challenge', {
         method: 'POST',
@@ -103,14 +117,14 @@ describe('Auth Routes Integration Tests', () => {
         body: JSON.stringify({ stellarAddress }),
       }),
     );
-    const { nonce } = (await challengeRes.json()) as { nonce: string };
+    const { message } = (await challengeRes.json()) as {
+      nonce: string;
+      message: string;
+    };
 
-    // 2. Sign with a DIFFERENT key
     const badKeypair = Keypair.random();
-    const badSignatureBuffer = badKeypair.sign(Buffer.from(nonce));
-    const badSignature = Buffer.from(badSignatureBuffer).toString('base64');
+    const badSignature = signSep53(badKeypair, message);
 
-    // 3. Verify session
     const sessionRes = await app.handle(
       new Request('http://localhost/auth/session', {
         method: 'POST',
@@ -122,9 +136,56 @@ describe('Auth Routes Integration Tests', () => {
     expect(sessionRes.status).toBe(401);
   });
 
+  it('POST /auth/session should reject a SEP-53 signature of a different message', async () => {
+    await app.handle(
+      new Request('http://localhost/auth/challenge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stellarAddress }),
+      }),
+    );
+
+    const wrongMessageSignature = signSep53(keypair, 'Akkuea sign-in: wrong-nonce');
+
+    const sessionRes = await app.handle(
+      new Request('http://localhost/auth/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stellarAddress, signature: wrongMessageSignature }),
+      }),
+    );
+
+    expect(sessionRes.status).toBe(401);
+  });
+
+  it('POST /auth/session should reject raw-bytes signatures that do not use SEP-53', async () => {
+    const challengeRes = await app.handle(
+      new Request('http://localhost/auth/challenge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stellarAddress }),
+      }),
+    );
+    const { nonce, message } = (await challengeRes.json()) as {
+      nonce: string;
+      message: string;
+    };
+
+    for (const rawPayload of [nonce, message]) {
+      const rawSignature = Buffer.from(keypair.sign(Buffer.from(rawPayload))).toString('base64');
+      const sessionRes = await app.handle(
+        new Request('http://localhost/auth/session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ stellarAddress, signature: rawSignature }),
+        }),
+      );
+      expect(sessionRes.status).toBe(401);
+    }
+  });
+
   it('POST /auth/session should reject request without a challenge', async () => {
-    const signatureBuffer = keypair.sign(Buffer.from('fake-nonce'));
-    const signature = Buffer.from(signatureBuffer).toString('base64');
+    const signature = signSep53(keypair, formatSignInMessage('fake-nonce'));
 
     const sessionRes = await app.handle(
       new Request('http://localhost/auth/session', {
@@ -137,8 +198,7 @@ describe('Auth Routes Integration Tests', () => {
     expect(sessionRes.status).toBe(401);
   });
 
-  it('POST /auth/session should reject expired nonce', async () => {
-    // 1. Get challenge so a nonce is stored
+  it('POST /auth/session should reject expired challenge', async () => {
     const challengeRes = await app.handle(
       new Request('http://localhost/auth/challenge', {
         method: 'POST',
@@ -146,16 +206,15 @@ describe('Auth Routes Integration Tests', () => {
         body: JSON.stringify({ stellarAddress }),
       }),
     );
-    const { nonce } = (await challengeRes.json()) as { nonce: string };
+    const { nonce, message } = (await challengeRes.json()) as {
+      nonce: string;
+      message: string;
+    };
 
-    // 2. Manually expire the stored challenge by setting expiresAt in the past
-    challengeStore.set(stellarAddress, { nonce, expiresAt: Date.now() - 1000 });
+    challengeStore.set(stellarAddress, { nonce, message, expiresAt: Date.now() - 1000 });
 
-    // 3. Sign the nonce with the correct key
-    const signatureBuffer = keypair.sign(Buffer.from(nonce));
-    const signature = Buffer.from(signatureBuffer).toString('base64');
+    const signature = signSep53(keypair, message);
 
-    // 4. Attempt to create session - should reject as expired
     const sessionRes = await app.handle(
       new Request('http://localhost/auth/session', {
         method: 'POST',
@@ -169,8 +228,7 @@ describe('Auth Routes Integration Tests', () => {
     expect(body.error).toBe('CHALLENGE_EXPIRED');
   });
 
-  it('POST /auth/session should reject reuse of a consumed nonce', async () => {
-    // 1. Get challenge
+  it('POST /auth/session should reject reuse of a consumed challenge', async () => {
     const challengeRes = await app.handle(
       new Request('http://localhost/auth/challenge', {
         method: 'POST',
@@ -178,11 +236,12 @@ describe('Auth Routes Integration Tests', () => {
         body: JSON.stringify({ stellarAddress }),
       }),
     );
-    const { nonce } = (await challengeRes.json()) as { nonce: string };
+    const { message } = (await challengeRes.json()) as {
+      nonce: string;
+      message: string;
+    };
 
-    // 2. Sign and verify (first use - should succeed)
-    const signatureBuffer = keypair.sign(Buffer.from(nonce));
-    const signature = Buffer.from(signatureBuffer).toString('base64');
+    const signature = signSep53(keypair, message);
 
     const firstRes = await app.handle(
       new Request('http://localhost/auth/session', {
@@ -193,7 +252,6 @@ describe('Auth Routes Integration Tests', () => {
     );
     expect(firstRes.status).toBe(200);
 
-    // 3. Attempt to reuse the same nonce - should fail
     const secondRes = await app.handle(
       new Request('http://localhost/auth/session', {
         method: 'POST',
@@ -235,8 +293,16 @@ describe('Auth Routes Integration Tests', () => {
 
   it('challenge store shrinks after expiry via sweepExpiredChallenges (fake clock)', () => {
     const fakeNow = Date.now();
-    challengeStore.set('EXPIRED_ADDRESS', { nonce: 'expired-nonce', expiresAt: fakeNow - 1000 });
-    challengeStore.set('VALID_ADDRESS', { nonce: 'valid-nonce', expiresAt: fakeNow + 1000 });
+    challengeStore.set('EXPIRED_ADDRESS', {
+      nonce: 'expired-nonce',
+      message: formatSignInMessage('expired-nonce'),
+      expiresAt: fakeNow - 1000,
+    });
+    challengeStore.set('VALID_ADDRESS', {
+      nonce: 'valid-nonce',
+      message: formatSignInMessage('valid-nonce'),
+      expiresAt: fakeNow + 1000,
+    });
     expect(challengeStore.size).toBe(2);
 
     const removed = sweepExpiredChallenges(fakeNow);
@@ -250,7 +316,11 @@ describe('Auth Routes Integration Tests', () => {
   it('POST /auth/challenge should reject a new address once the outstanding challenge cap is reached', async () => {
     const now = Date.now();
     for (let i = 0; i < 10_000; i++) {
-      challengeStore.set(`synthetic-address-${i}`, { nonce: 'synthetic', expiresAt: now + 60_000 });
+      challengeStore.set(`synthetic-address-${i}`, {
+        nonce: 'synthetic',
+        message: formatSignInMessage('synthetic'),
+        expiresAt: now + 60_000,
+      });
     }
 
     const response = await app.handle(

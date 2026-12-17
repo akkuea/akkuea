@@ -1,8 +1,10 @@
 import { StellarWalletsKit, Networks } from "@creit.tech/stellar-wallets-kit";
 import { defaultModules } from "@creit.tech/stellar-wallets-kit/modules/utils";
-import type { AuthEntrySigningProvider } from "./types";
+import type { AuthEntrySigningProvider, MessageSigningProvider } from "./types";
 
-export class StellarWalletsKitProvider implements AuthEntrySigningProvider {
+export class StellarWalletsKitProvider
+  implements AuthEntrySigningProvider, MessageSigningProvider
+{
   readonly id = "stellar-wallets-kit";
   readonly name = "Stellar Wallet";
 
@@ -86,6 +88,27 @@ export class StellarWalletsKitProvider implements AuthEntrySigningProvider {
       networkPassphrase,
     });
     return signedAuthEntry;
+  }
+
+  /**
+   * Signs an arbitrary UTF-8 message following SEP-53 using the currently
+   * selected wallet module.
+   *
+   * Like `signAuthEntry`, the kit exposes this uniformly, while individual
+   * wallet modules that do not support SEP-53 message signing reject at call
+   * time. Callers should treat such rejections as an unsupported-wallet state.
+   */
+  async signMessage(
+    message: string,
+    address: string,
+    networkPassphrase: string,
+  ): Promise<string> {
+    const kit = this.requireInitializedKit();
+    const { signedMessage } = await kit.signMessage(message, {
+      address,
+      networkPassphrase,
+    });
+    return signedMessage;
   }
 
   private requireInitializedKit(): typeof StellarWalletsKit {

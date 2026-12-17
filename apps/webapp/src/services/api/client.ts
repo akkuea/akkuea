@@ -29,6 +29,7 @@ interface ApiClientConfig {
   baseUrl: string;
   defaultHeaders?: Record<string, string>;
   getAuthToken?: () => string | null;
+  beforeRequest?: (path: string, config: RequestConfig) => Promise<void>;
   onUnauthorized?: () => void;
 }
 
@@ -36,7 +37,13 @@ interface ApiClientConfig {
  * Create a configured API client instance
  */
 export function createApiClient(config: ApiClientConfig) {
-  const { baseUrl, defaultHeaders = {}, getAuthToken, onUnauthorized } = config;
+  const {
+    baseUrl,
+    defaultHeaders = {},
+    getAuthToken,
+    beforeRequest,
+    onUnauthorized,
+  } = config;
 
   /**
    * Build request headers
@@ -150,6 +157,10 @@ export function createApiClient(config: ApiClientConfig) {
       retries = DEFAULT_RETRIES,
       retryDelay = DEFAULT_RETRY_DELAY,
     } = config;
+
+    if (beforeRequest) {
+      await beforeRequest(path, config);
+    }
 
     const url = `${baseUrl}${path}`;
     const headers = buildHeaders(customHeaders);
@@ -336,6 +347,21 @@ const getApiBaseUrl = (): string => {
   return API_BASE_URL;
 };
 
+type AuthClientBridge = {
+  promptReauthIfNeeded: () => Promise<boolean>;
+  markReauthNeeded: (needed: boolean) => void;
+};
+
+let authBridge: AuthClientBridge | null = null;
+
+/**
+ * Connects the default `apiClient` to the auth session manager without creating
+ * a circular import at module evaluation time.
+ */
+export function setApiClientAuthBridge(bridge: AuthClientBridge | null): void {
+  authBridge = bridge;
+}
+
 /**
  * Default API client instance
  */
@@ -347,9 +373,19 @@ export const apiClient = createApiClient({
     }
     return null;
   },
+  beforeRequest: async (path: string, config: RequestConfig) => {
+    if (!config.requiresAuth || path.startsWith("/auth/")) return;
+    if (!authBridge) return;
+    const authenticated = await authBridge.promptReauthIfNeeded();
+    if (!authenticated) {
+      throw new AuthenticationError("Sign-in is required to continue.");
+    }
+  },
   onUnauthorized: () => {
     if (typeof window !== "undefined") {
       localStorage.removeItem("auth_token");
+      localStorage.removeItem("auth_token_address");
+      authBridge?.markReauthNeeded(true);
       window.dispatchEvent(new CustomEvent("auth:unauthorized"));
     }
   },

@@ -11,8 +11,18 @@ import {
 import { act, cleanup, renderHook } from "@testing-library/react";
 import type {
   AuthEntrySigningProvider,
+  MessageSigningProvider,
   SignableWalletProvider,
 } from "@/services/wallet";
+import { Keypair } from "@stellar/stellar-sdk";
+import { propertyApi } from "@/services/api/properties";
+import { lendingApi } from "@/services/api/lending";
+import {
+  AUTH_TOKEN_ADDRESS_KEY,
+  AUTH_TOKEN_KEY,
+  clearStoredAuthSession,
+  markReauthNeeded,
+} from "@/services/api/auth";
 
 interface MockKit {
   authModal: () => Promise<{ address: string }>;
@@ -52,6 +62,8 @@ const { walletRegistry, StellarWalletsKitProvider } =
 const TEST_NETWORK_PASSPHRASE = "Test SDF Network ; September 2015";
 
 function resetStore() {
+  clearStoredAuthSession();
+  markReauthNeeded(false);
   useAuthenticationStore.setState({
     address: null,
     balance: null,
@@ -63,6 +75,7 @@ function resetStore() {
     pendingAction: null,
     selectedWalletId: null,
     network: "testnet",
+    apiAuthStatus: "idle",
   });
 }
 
@@ -447,6 +460,498 @@ describe("useWallet - legacy connect() session", () => {
     } finally {
       getAll.mockRestore();
       get.mockRestore();
+    }
+  });
+});
+
+describe("useWallet - API sign-in flow", () => {
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    resetStore();
+    mockKit = null;
+    fetchBalanceMock.mockClear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    globalThis.fetch = originalFetch;
+    clearStoredAuthSession();
+    markReauthNeeded(false);
+  });
+
+  function makeMessageSigningProvider(
+    address: string,
+    overrides: Partial<MessageSigningProvider> = {},
+  ): MessageSigningProvider {
+    return {
+      id: "test-message-signer",
+      name: "Test Message Signer",
+      isConnected: true,
+      connect: async () => ({ address }),
+      disconnect: async () => {},
+      signTransaction: async () => "signed-tx-xdr",
+      signMessage: async () => "signed-message-base64",
+      ...overrides,
+    };
+  }
+
+  it("signs in on connectWith, stores JWT with address, and authenticates the next buy-shares/prepare call", async () => {
+    const keypair = Keypair.random();
+    const address = keypair.publicKey();
+    const issuedMessage = "Akkuea sign-in: nonce-abc";
+    const issuedToken = "jwt-token-for-wallet";
+
+    const provider = makeMessageSigningProvider(address, {
+      signMessage: mock(async (message, addr, passphrase) => {
+        expect(message).toBe(issuedMessage);
+        expect(addr).toBe(address);
+        expect(passphrase).toBe(TEST_NETWORK_PASSPHRASE);
+        return "valid-sep53-signature";
+      }),
+    });
+
+    const getSpy = spyOn(walletRegistry, "get").mockImplementation(
+      (id: string) => (id === provider.id ? provider : undefined),
+    );
+
+    const authHeadersSeen: Array<string | null> = [];
+    globalThis.fetch = mock(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/auth/challenge")) {
+          return new Response(
+            JSON.stringify({
+              nonce: "nonce-abc",
+              message: issuedMessage,
+              expiresAt: Date.now() + 300_000,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/auth/session")) {
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+            stellarAddress: string;
+            signature: string;
+          };
+          expect(parsed.stellarAddress).toBe(address);
+          expect(parsed.signature).toBe("valid-sep53-signature");
+          return new Response(
+            JSON.stringify({
+              token: issuedToken,
+              user: { id: "user-1", walletAddress: address, displayName: null },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/buy-shares/prepare")) {
+          const headers = new Headers(init?.headers);
+          authHeadersSeen.push(headers.get("Authorization"));
+          return new Response(
+            JSON.stringify({
+              transactionXdr: "AAAA",
+              networkPassphrase: TEST_NETWORK_PASSPHRASE,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    ) as unknown as typeof fetch;
+
+    try {
+      const { result } = renderHook(() => useWallet());
+      await act(async () => {
+        await result.current.connectWith(provider.id);
+      });
+
+      expect(localStorage.getItem(AUTH_TOKEN_KEY)).toBe(issuedToken);
+      expect(localStorage.getItem(AUTH_TOKEN_ADDRESS_KEY)).toBe(address);
+      expect(useAuthenticationStore.getState().apiAuthStatus).toBe(
+        "authenticated",
+      );
+
+      await propertyApi.prepareBuyShares("prop-1", address, 2);
+      expect(authHeadersSeen).toEqual([`Bearer ${issuedToken}`]);
+    } finally {
+      getSpy.mockRestore();
+    }
+  });
+
+  it("removes auth_token on disconnect and when switching to a different address", async () => {
+    const firstAddress = Keypair.random().publicKey();
+    const secondAddress = Keypair.random().publicKey();
+
+    localStorage.setItem(AUTH_TOKEN_KEY, "first-token");
+    localStorage.setItem(AUTH_TOKEN_ADDRESS_KEY, firstAddress);
+
+    const unsupportedSecondProvider: SignableWalletProvider = {
+      id: "test-unsupported-second",
+      name: "Privy",
+      isConnected: true,
+      connect: async () => ({ address: secondAddress }),
+      disconnect: async () => {},
+      signTransaction: async () => "signed",
+    };
+
+    const getSpy = spyOn(walletRegistry, "get").mockImplementation(
+      (id: string) =>
+        id === unsupportedSecondProvider.id
+          ? unsupportedSecondProvider
+          : undefined,
+    );
+
+    try {
+      const { result } = renderHook(() => useWallet());
+
+      // Connecting a different address clears the previous address's token
+      // immediately and never stores a new token for an unsupported provider.
+      await act(async () => {
+        await result.current.connectWith(unsupportedSecondProvider.id);
+      });
+
+      expect(localStorage.getItem(AUTH_TOKEN_KEY)).toBeNull();
+      expect(localStorage.getItem(AUTH_TOKEN_ADDRESS_KEY)).toBeNull();
+      expect(useAuthenticationStore.getState().apiAuthStatus).toBe(
+        "unsupported",
+      );
+
+      // Explicit disconnect also removes any stored token.
+      localStorage.setItem(AUTH_TOKEN_KEY, "temp-token");
+      localStorage.setItem(AUTH_TOKEN_ADDRESS_KEY, secondAddress);
+
+      await act(async () => {
+        await result.current.disconnect();
+      });
+
+      expect(localStorage.getItem(AUTH_TOKEN_KEY)).toBeNull();
+      expect(localStorage.getItem(AUTH_TOKEN_ADDRESS_KEY)).toBeNull();
+      expect(useAuthenticationStore.getState().apiAuthStatus).toBe("idle");
+    } finally {
+      getSpy.mockRestore();
+    }
+  });
+
+  it("keeps the wallet connected and marks sign_in_required when the user rejects signMessage", async () => {
+    const address = Keypair.random().publicKey();
+    const provider = makeMessageSigningProvider(address, {
+      signMessage: async () => {
+        throw new Error("User rejected the request");
+      },
+    });
+
+    const getSpy = spyOn(walletRegistry, "get").mockImplementation(
+      (id: string) => (id === provider.id ? provider : undefined),
+    );
+
+    globalThis.fetch = mock(
+      async () =>
+        new Response(
+          JSON.stringify({
+            nonce: "nonce-reject",
+            message: "Akkuea sign-in: nonce-reject",
+            expiresAt: Date.now() + 300_000,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    ) as unknown as typeof fetch;
+
+    try {
+      const { result } = renderHook(() => useWallet());
+      await act(async () => {
+        await result.current.connectWith(provider.id);
+      });
+
+      const state = useAuthenticationStore.getState();
+      expect(state.isConnected).toBe(true);
+      expect(state.address).toBe(address);
+      expect(state.apiAuthStatus).toBe("sign_in_required");
+      expect(localStorage.getItem(AUTH_TOKEN_KEY)).toBeNull();
+    } finally {
+      getSpy.mockRestore();
+    }
+  });
+
+  it("clears the token on 401 and prompts sign-in again on the next protected request", async () => {
+    const address = Keypair.random().publicKey();
+    let signCalls = 0;
+    const provider = makeMessageSigningProvider(address, {
+      signMessage: async () => {
+        signCalls += 1;
+        return `sep53-sig-${signCalls}`;
+      },
+    });
+
+    const getSpy = spyOn(walletRegistry, "get").mockImplementation(
+      (id: string) => (id === provider.id ? provider : undefined),
+    );
+
+    let prepareCalls = 0;
+    const authHeadersOnPrepare: Array<string | null> = [];
+    globalThis.fetch = mock(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/auth/challenge")) {
+          return new Response(
+            JSON.stringify({
+              nonce: `nonce-${signCalls + 1}`,
+              message: `Akkuea sign-in: nonce-${signCalls + 1}`,
+              expiresAt: Date.now() + 300_000,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/auth/session")) {
+          return new Response(
+            JSON.stringify({
+              token: `jwt-token-${signCalls}`,
+              user: { id: "user-1", walletAddress: address, displayName: null },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/buy-shares/prepare")) {
+          prepareCalls += 1;
+          const headers = new Headers(init?.headers);
+          authHeadersOnPrepare.push(headers.get("Authorization"));
+          if (prepareCalls === 1) {
+            return new Response(JSON.stringify({ error: "UNAUTHORIZED" }), {
+              status: 401,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              transactionXdr: "AAAA",
+              networkPassphrase: TEST_NETWORK_PASSPHRASE,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    ) as unknown as typeof fetch;
+
+    try {
+      const { result } = renderHook(() => useWallet());
+      await act(async () => {
+        await result.current.connectWith(provider.id);
+      });
+
+      expect(signCalls).toBe(1);
+      expect(localStorage.getItem(AUTH_TOKEN_KEY)).toBe("jwt-token-1");
+
+      // First protected call gets 401 -> clears token and marks sign_in_required.
+      await act(async () => {
+        await expect(
+          propertyApi.prepareBuyShares("prop-1", address, 1),
+        ).rejects.toThrow();
+      });
+
+      expect(localStorage.getItem(AUTH_TOKEN_KEY)).toBeNull();
+      expect(useAuthenticationStore.getState().apiAuthStatus).toBe(
+        "sign_in_required",
+      );
+
+      // Next protected call prompts sign-in again, stores the refreshed token,
+      // and succeeds with the new Authorization header.
+      await act(async () => {
+        await propertyApi.prepareBuyShares("prop-1", address, 1);
+      });
+
+      expect(signCalls).toBe(2);
+      expect(localStorage.getItem(AUTH_TOKEN_KEY)).toBe("jwt-token-2");
+      expect(useAuthenticationStore.getState().apiAuthStatus).toBe(
+        "authenticated",
+      );
+      expect(authHeadersOnPrepare).toEqual([
+        "Bearer jwt-token-1",
+        "Bearer jwt-token-2",
+      ]);
+    } finally {
+      getSpy.mockRestore();
+    }
+  });
+
+  it("does not prompt sign-in on public GET requests after a 401", async () => {
+    const address = Keypair.random().publicKey();
+    let signCalls = 0;
+    const provider = makeMessageSigningProvider(address, {
+      signMessage: async () => {
+        signCalls += 1;
+        return `sep53-sig-${signCalls}`;
+      },
+    });
+
+    const getSpy = spyOn(walletRegistry, "get").mockImplementation(
+      (id: string) => (id === provider.id ? provider : undefined),
+    );
+
+    globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/auth/challenge")) {
+        return new Response(
+          JSON.stringify({
+            nonce: "nonce-1",
+            message: "Akkuea sign-in: nonce-1",
+            expiresAt: Date.now() + 300_000,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/auth/session")) {
+        return new Response(
+          JSON.stringify({
+            token: "jwt-token-1",
+            user: { id: "user-1", walletAddress: address, displayName: null },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/buy-shares/prepare")) {
+        return new Response(JSON.stringify({ error: "UNAUTHORIZED" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/properties")) {
+        return new Response(
+          JSON.stringify({
+            data: [],
+            pagination: { page: 1, limit: 10, total: 0, totalPages: 0 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/lending/pools")) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    try {
+      const { result } = renderHook(() => useWallet());
+      await act(async () => {
+        await result.current.connectWith(provider.id);
+      });
+      expect(signCalls).toBe(1);
+
+      // Trigger a 401 on a protected request.
+      await act(async () => {
+        await expect(
+          propertyApi.prepareBuyShares("prop-1", address, 1),
+        ).rejects.toThrow();
+      });
+
+      expect(localStorage.getItem(AUTH_TOKEN_KEY)).toBeNull();
+      expect(useAuthenticationStore.getState().apiAuthStatus).toBe(
+        "sign_in_required",
+      );
+
+      // Public reads must succeed without prompting the wallet.
+      const properties = await propertyApi.getAll();
+      const pools = await lendingApi.getPools();
+
+      expect(properties.data).toEqual([]);
+      expect(pools).toEqual([]);
+      expect(signCalls).toBe(1);
+    } finally {
+      getSpy.mockRestore();
+    }
+  });
+
+  it("does not re-prompt on public requests after the user rejects a re-auth prompt", async () => {
+    const address = Keypair.random().publicKey();
+    let signCalls = 0;
+    const provider = makeMessageSigningProvider(address, {
+      signMessage: async () => {
+        signCalls += 1;
+        if (signCalls === 1) return "sep53-sig-initial";
+        throw new Error("User rejected the request");
+      },
+    });
+
+    const getSpy = spyOn(walletRegistry, "get").mockImplementation(
+      (id: string) => (id === provider.id ? provider : undefined),
+    );
+
+    globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/auth/challenge")) {
+        return new Response(
+          JSON.stringify({
+            nonce: `nonce-${signCalls + 1}`,
+            message: `Akkuea sign-in: nonce-${signCalls + 1}`,
+            expiresAt: Date.now() + 300_000,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/auth/session")) {
+        return new Response(
+          JSON.stringify({
+            token: "jwt-token-initial",
+            user: { id: "user-1", walletAddress: address, displayName: null },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/buy-shares/prepare")) {
+        return new Response(JSON.stringify({ error: "UNAUTHORIZED" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/properties")) {
+        return new Response(
+          JSON.stringify({
+            data: [],
+            pagination: { page: 1, limit: 10, total: 0, totalPages: 0 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    try {
+      const { result } = renderHook(() => useWallet());
+      await act(async () => {
+        await result.current.connectWith(provider.id);
+      });
+      expect(signCalls).toBe(1);
+
+      // 401 clears the token and arms re-auth for protected calls.
+      await act(async () => {
+        await expect(
+          propertyApi.prepareBuyShares("prop-1", address, 1),
+        ).rejects.toThrow();
+      });
+
+      // Next protected call prompts sign-in; user declines.
+      await act(async () => {
+        await expect(
+          propertyApi.prepareBuyShares("prop-1", address, 1),
+        ).rejects.toThrow("Sign-in is required to continue.");
+      });
+      expect(signCalls).toBe(2);
+      expect(useAuthenticationStore.getState().isConnected).toBe(true);
+      expect(useAuthenticationStore.getState().apiAuthStatus).toBe(
+        "sign_in_required",
+      );
+
+      // Following public GET must not prompt again and must resolve cleanly.
+      const properties = await propertyApi.getAll();
+      expect(properties.data).toEqual([]);
+      expect(signCalls).toBe(2);
+      expect(useAuthenticationStore.getState().apiAuthStatus).toBe(
+        "sign_in_required",
+      );
+    } finally {
+      getSpy.mockRestore();
     }
   });
 });

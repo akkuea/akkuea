@@ -6,12 +6,34 @@ import { useAuthenticationStore } from "../store/data/slices/authentication.slic
 import { initializeWalletKit, getWalletKit } from "../constant/walletKit";
 import {
   canSignAuthEntries,
+  canSignMessages,
   isSignableWalletProvider,
   StellarWalletsKitProvider,
   walletRegistry,
+  type WalletProvider,
 } from "@/services/wallet";
+import {
+  clearAuthSessionIfAddressMismatch,
+  clearStoredAuthSession,
+  getStoredAuthSession,
+  markReauthNeeded,
+  registerReauthHandler,
+  signInWithWallet,
+} from "@/services/api/auth";
 import { fetchBalance, type BalanceResult } from "@/lib/stellar";
 import type { AuthenticationStore } from "../store/data/@types/authentication.entity";
+
+function isUnsupportedSignMessageError(error: unknown): boolean {
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "object" && error !== null && "message" in error
+        ? String((error as { message?: unknown }).message)
+        : "";
+  return /does not support.*signMessage|signMessage.*not supported|not supported/i.test(
+    message,
+  );
+}
 
 /**
  * Helper to update balance state from a BalanceResult
@@ -47,6 +69,7 @@ export const useWallet = () => {
     (state) => state.isWalletDisconnected,
   );
   const network = useAuthenticationStore((state) => state.network);
+  const apiAuthStatus = useAuthenticationStore((state) => state.apiAuthStatus);
   const selectedWalletId = useAuthenticationStore(
     (state) => state.selectedWalletId,
   );
@@ -72,6 +95,9 @@ export const useWallet = () => {
     (state) => state.setSelectedWalletId,
   );
   const setNetwork = useAuthenticationStore((state) => state.setNetwork);
+  const setApiAuthStatus = useAuthenticationStore(
+    (state) => state.setApiAuthStatus,
+  );
   const triggerReconnectionPrompt = useAuthenticationStore(
     (state) => state.triggerReconnectionPrompt,
   );
@@ -91,6 +117,7 @@ export const useWallet = () => {
       isConnecting,
       isWalletDisconnected,
       network,
+      apiAuthStatus,
       selectedWalletId,
       pendingAction,
       setPendingAction,
@@ -102,6 +129,7 @@ export const useWallet = () => {
       setIsConnecting,
       setSelectedWalletId,
       setNetwork,
+      setApiAuthStatus,
       triggerReconnectionPrompt,
       resetSession,
       reset,
@@ -116,6 +144,7 @@ export const useWallet = () => {
       isConnecting,
       isWalletDisconnected,
       network,
+      apiAuthStatus,
       selectedWalletId,
       pendingAction,
       setPendingAction,
@@ -127,6 +156,7 @@ export const useWallet = () => {
       setIsConnecting,
       setSelectedWalletId,
       setNetwork,
+      setApiAuthStatus,
       triggerReconnectionPrompt,
       resetSession,
       reset,
@@ -150,7 +180,131 @@ export const useWallet = () => {
       current.setIsConnected(false);
     }
     current.setIsConnecting(false);
+
+    // Ensure no stored token survives for a different address than the active one.
+    const refreshed = useAuthenticationStore.getState();
+    if (refreshed.isConnected && refreshed.address) {
+      clearAuthSessionIfAddressMismatch(refreshed.address);
+      const session = getStoredAuthSession();
+      if (session && session.address === refreshed.address) {
+        refreshed.setApiAuthStatus("authenticated");
+      }
+    } else {
+      clearStoredAuthSession();
+    }
   }, []);
+
+  /**
+   * Runs the API challenge -> SEP-53 signMessage -> session handshake for a
+   * connected wallet. Rejecting the sign-in prompt never disconnects the
+   * wallet; it keeps the wallet connected and marks sign-in as required.
+   */
+  const authenticateSession = useCallback(
+    async (
+      walletAddress: string,
+      provider: WalletProvider | undefined,
+      activeNetwork: "testnet" | "mainnet",
+    ): Promise<boolean> => {
+      // Never keep a token issued for a different address.
+      clearAuthSessionIfAddressMismatch(walletAddress);
+
+      const networkPassphrase =
+        activeNetwork === "mainnet" ? Networks.PUBLIC : Networks.TESTNET;
+
+      let signMessageFn:
+        | ((
+            message: string,
+            addr: string,
+            passphrase: string,
+          ) => Promise<string>)
+        | null = null;
+
+      if (provider) {
+        if (canSignMessages(provider)) {
+          signMessageFn = (message, addr, passphrase) =>
+            provider.signMessage(message, addr, passphrase);
+        }
+      } else {
+        const kit = getWalletKit() as {
+          signMessage?: (
+            message: string,
+            opts?: { address?: string; networkPassphrase?: string },
+          ) => Promise<{ signedMessage: string }>;
+        } | null;
+        if (kit && typeof kit.signMessage === "function") {
+          const kitSignMessage = kit.signMessage.bind(kit);
+          signMessageFn = async (message, addr, passphrase) => {
+            const { signedMessage } = await kitSignMessage(message, {
+              address: addr,
+              networkPassphrase: passphrase,
+            });
+            return signedMessage;
+          };
+        }
+      }
+
+      if (!signMessageFn) {
+        clearStoredAuthSession();
+        markReauthNeeded(false);
+        useAuthenticationStore.getState().setApiAuthStatus("unsupported");
+        return false;
+      }
+
+      useAuthenticationStore.getState().setApiAuthStatus("signing_in");
+
+      try {
+        await signInWithWallet({
+          address: walletAddress,
+          networkPassphrase,
+          signMessage: signMessageFn,
+        });
+        useAuthenticationStore.getState().setApiAuthStatus("authenticated");
+        return true;
+      } catch (error) {
+        clearStoredAuthSession();
+        if (isUnsupportedSignMessageError(error)) {
+          markReauthNeeded(false);
+          useAuthenticationStore.getState().setApiAuthStatus("unsupported");
+        } else {
+          useAuthenticationStore
+            .getState()
+            .setApiAuthStatus("sign_in_required");
+        }
+        return false;
+      }
+    },
+    [],
+  );
+
+  const signIn = useCallback(async (): Promise<boolean> => {
+    const state = useAuthenticationStore.getState();
+    if (!state.isConnected || !state.address) return false;
+    const provider = state.selectedWalletId
+      ? walletRegistry.get(state.selectedWalletId)
+      : undefined;
+    return authenticateSession(state.address, provider, state.network);
+  }, [authenticateSession]);
+
+  // Listen for 401 unauthorized events from apiClient and register the
+  // re-authentication prompt handler for the next protected request.
+  useEffect(() => {
+    const handleUnauthorized = () => {
+      clearStoredAuthSession();
+      markReauthNeeded(true);
+      const state = useAuthenticationStore.getState();
+      if (state.isConnected) {
+        state.setApiAuthStatus("sign_in_required");
+      }
+    };
+
+    window.addEventListener("auth:unauthorized", handleUnauthorized);
+    registerReauthHandler(isConnected ? signIn : null);
+
+    return () => {
+      window.removeEventListener("auth:unauthorized", handleUnauthorized);
+      registerReauthHandler(null);
+    };
+  }, [isConnected, signIn]);
 
   /**
    * Passive reconnection check: the Stellar Wallets Kit exposes no
@@ -186,6 +340,9 @@ export const useWallet = () => {
           currentAddress !== address ||
           networkPassphrase !== expectedPassphrase
         ) {
+          if (currentAddress !== address) {
+            clearStoredAuthSession();
+          }
           useAuthenticationStore.getState().triggerReconnectionPrompt();
         }
       } catch {
@@ -217,11 +374,13 @@ export const useWallet = () => {
         .getAll()
         .find((p) => p instanceof StellarWalletsKitProvider);
       let address: string;
+      let connectedProvider: WalletProvider | undefined;
       if (kitProvider instanceof StellarWalletsKitProvider) {
         ({ address } = await kitProvider.connect(
           store.network === "mainnet" ? Networks.PUBLIC : Networks.TESTNET,
         ));
         store.setSelectedWalletId(kitProvider.id);
+        connectedProvider = kitProvider;
       } else {
         ({ address } = await kit.authModal());
         store.setSelectedWalletId(kit.selectedModule.productId);
@@ -231,6 +390,8 @@ export const useWallet = () => {
 
       const result = await fetchBalance(address, store.network);
       applyBalanceResult(result, store);
+
+      await authenticateSession(address, connectedProvider, store.network);
     } catch (error) {
       // authModal() rejects with { code: -1, message: "The user closed the
       // modal." } when the user dismisses the picker without selecting a
@@ -252,7 +413,7 @@ export const useWallet = () => {
     } finally {
       store.setIsConnecting(false);
     }
-  }, [store]);
+  }, [store, authenticateSession]);
 
   /**
    * Connect using a named provider from the registry.
@@ -272,6 +433,8 @@ export const useWallet = () => {
 
         const result = await fetchBalance(address, store.network);
         applyBalanceResult(result, store);
+
+        await authenticateSession(address, provider, store.network);
       } catch (error) {
         console.error("Error connecting wallet:", error);
         // A partial reset only: a failed (re)connect attempt must not wipe
@@ -283,7 +446,7 @@ export const useWallet = () => {
         store.setIsConnecting(false);
       }
     },
-    [store],
+    [store, authenticateSession],
   );
 
   const disconnect = useCallback(async () => {
@@ -291,6 +454,8 @@ export const useWallet = () => {
       const provider = walletRegistry.get(store.selectedWalletId);
       await provider?.disconnect();
     }
+    clearStoredAuthSession();
+    markReauthNeeded(false);
     store.reset();
   }, [store]);
 
@@ -398,6 +563,9 @@ export const useWallet = () => {
   const walletCanSignAuthEntries = selectedProvider
     ? canSignAuthEntries(selectedProvider)
     : false;
+  const walletCanSignMessages = selectedProvider
+    ? canSignMessages(selectedProvider)
+    : false;
 
   /**
    * Re-invokes whichever connect path established the current session
@@ -446,17 +614,20 @@ export const useWallet = () => {
     isConnecting: store.isConnecting,
     isWalletDisconnected: store.isWalletDisconnected,
     network: store.network,
+    apiAuthStatus: store.apiAuthStatus,
     selectedWalletId: store.selectedWalletId,
     providers: walletRegistry.getAll(),
     connect,
     connectWith,
     disconnect,
     reconnect,
+    signIn,
     dismissReconnectionPrompt: store.clearReconnectionPrompt,
     switchNetwork,
     refreshBalance,
     signTransaction,
     signAuthEntry,
     canSignAuthEntries: walletCanSignAuthEntries,
+    canSignMessages: walletCanSignMessages,
   };
 };

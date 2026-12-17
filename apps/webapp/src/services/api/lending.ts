@@ -67,6 +67,7 @@ export const lendingApi = {
         headers: {
           "x-user-address": payload.userAddress,
         },
+        requiresAuth: true,
       },
     );
     return response.data;
@@ -90,6 +91,7 @@ export const lendingApi = {
         headers: {
           "x-user-address": payload.userAddress,
         },
+        requiresAuth: true,
       },
     );
     return response.data;
@@ -106,6 +108,7 @@ export const lendingApi = {
         headers: {
           "x-user-address": payload.userAddress,
         },
+        requiresAuth: true,
       },
     );
     return response.data;
@@ -119,6 +122,7 @@ export const lendingApi = {
         headers: {
           "x-user-address": payload.userAddress,
         },
+        requiresAuth: true,
       },
     );
     return response.data;

@@ -80,6 +80,7 @@ export const userApi = {
   ): Promise<{ status: string; tier?: string }> {
     const response = await apiClient.get<{ status: string; tier?: string }>(
       `/kyc/status/${userId}`,
+      { requiresAuth: true },
     );
     return response.data;
   },
@@ -93,6 +94,7 @@ export const userApi = {
     const response = await apiClient.post<{ status: string; message: string }>(
       "/kyc/submit",
       payload,
+      { requiresAuth: true },
     );
     return response.data;
   },
@@ -103,6 +105,7 @@ export const userApi = {
   async getKycDocuments(userId: string): Promise<KycDocument[]> {
     const response = await apiClient.get<KycDocument[]>(
       `/kyc/documents/${userId}`,
+      { requiresAuth: true },
     );
     return response.data;
   },

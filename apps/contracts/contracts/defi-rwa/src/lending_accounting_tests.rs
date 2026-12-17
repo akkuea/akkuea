@@ -304,6 +304,139 @@ fn reserve_withdrawal_is_admin_only_capped_and_emits_an_event() {
 }
 
 #[test]
+fn reserve_withdrawal_cannot_spend_another_pools_deposits() {
+    let s = setup_accounting();
+    let depositor = Address::generate(&s.env);
+    let borrower = Address::generate(&s.env);
+    let recipient = Address::generate(&s.env);
+    deposit(&s, &depositor, 1_000_000_000);
+    borrow(&s, &borrower, 1_000_000_000, 2_000_000_000);
+    advance_time(&s, SECONDS_PER_YEAR);
+    s.client.accrue_interest(&s.pool_id);
+
+    let other_pool = String::from_str(&s.env, "OTHER-POOL");
+    s.client.create_pool(
+        &s.admin,
+        &other_pool,
+        &String::from_str(&s.env, "Other Pool"),
+        &String::from_str(&s.env, "USD"),
+        &s.asset,
+        &750_000_000_000_000_000_i128,
+        &800_000_000_000_000_000_i128,
+        &50_000_000_000_000_000_i128,
+        &500_000_000_000_000_000_i128,
+        &1000_u32,
+    );
+    let other_depositor = Address::generate(&s.env);
+    let other_deposit = 5_000_000_000_i128;
+    StellarAssetClient::new(&s.env, &s.asset).mint(&other_depositor, &other_deposit);
+    s.client
+        .deposit(&other_depositor, &other_pool, &other_deposit);
+
+    let reserves = s.client.get_reserves(&s.pool_id);
+    let deposits = s.client.get_total_deposits(&s.pool_id);
+    assert!(reserves > 0);
+    assert_eq!(deposits + reserves, s.client.get_total_borrows(&s.pool_id));
+    let token = TokenClient::new(&s.env, &s.asset);
+    assert_eq!(token.balance(&s.contract), other_deposit);
+    assert!(other_deposit > deposits + reserves);
+
+    let result = s
+        .client
+        .try_withdraw_reserves(&s.admin, &s.pool_id, &recipient, &reserves);
+    assert!(matches!(
+        result,
+        Err(Ok(ContractError::InsufficientReserves))
+    ));
+    assert_eq!(s.client.get_reserves(&s.pool_id), reserves);
+    assert_eq!(token.balance(&recipient), 0);
+    assert_eq!(token.balance(&s.contract), other_deposit);
+
+    s.client
+        .withdraw(&other_depositor, &other_pool, &other_deposit);
+    assert_eq!(token.balance(&other_depositor), other_deposit);
+    assert_eq!(s.client.get_total_deposits(&other_pool), 0);
+}
+
+#[test]
+fn reserve_withdrawal_cannot_spend_borrower_collateral_in_the_pool_asset() {
+    let s = setup_accounting();
+    let depositor = Address::generate(&s.env);
+    let borrower = Address::generate(&s.env);
+    let recipient = Address::generate(&s.env);
+    let collateral = 5_000_000_000_i128;
+    deposit(&s, &depositor, 1_000_000_000);
+    StellarAssetClient::new(&s.env, &s.asset).mint(&borrower, &collateral);
+    s.client.borrow(
+        &borrower,
+        &s.pool_id,
+        &1_000_000_000_i128,
+        &s.asset,
+        &collateral,
+    );
+    advance_time(&s, SECONDS_PER_YEAR);
+    s.client.accrue_interest(&s.pool_id);
+
+    let reserves = s.client.get_reserves(&s.pool_id);
+    let deposits = s.client.get_total_deposits(&s.pool_id);
+    assert!(reserves > 0);
+    assert_eq!(deposits + reserves, s.client.get_total_borrows(&s.pool_id));
+    let token = TokenClient::new(&s.env, &s.asset);
+    assert_eq!(token.balance(&s.contract), collateral);
+    assert!(collateral > deposits + reserves);
+
+    let result = s
+        .client
+        .try_withdraw_reserves(&s.admin, &s.pool_id, &recipient, &reserves);
+    assert!(matches!(
+        result,
+        Err(Ok(ContractError::InsufficientReserves))
+    ));
+    assert_eq!(s.client.get_reserves(&s.pool_id), reserves);
+    assert_eq!(token.balance(&recipient), 0);
+    assert_eq!(token.balance(&s.contract), collateral);
+    assert_eq!(
+        s.client
+            .get_borrow_position(&borrower, &s.pool_id)
+            .collateral_amount,
+        collateral
+    );
+
+    let borrower_balance = token.balance(&borrower);
+    repay_all(&s, &borrower);
+    assert_eq!(token.balance(&borrower), borrower_balance + collateral);
+    let claim = current_claim(&s, &depositor);
+    s.client.withdraw(&depositor, &s.pool_id, &claim);
+    assert_eq!(token.balance(&depositor), claim);
+}
+
+#[test]
+fn reserve_withdrawal_uses_idle_cash_while_borrows_are_outstanding() {
+    let s = setup_accounting();
+    let depositor = Address::generate(&s.env);
+    let borrower = Address::generate(&s.env);
+    let recipient = Address::generate(&s.env);
+    deposit(&s, &depositor, 1_000_000_000);
+    borrow(&s, &borrower, 100_000_000, 200_000_000);
+    advance_time(&s, SECONDS_PER_YEAR);
+    s.client.accrue_interest(&s.pool_id);
+
+    let reserves = s.client.get_reserves(&s.pool_id);
+    let token = TokenClient::new(&s.env, &s.asset);
+    let cash = token.balance(&s.contract);
+    assert!(reserves > 0);
+    assert!(cash > reserves);
+    assert!(cash < s.client.get_total_deposits(&s.pool_id));
+    assert!(s.client.get_total_borrows(&s.pool_id) > 0);
+
+    s.client
+        .withdraw_reserves(&s.admin, &s.pool_id, &recipient, &reserves);
+    assert_eq!(s.client.get_reserves(&s.pool_id), 0);
+    assert_eq!(token.balance(&recipient), reserves);
+    assert_eq!(token.balance(&s.contract), cash - reserves);
+}
+
+#[test]
 fn subsequent_borrow_merges_debt_and_collateral_and_checks_combined_health() {
     let s = setup_accounting();
     let depositor = Address::generate(&s.env);

@@ -11,4 +11,5 @@ pub enum TokenError {
     NotOnTestnet = 6,
     NegativeAmount = 7,
     Overflow = 8,
+    InvalidExpiration = 9,
 }

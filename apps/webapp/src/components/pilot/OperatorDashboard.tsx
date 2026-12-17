@@ -1,12 +1,17 @@
 "use client";
 
-import { ErrorBoundary, SectionErrorFallback } from "@/components/ui";
-import { usePayoutPaused, usePilotCycles } from "@/hooks/usePilotContract";
-import { useWallet } from "@/components/auth/hooks";
+import { useTranslations } from "next-intl";
 import {
-  pilotAllyAddress,
-  PilotAllyNotConfiguredError,
-} from "@/services/pilot/config";
+  ErrorBoundary,
+  SectionErrorFallback,
+  SkeletonText,
+} from "@/components/ui";
+import {
+  usePayoutPaused,
+  usePilotCycles,
+  usePilotAllyAddress,
+} from "@/hooks/usePilotContract";
+import { useWallet } from "@/components/auth/hooks";
 import { CycleStatusTimeline } from "./CycleStatusTimeline";
 import { EvidenceReviewQueue } from "./EvidenceReviewQueue";
 import { RecordEvidenceCosignPanel } from "./RecordEvidenceCosignPanel";
@@ -16,6 +21,7 @@ import { ExitCosignPanel } from "./ExitCosignPanel";
  * The operator's view: what still needs a decision, and the record it produces.
  */
 export function OperatorDashboard() {
+  const t = useTranslations("Pilot");
   const {
     cycles,
     timeline,
@@ -28,13 +34,12 @@ export function OperatorDashboard() {
   const { isPaused } = usePayoutPaused();
   const { address, signTransaction } = useWallet();
 
-  let allyAddress: string | null = null;
-  try {
-    allyAddress = pilotAllyAddress();
-  } catch (configError) {
-    if (!(configError instanceof PilotAllyNotConfiguredError))
-      throw configError;
-  }
+  const {
+    allyAddress,
+    isLoading: isAllyLoading,
+    error: allyError,
+    refetch: refetchAlly,
+  } = usePilotAllyAddress(Boolean(address));
 
   return (
     <div className="space-y-6">
@@ -50,9 +55,17 @@ export function OperatorDashboard() {
         />
       </ErrorBoundary>
 
+      {address && isAllyLoading && <SkeletonText />}
+      {address && allyError && (
+        <SectionErrorFallback
+          message={t("cosign.allyNotConfigured")}
+          onReset={refetchAlly}
+        />
+      )}
       {address && allyAddress && (
         <ErrorBoundary fallback={<SectionErrorFallback onReset={refetch} />}>
           <RecordEvidenceCosignPanel
+            key={allyAddress}
             operatorAddress={address}
             allyAddress={allyAddress}
             signTransaction={signTransaction}
@@ -75,6 +88,7 @@ export function OperatorDashboard() {
       {address && allyAddress && (
         <ErrorBoundary fallback={<SectionErrorFallback onReset={refetch} />}>
           <ExitCosignPanel
+            key={allyAddress}
             operatorAddress={address}
             allyAddress={allyAddress}
             signTransaction={signTransaction}

@@ -394,7 +394,7 @@
       "checkResponseButton": "Verificar respuesta",
       "finalizeButton": "Finalizar y enviar",
       "distributed": "Distribución enviada. Transacción {hash}...",
-      "allyNotConfigured": "La dirección del aliado del piloto no está configurada (NEXT_PUBLIC_PILOT_ALLY_ADDRESS). No se puede preparar la distribución hasta configurarla.",
+      "allyNotConfigured": "La dirección del aliado del piloto no está disponible. Vuelve a intentarlo para preparar las acciones de firma.",
       "allyPanelTitle": "Co-firmar una distribución",
       "allyPanelHint": "Pega la solicitud que el operador compartió contigo: una distribución, un registro de evidencia co-firmado, o una salida. Verás exactamente qué estás autorizando antes de firmar nada.",
       "pasteRequestPlaceholder": "Pega el payload que el operador compartió contigo",

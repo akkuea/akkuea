@@ -21,12 +21,18 @@ import { BrandLogo } from "@/components/layout/BrandLogo";
 import { WalletStatusWidget } from "@/components/layout/WalletStatusWidget";
 import { LanguageSelector } from "@/components/layout/LanguageSelector";
 import { useGameWallet } from "@/components/auth/hooks";
+import {
+  pilotAllyAddress,
+  PilotAllyNotConfiguredError,
+} from "@/services/pilot/config";
 
 function resolveAllyAddress(): string | null {
   try {
-    const addr = process.env.NEXT_PUBLIC_PILOT_ALLY_ADDRESS?.trim();
-    return addr || null;
-  } catch {
+    return pilotAllyAddress();
+  } catch (err) {
+    if (err instanceof PilotAllyNotConfiguredError) {
+      return null;
+    }
     return null;
   }
 }

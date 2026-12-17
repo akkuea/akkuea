@@ -92,8 +92,8 @@ export function Footer() {
           <motion.div variants={itemVariants} className="col-span-2">
             <BrandLogo className="mb-4" />
             <p className="text-xs text-neutral-500 mb-6 max-w-xs leading-relaxed">
-              Democratizing real estate investment through blockchain technology.
-              Fractional ownership for everyone.
+              Democratizing real estate investment through blockchain
+              technology. Fractional ownership for everyone.
             </p>
             <div className="flex items-center gap-2">
               {socialLinks.map((social) => (

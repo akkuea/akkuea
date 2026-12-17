@@ -1410,8 +1410,8 @@ impl PropertyTokenContract {
     /// Unpause a single lending pool previously paused with `pause_pool`.
     pub fn unpause_pool(env: Env, caller: Address, pool_id: String) {
         caller.require_auth();
-        PauseControl::require_can_pause(&env, &caller)
-            .unwrap_or_else(|e| panic_with_error!(&env, e));
+        AdminControl::require_admin(&env, &caller)
+            .unwrap_or_else(|_| panic_with_error!(&env, ContractError::Unauthorized));
         PoolStorage::get(&env, &pool_id).expect("pool not found");
         PoolStorage::set_paused(&env, &pool_id, false);
         LendingEvents::pool_pause_toggled(&env, pool_id, false, caller);

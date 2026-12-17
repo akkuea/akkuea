@@ -3137,13 +3137,82 @@ fn test_global_pause_blocks_liquidate() {
 // ─── Per-pool pause (issue #1273) ─────────────────────────────────────────
 
 #[test]
-#[should_panic(expected = "Error(Contract, #4)")]
 fn test_pause_pool_unauthorized_fails() {
     let s = setup();
     let pool_id = create_default_pool(&s);
     let attacker = Address::generate(&s.env);
 
-    s.contract_client.pause_pool(&attacker, &pool_id);
+    assert_eq!(
+        s.contract_client.try_pause_pool(&attacker, &pool_id),
+        Err(Ok(Error::from_contract_error(
+            ContractError::Unauthorized as u32
+        )))
+    );
+    assert_eq!(
+        s.contract_client.try_unpause_pool(&attacker, &pool_id),
+        Err(Ok(Error::from_contract_error(
+            ContractError::Unauthorized as u32
+        )))
+    );
+    assert!(!s
+        .env
+        .as_contract(&s.contract_address, || PoolStorage::is_paused(
+            &s.env, &pool_id
+        )));
+}
+
+#[test]
+fn test_pauser_and_emergency_guard_can_pause_but_not_unpause_pool() {
+    use super::access::roles::{Role, RoleStorage};
+
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let pauser = Address::generate(&s.env);
+    let emergency_guard = Address::generate(&s.env);
+
+    s.env.as_contract(&s.contract_address, || {
+        RoleStorage::grant_role(&s.env, &pauser, &Role::Pauser);
+        RoleStorage::grant_role(&s.env, &emergency_guard, &Role::EmergencyGuard);
+    });
+
+    s.contract_client.pause_pool(&pauser, &pool_id);
+    assert!(s
+        .env
+        .as_contract(&s.contract_address, || PoolStorage::is_paused(
+            &s.env, &pool_id
+        )));
+    assert_eq!(
+        s.contract_client.try_unpause_pool(&pauser, &pool_id),
+        Err(Ok(Error::from_contract_error(
+            ContractError::Unauthorized as u32
+        )))
+    );
+    assert!(s
+        .env
+        .as_contract(&s.contract_address, || PoolStorage::is_paused(
+            &s.env, &pool_id
+        )));
+
+    s.contract_client.pause_pool(&emergency_guard, &pool_id);
+    assert_eq!(
+        s.contract_client
+            .try_unpause_pool(&emergency_guard, &pool_id),
+        Err(Ok(Error::from_contract_error(
+            ContractError::Unauthorized as u32
+        )))
+    );
+    assert!(s
+        .env
+        .as_contract(&s.contract_address, || PoolStorage::is_paused(
+            &s.env, &pool_id
+        )));
+
+    s.contract_client.unpause_pool(&s.admin, &pool_id);
+    assert!(!s
+        .env
+        .as_contract(&s.contract_address, || PoolStorage::is_paused(
+            &s.env, &pool_id
+        )));
 }
 
 #[test]

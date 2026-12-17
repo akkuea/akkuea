@@ -55,6 +55,14 @@ Only `Admin` can call `schedule_recovery`, `cancel_recovery`, and `execute_recov
 
 ---
 
+## Per-pool pause
+
+The `Admin`, `Pauser`, and `EmergencyGuard` roles can pause an individual lending pool with `pause_pool`. Only the `Admin` can resume it with `unpause_pool`. Per-pool pauses have no timelock, so the admin can resume a pool immediately after investigating and resolving the issue.
+
+A pool pause blocks that pool's deposits, withdrawals, borrows, and liquidations. It does not trigger or change the global emergency pause and recovery flow.
+
+---
+
 ## Phase 1 - Immediate Pause
 
 ### Prerequisites

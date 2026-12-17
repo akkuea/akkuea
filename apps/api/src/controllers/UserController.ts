@@ -3,7 +3,7 @@ import type { User as UserRow } from '../db/schema';
 import type { AuthContext } from '../middleware/auth';
 import { userRepository } from '../repositories/UserRepository';
 import { ApiError } from '../errors/ApiError';
-import { CreateUserDto, UpdateUserDto } from '../dto/user.dto';
+import { UpdateUserDto } from '../dto/user.dto';
 import { StellarService } from '../services/StellarService';
 
 /** Fields safe to expose to any caller: no email or other private data. */
@@ -38,35 +38,6 @@ export class UserController {
       kycTier: user.kycTier,
       createdAt: user.createdAt,
     };
-  }
-
-  /**
-   * Create new user
-   */
-  static async create(ctx: { body: unknown }): Promise<Response> {
-    const validationResult = CreateUserDto.safeParse(ctx.body);
-
-    if (!validationResult.success) {
-      throw new ApiError(400, 'VALIDATION_ERROR', 'Invalid user data', {
-        errors: validationResult.error.format(),
-      });
-    }
-
-    const { walletAddress, email, displayName } = validationResult.data;
-
-    // Check for existing wallet
-    const exists = await userRepository.walletExists(walletAddress);
-    if (exists) {
-      throw new ApiError(409, 'WALLET_EXISTS', 'User with this wallet address already exists');
-    }
-
-    const user = await userRepository.createUser({
-      walletAddress,
-      email,
-      displayName,
-    });
-
-    return this.jsonResponse(user, 201);
   }
 
   /**

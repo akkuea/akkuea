@@ -109,14 +109,6 @@ describe('Per-route validation isolation', () => {
   describe('users router', () => {
     const usersApp = new Elysia().use(userRoutes);
 
-    it('does not apply createUserSchema to GET /users/:id', async () => {
-      const response = await usersApp.handle(new Request(`http://localhost/users/${UUID}`));
-
-      // The body schema of POST /users must not fire on this route.
-      expect(response.status).not.toBe(400);
-      expectNotAValidationError(await readBody(response), 'body');
-    });
-
     it('rejects an invalid uuid on GET /users/:id', async () => {
       const response = await usersApp.handle(new Request('http://localhost/users/not-a-uuid'));
 
@@ -126,25 +118,12 @@ describe('Per-route validation isolation', () => {
       expect(body.details?.source).toBe('params');
     });
 
-    it('does not apply the params schema to POST /users', async () => {
-      const response = await usersApp.handle(
-        jsonRequest('http://localhost/users', 'POST', {
-          walletAddress: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
-        }),
-      );
-
-      expectNotAValidationError(await readBody(response), 'params');
-    });
-
-    it('rejects an invalid body on POST /users', async () => {
+    it('does not expose POST /users, even when the request body is invalid', async () => {
       const response = await usersApp.handle(
         jsonRequest('http://localhost/users', 'POST', { walletAddress: 'not-a-wallet' }),
       );
 
-      expect(response.status).toBe(400);
-      const body = await readBody(response);
-      expect(body.code).toBe('VALIDATION_ERROR');
-      expect(body.details?.source).toBe('body');
+      expect(response.status).toBe(404);
     });
   });
 

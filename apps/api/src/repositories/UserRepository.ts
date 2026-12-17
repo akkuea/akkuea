@@ -32,14 +32,6 @@ export class UserRepository extends BaseRepository<typeof users, User, NewUser> 
   }
 
   /**
-   * Check if wallet address exists
-   */
-  async walletExists(walletAddress: string): Promise<boolean> {
-    const user = await this.findByWalletAddress(walletAddress);
-    return !!user;
-  }
-
-  /**
    * Create user with wallet address
    */
   async createUser(data: {

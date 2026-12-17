@@ -7,15 +7,6 @@ const walletParamSchema = z.object({
   address: z.string().length(56),
 });
 
-const createUserSchema = z.object({
-  walletAddress: z
-    .string()
-    .length(56)
-    .regex(/^G[A-Z2-7]{55}$/),
-  email: z.email().optional(),
-  displayName: z.string().min(2).max(50).optional(),
-});
-
 const updateUserSchema = z.object({
   email: z.email().optional(),
   displayName: z.string().min(2).max(50).optional(),
@@ -37,19 +28,6 @@ export const userRoutes = new Elysia({ prefix: '/users' })
   // auth by itself, so applying it here lets /users/auth check for an
   // optional session without requiring one.
   .use(authPlugin)
-  // POST /users - Create user
-  .group('', (app) =>
-    app
-      .use(validate({ body: createUserSchema }))
-      .post('/', async (ctx) => UserController.create(ctx), {
-        detail: {
-          summary: 'Create a user',
-          description: 'Create a new user account with a Stellar wallet address',
-          tags: ['Users'],
-        },
-      }),
-  )
-
   // GET /users/:id - Get user by ID
   .group('', (app) =>
     app

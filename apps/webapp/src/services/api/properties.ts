@@ -1,4 +1,4 @@
-import type { PropertyInfo, ShareOwnership } from "@real-estate-defi/shared";
+import type { PropertyInfo, ShareOwnership } from "@akkuea/shared";
 import { apiClient } from "./client";
 import type { PaginatedResponse, PaginationParams } from "./types";
 
@@ -19,6 +19,18 @@ export interface CreatePropertyPayload {
   totalShares: number;
   pricePerShare: string;
   images: string[];
+}
+
+/**
+ * Unsigned `purchase_shares` transaction returned by buy-shares/prepare
+ */
+export interface PrepareBuySharesResponse {
+  xdr: string;
+  contractId: string;
+  sorobanPropertyId: string;
+  shares: number;
+  paymentToken: string;
+  totalAmount: string;
 }
 
 /**
@@ -86,19 +98,42 @@ export const propertyApi = {
   },
 
   /**
-   * Buy property shares
+   * Step 1 of buying shares: get an unsigned `purchase_shares` transaction
+   * (buyer as source) to sign with the connected wallet and submit.
    */
-  async buyShares(
+  async prepareBuyShares(
     id: string,
     buyer: string,
     shares: number,
+  ): Promise<PrepareBuySharesResponse> {
+    const response = await apiClient.post<PrepareBuySharesResponse>(
+      `/properties/${id}/buy-shares/prepare`,
+      { buyer, shares },
+      {
+        headers: {
+          "x-user-address": buyer,
+        },
+      },
+    );
+    return response.data;
+  },
+
+  /**
+   * Step 2 of buying shares: have the API verify a submitted transaction
+   * on-chain and record the purchase. Confirming the same hash twice returns
+   * the same result without counting the purchase again.
+   */
+  async confirmBuyShares(
+    id: string,
+    txHash: string,
+    buyer: string,
   ): Promise<{ transactionHash: string; newBalance: number }> {
     const response = await apiClient.post<{
       transactionHash: string;
       newBalance: number;
     }>(
-      `/properties/${id}/buy-shares`,
-      { buyer, shares },
+      `/properties/${id}/buy-shares/confirm`,
+      { txHash },
       {
         headers: {
           "x-user-address": buyer,

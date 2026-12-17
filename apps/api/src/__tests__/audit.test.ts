@@ -3,7 +3,7 @@ import { Elysia } from 'elysia';
 import { kycRoutes } from '../routes/kyc';
 import { adminRoutes } from '../routes/admin';
 import { errorHandler } from '../middleware/errorHandler';
-import { VALID_UUID } from '@real-estate-defi/shared';
+import { VALID_UUID } from '@akkuea/shared';
 import { userRepository } from '../repositories/UserRepository';
 import jwt from 'jsonwebtoken';
 
@@ -65,7 +65,7 @@ describe.skipIf(skipIfNoDatabase)('Audit Log Integration', () => {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'internal-api-key': INTERNAL_KEY,
+            'x-internal-api-key': INTERNAL_KEY,
           },
           body: JSON.stringify({ verified: true, actorWallet: TEST_WALLET }),
         }),
@@ -100,7 +100,7 @@ describe.skipIf(skipIfNoDatabase)('Audit Log Integration', () => {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'internal-api-key': INTERNAL_KEY,
+            'x-internal-api-key': INTERNAL_KEY,
           },
           body: JSON.stringify({
             verified: false,

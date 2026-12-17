@@ -1,4 +1,4 @@
-import { Elysia } from 'elysia';
+import { Elysia, t } from 'elysia';
 import { z } from 'zod';
 import {
   validateBody,
@@ -11,8 +11,10 @@ import {
   OperationalPropertyController,
   type OperationsQueue,
 } from '../controllers/OperationalPropertyController';
+import { WhitelistController } from '../controllers/WhitelistController';
 import { handleError } from '../utils/errors';
 import { isInternalOperationsAuthorized } from '../utils/internalOperationsAuth';
+import { auditService } from '../services/AuditService';
 
 const listQuerySchema = paginationQuerySchema.extend({
   queue: z.enum(['pending', 'approved', 'rejected', 'hold', 'changes', 'all']).optional(),
@@ -21,10 +23,23 @@ const listQuerySchema = paginationQuerySchema.extend({
 const reviewBodySchema = z.object({
   action: z.enum(['approve', 'reject', 'request_changes', 'hold']),
   note: z.string().max(2000).optional(),
-  actorWallet: z.string().min(50).max(64),
 });
 
-const internalKeyAuth = new Elysia({ name: 'internal-operations-auth' }).onBeforeHandle(
+const auditQuerySchema = z.object({
+  actor: z.string().min(1).max(56).optional(),
+  actionType: z.string().min(1).max(100).optional(),
+  startDate: z.string().datetime({ offset: true }).optional(),
+  endDate: z.string().datetime({ offset: true }).optional(),
+  page: z.coerce.number().int().positive().default(1),
+  limit: z.coerce.number().int().positive().max(100).default(20),
+});
+
+// `as: 'scoped'` is required: a default-scope (`'local'`) hook only applies
+// to routes defined directly on this instance, not to the routes of whoever
+// calls `.use(internalKeyAuth)`, so without it every route below runs with
+// no authentication at all.
+export const internalKeyAuth = new Elysia({ name: 'internal-operations-auth' }).onBeforeHandle(
+  { as: 'scoped' },
   ({ headers, set }) => {
     if (!isInternalOperationsAuthorized(headers as Record<string, string | undefined>)) {
       set.status = 403;
@@ -96,12 +111,21 @@ const reviewPropertyRoute = new Elysia()
   .use(validateBody(reviewBodySchema))
   .post(
     '/properties/:id/review',
-    async ({ validatedParams, validatedBody, set }) => {
+    async ({ validatedParams, validatedBody, headers, set }) => {
       try {
-        const data = await OperationalPropertyController.applyReviewAction(
-          validatedParams!.id,
-          validatedBody!,
-        );
+        const actorWallet = headers['x-operator-wallet'];
+        if (!actorWallet || !/^G[A-Z2-7]{55}$/.test(actorWallet)) {
+          set.status = 401;
+          return {
+            success: false,
+            error: 'UNAUTHORIZED',
+            message: 'Verified operator identity is required',
+          };
+        }
+        const data = await OperationalPropertyController.applyReviewAction(validatedParams!.id, {
+          ...validatedBody!,
+          actorWallet,
+        });
         return { success: true, data };
       } catch (error) {
         const errorResponse = handleError(error);
@@ -118,7 +142,92 @@ const reviewPropertyRoute = new Elysia()
     },
   );
 
+const reviewWhitelistSchema = t.Object({
+  action: t.Union([t.Literal('approve'), t.Literal('reject'), t.Literal('revoke')]),
+  reason: t.Optional(t.String()),
+});
+
+const revokeWhitelistSchema = t.Object({
+  reason: t.String({ minLength: 1 }),
+});
+
+const whitelistOperationsRoute = new Elysia({ prefix: '/pilot/whitelist' })
+  .use(internalKeyAuth)
+  .get('/pending', () => WhitelistController.pending(), {
+    detail: {
+      summary: 'Get pending whitelist requests (Admin)',
+      tags: ['Internal Operations'],
+    },
+  })
+  .post(
+    '/:id/review',
+    async (ctx) => {
+      try {
+        return await WhitelistController.review(ctx);
+      } catch (error) {
+        const errorResponse = handleError(error);
+        ctx.set.status = errorResponse.statusCode;
+        return errorResponse;
+      }
+    },
+    {
+      body: reviewWhitelistSchema,
+      params: t.Object({
+        id: t.String(),
+      }),
+      detail: {
+        summary: 'Review whitelist request (Admin)',
+        tags: ['Internal Operations'],
+      },
+    },
+  )
+  .post(
+    '/:id/revoke',
+    async (ctx) => {
+      try {
+        return await WhitelistController.revoke(ctx);
+      } catch (error) {
+        const errorResponse = handleError(error);
+        ctx.set.status = errorResponse.statusCode;
+        return errorResponse;
+      }
+    },
+    {
+      body: revokeWhitelistSchema,
+      params: t.Object({
+        id: t.String(),
+      }),
+      detail: {
+        summary: 'Revoke whitelisted investor (Admin)',
+        tags: ['Internal Operations'],
+      },
+    },
+  );
+
+const auditOperationsRoute = new Elysia()
+  .use(internalKeyAuth)
+  .use(validateQuery(auditQuerySchema))
+  .get('/audit-log', async ({ validatedQuery, set }) => {
+    try {
+      const result = await auditService.getAuditLogs({
+        actor: validatedQuery!.actor,
+        action: validatedQuery!.actionType,
+        startDate: validatedQuery!.startDate,
+        endDate: validatedQuery!.endDate,
+        page: validatedQuery!.page,
+        limit: validatedQuery!.limit,
+      });
+      return { success: true, ...result };
+    } catch (error) {
+      const errorResponse = handleError(error);
+      set.status = errorResponse.statusCode;
+      return errorResponse;
+    }
+  });
+
 export const internalOperationsRoutes = new Elysia({ prefix: '/internal/operations' })
   .use(listPropertiesRoute)
   .use(getPropertyOperationsRoute)
-  .use(reviewPropertyRoute);
+  .use(reviewPropertyRoute)
+  .use(auditOperationsRoute)
+  .use(whitelistOperationsRoute);

@@ -1,7 +1,9 @@
 use soroban_sdk::{contracttype, Address, Env, String, Vec};
 
-use super::interest::{InterestStorage, PRECISION};
+use super::interest::InterestStorage;
 use super::keys::{lending_bump, LendingKey};
+use super::valuation::{Rounding, Valuation};
+use crate::access::ContractError;
 
 /// Deposit position for a user in a pool
 #[derive(Clone)]
@@ -13,9 +15,9 @@ pub struct DepositPosition {
     pub depositor: Address,
     /// Deposit amount in underlying tokens
     pub amount: i128,
-    /// Share of pool (for interest calculation)
+    /// Compatibility mirror of the deposit's indexed principal amount
     pub shares: i128,
-    /// Interest index at deposit time
+    /// Supply index at the position's last balance update
     pub index_at_deposit: i128,
     /// Timestamp of deposit
     pub deposited_at: u64,
@@ -132,15 +134,51 @@ impl PositionStorage {
     }
 
     /// Calculate accrued interest for deposit
-    pub fn calculate_deposit_interest(env: &Env, position: &DepositPosition) -> i128 {
-        let current_index = InterestStorage::get_interest_index(env, &position.pool_id);
-        if position.index_at_deposit == 0 || current_index <= position.index_at_deposit {
-            return 0;
+    pub fn calculate_deposit_interest(
+        env: &Env,
+        position: &DepositPosition,
+    ) -> Result<i128, ContractError> {
+        let balance = Self::calculate_deposit_balance(env, position)?;
+        balance
+            .checked_sub(position.amount)
+            .ok_or(ContractError::BalanceOverflow)
+    }
+
+    /// Calculate the current depositor claim, rounding down in the pool's favor.
+    ///
+    /// The supply index can also fall when a liquidation socializes bad debt,
+    /// in which case the claim shrinks in proportion.
+    pub fn calculate_deposit_balance(
+        env: &Env,
+        position: &DepositPosition,
+    ) -> Result<i128, ContractError> {
+        let current_index = InterestStorage::get_supply_index(env, &position.pool_id);
+        if position.index_at_deposit == 0 || current_index == position.index_at_deposit {
+            return Ok(position.amount);
         }
 
-        // interest = amount * (current_index / deposit_index - 1)
-        let index_ratio = (current_index * PRECISION) / position.index_at_deposit;
-        (position.amount * (index_ratio - PRECISION)) / PRECISION
+        position
+            .amount
+            .checked_mul(current_index)
+            .and_then(|value| value.checked_div(position.index_at_deposit))
+            .ok_or(ContractError::BalanceOverflow)
+    }
+
+    /// Divide and round up, used when debt is charged to a borrower.
+    fn checked_div_ceil(value: i128, divisor: i128) -> Result<i128, ContractError> {
+        if divisor <= 0 || value < 0 {
+            return Err(ContractError::BalanceOverflow);
+        }
+        let adjusted = value
+            .checked_add(
+                divisor
+                    .checked_sub(1)
+                    .ok_or(ContractError::BalanceOverflow)?,
+            )
+            .ok_or(ContractError::BalanceOverflow)?;
+        adjusted
+            .checked_div(divisor)
+            .ok_or(ContractError::BalanceOverflow)
     }
 
     // Borrow Position Methods
@@ -188,12 +226,12 @@ impl PositionStorage {
         env: &Env,
         position: &BorrowPosition,
         amount: i128,
-    ) -> (Option<BorrowPosition>, i128, i128, i128) {
+    ) -> Result<(Option<BorrowPosition>, i128, i128, i128), ContractError> {
         if amount <= 0 {
             panic!("amount must be positive");
         }
 
-        let current_debt = Self::calculate_current_debt(env, position);
+        let current_debt = Self::calculate_current_debt(env, position)?;
         if current_debt <= 0 {
             panic!("borrow position has no debt");
         }
@@ -203,34 +241,44 @@ impl PositionStorage {
         } else {
             amount
         };
-        let remaining_debt = current_debt - repaid_amount;
+        let remaining_debt = current_debt
+            .checked_sub(repaid_amount)
+            .ok_or(ContractError::BalanceOverflow)?;
 
         let collateral_released = if remaining_debt == 0 {
             position.collateral_amount
         } else {
-            (position.collateral_amount * repaid_amount) / current_debt
+            position
+                .collateral_amount
+                .checked_mul(repaid_amount)
+                .and_then(|value| value.checked_div(current_debt))
+                .ok_or(ContractError::BalanceOverflow)?
         };
 
         if remaining_debt == 0 {
-            return (None, repaid_amount, 0, collateral_released);
+            return Ok((None, repaid_amount, 0, collateral_released));
         }
 
+        let collateral_amount = position
+            .collateral_amount
+            .checked_sub(collateral_released)
+            .ok_or(ContractError::BalanceOverflow)?;
         let updated_position = BorrowPosition {
             pool_id: position.pool_id.clone(),
             borrower: position.borrower.clone(),
             principal: remaining_debt,
             index_at_borrow: InterestStorage::get_interest_index(env, &position.pool_id),
-            collateral_amount: position.collateral_amount - collateral_released,
+            collateral_amount,
             collateral_asset: position.collateral_asset.clone(),
             borrowed_at: position.borrowed_at,
         };
 
-        (
+        Ok((
             Some(updated_position),
             repaid_amount,
             remaining_debt,
             collateral_released,
-        )
+        ))
     }
 
     /// Get user's borrow pool IDs
@@ -281,17 +329,23 @@ impl PositionStorage {
     }
 
     /// Calculate current debt including accrued interest
-    pub fn calculate_current_debt(env: &Env, position: &BorrowPosition) -> i128 {
+    pub fn calculate_current_debt(
+        env: &Env,
+        position: &BorrowPosition,
+    ) -> Result<i128, ContractError> {
         let current_index = InterestStorage::get_interest_index(env, &position.pool_id);
         if position.index_at_borrow == 0 {
-            return position.principal;
+            return Ok(position.principal);
         }
 
         // debt = principal * current_index / borrow_index
-        (position.principal * current_index) / position.index_at_borrow
+        let product = position
+            .principal
+            .checked_mul(current_index)
+            .ok_or(ContractError::BalanceOverflow)?;
+        Self::checked_div_ceil(product, position.index_at_borrow)
     }
 
-    /// Calculate health factor for position
     /// Calculate health factor for position
     ///
     /// Returns health factor in PRECISION units (1.0 = PRECISION).
@@ -300,13 +354,18 @@ impl PositionStorage {
         collateral_value: i128,
         debt_value: i128,
         liquidation_threshold: i128,
-    ) -> i128 {
+    ) -> Result<i128, ContractError> {
         if debt_value == 0 {
-            return i128::MAX;
+            return Ok(i128::MAX);
         }
 
         // health = (collateral * liquidation_threshold / PRECISION) / debt * PRECISION
         // Result is in PRECISION units: e.g., 1.5 * PRECISION
-        (collateral_value * liquidation_threshold) / debt_value
+        Valuation::mul_div(
+            collateral_value,
+            liquidation_threshold,
+            debt_value,
+            Rounding::Down,
+        )
     }
 }

@@ -64,6 +64,83 @@
       "when": 1777449700002,
       "tag": "0008_idempotency_keys",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1777449700003,
+      "tag": "0009_treasury_track",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1787217575314,
+      "tag": "0010_empty_rhodey",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1787753708507,
+      "tag": "0011_bored_colonel_america",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1792430125680,
+      "tag": "0012_kyc_reminder_marker",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1792536908937,
+      "tag": "0013_idempotency_status_code",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1792666806393,
+      "tag": "0014_dizzy_hydra",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1792736195817,
+      "tag": "0015_unique_transactions_hash",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1792769118657,
+      "tag": "0016_unique_share_ownership",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1792785924870,
+      "tag": "0017_notification_claiming",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1795257856241,
+      "tag": "0018_whitelist_active_request_unique",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1795369823479,
+      "tag": "0019_ancient_skreet",
+      "breakpoints": true
     }
   ]
 }

@@ -11,18 +11,17 @@
     "test": "bun test"
   },
   "dependencies": {
-    "next": "16.1.7",
-    "react": "19.2.3",
-    "react-dom": "19.2.3",
-    "@stellar/stellar-sdk": "^14.6.1",
+    "next": "16.3.8",
+    "next-intl": "4.14.9",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "@stellar/stellar-sdk": "^17.0.1",
     "@akkuea/shared": "workspace:*",
     "clsx": "^2.1.1",
     "framer-motion": "^11.18.2",
     "lucide-react": "^0.468.0",
     "react-hook-form": "^7.71.1",
-    "zod": "^3.25.76",
-    "@hookform/resolvers": "^3.10.0",
-    "@creit.tech/stellar-wallets-kit": "^1.9.5",
+    "@creit.tech/stellar-wallets-kit": "^2.6.0",
     "zustand": "^5.0.11"
   },
   "devDependencies": {
@@ -33,9 +32,11 @@
     "@types/node": "^25.2.0",
     "@types/react": "^19.2.11",
     "@types/react-dom": "^19.2.3",
+    "axe-core": "4.13.0",
     "bun-types": "latest",
     "eslint": "^9.39.2",
-    "eslint-config-next": "16.1.7",
+    "eslint-config-next": "16.3.5",
+    "jsdom": "^29.1.1",
     "tailwindcss": "^4.1.18",
     "typescript": "^5.9.3"
   }

@@ -4,30 +4,77 @@ Thank you for your interest in contributing to Akkuea. This guide covers everyth
 
 Please read this document in its entirety before opening your first pull request. Following these standards protects the stability of the platform and makes the review process fast and efficient for everyone.
 
+> **If you are contributing for Drips points or GrantFox funding, read [Contributor Incentives: Drips and GrantFox](#contributor-incentives-drips-and-grantfox) before you start work.** It explains what Akkuea does and does not control in those processes.
+
 ---
 
 ## Table of Contents
 
 1. [Code of Conduct](#code-of-conduct)
-2. [How We Work: Fork-Based Workflow](#how-we-work-fork-based-workflow)
-3. [Setting Up Your Fork](#setting-up-your-fork)
-4. [Keeping Your Fork Up to Date](#keeping-your-fork-up-to-date)
-5. [Branching Strategy](#branching-strategy)
-6. [Working on an Issue](#working-on-an-issue)
-7. [Commit Standards](#commit-standards)
-8. [Code Quality Standards](#code-quality-standards)
-9. [Testing Requirements](#testing-requirements)
-10. [CI/CD: Workflows Must Pass](#cicd-workflows-must-pass)
-11. [Opening a Pull Request](#opening-a-pull-request)
-12. [Pull Request Checklist](#pull-request-checklist)
-13. [Review Process](#review-process)
-14. [Common Pitfalls](#common-pitfalls)
+2. [Contributor Incentives: Drips and GrantFox](#contributor-incentives-drips-and-grantfox)
+3. [Community Rules](#community-rules)
+4. [How We Work: Fork-Based Workflow](#how-we-work-fork-based-workflow)
+5. [Setting Up Your Fork](#setting-up-your-fork)
+6. [Keeping Your Fork Up to Date](#keeping-your-fork-up-to-date)
+7. [Branching Strategy](#branching-strategy)
+8. [Working on an Issue](#working-on-an-issue)
+9. [Commit Standards](#commit-standards)
+10. [Code Quality Standards](#code-quality-standards)
+11. [Testing Requirements](#testing-requirements)
+12. [CI/CD: Workflows Must Pass](#cicd-workflows-must-pass)
+13. [Opening a Pull Request](#opening-a-pull-request)
+14. [Pull Request Checklist](#pull-request-checklist)
+15. [Review Process](#review-process)
+16. [Common Pitfalls](#common-pitfalls)
 
 ---
 
 ## Code of Conduct
 
 All contributors are expected to interact with respect and professionalism. Harassment, dismissive language, and personal attacks will not be tolerated. If you observe or experience unacceptable behavior, report it to the maintainers.
+
+---
+
+## Contributor Incentives: Drips and GrantFox
+
+Akkuea recognizes external contributions through [Drips](https://drips.network) points and, for select approved contributions, funding allocated through [GrantFox](https://grantfox.xyz). This section sets expectations for how those processes work and where responsibility sits, so there is no ambiguity for contributors relying on them. Read this before you start work if Drips points or GrantFox funding are a factor in your decision to contribute.
+
+### Open issues as early as possible
+
+We recommend opening an issue as soon as you identify a gap, bug, or improvement, rather than waiting until you have a finished pull request. An early issue gives maintainers time to weigh in on scope, gives other contributors visibility before duplicate work starts, and gives your contribution the best chance of being reviewed and recognized promptly.
+
+### Our commitment to review
+
+We are committed to reviewing every pull request opened against this repository. That review is done carefully, not quickly: we take the time needed to verify correctness, security, and consistency with the [product brief](docs/strategy/product-brief.md) and the standards in this document. A thorough review can take longer than a same-day turnaround. We review pull requests as promptly as we reasonably can, but we do not guarantee a fixed response time.
+
+### Drips points and GrantFox payment are outside our control
+
+- Drips is the system of record for contribution points, not Akkuea. Akkuea reviews and merges contributions, but does not control if or when points are reflected on Drips. If points do not appear after a merge, this is a Drips-side matter.
+- For contributions approved for funding, Akkuea allocates an amount through GrantFox as recognition of the work. Allocating an amount is not the same as payment: GrantFox is the platform responsible for confirming and disbursing that payment, and GrantFox makes that final determination, not Akkuea.
+- If a Drips allocation does not sync, or a GrantFox allocation is delayed or not paid, Akkuea will make a reasonable effort to help a contributor resolve it, but the outcome is not entirely in Akkuea's hands and is not Akkuea's responsibility.
+
+None of the above affects code review quality or merge criteria. Every pull request is reviewed and merged strictly on its technical merits, independent of its Drips or GrantFox status.
+
+---
+
+## Community Rules
+
+These rules apply on GitHub and in the [Akkuea Telegram group](https://t.me/Akkuea). They keep the project professional and make it clear how everything works.
+
+- **Be respectful at all times.** See the [Code of Conduct](#code-of-conduct).
+- **No calls.** Do not call maintainers or other contributors through Telegram, WhatsApp, or a phone number. Calls will very likely get you blocked.
+- **Private messages do not raise your chances.** Messaging a maintainer privately does not get you assigned sooner. Ask questions in the Telegram group or in the issue thread, where everyone benefits from the answer.
+- **Apply through the official platform.** Drips Wave issues are applied for on the [Drips Wave](https://www.drips.network/wave) website. GrantFox campaign issues are applied for on the [GrantFox](https://contribute.grantfox.xyz) website. A comment, a Telegram message, or a DM is not an application.
+- **Work only on issues assigned to you.** A pull request that closes an issue assigned to someone else is closed automatically.
+- **Verify before you open a pull request.** Make sure the pull request does what the issue asks and that every workflow passes. Run `make check` locally first.
+- **Stay active.** If you go quiet after being assigned or after a review, you get a reminder. If there is still no reply, you are unassigned and the pull request is closed.
+- **Do not chase reviews, merges, or payments.** Do not ask for them by DM or with repeated mentions. Pull requests are reviewed in order.
+- **Payments belong to Drips and GrantFox.** If something is wrong with points or a payment, open a ticket with Drips or GrantFox. See [Contributor Incentives: Drips and GrantFox](#contributor-incentives-drips-and-grantfox).
+- **No spam.** Do not promote other projects, tokens, jobs, or links without permission from a maintainer.
+- **Stay safe.** Maintainers never message you first to ask for money, a wallet, a seed phrase, or a private key, or to make you run a file or a script. Anyone who does is a scammer: report them in the group.
+- **Invite your friends.** Everyone is welcome in the Telegram group and as a contributor.
+
+Breaking these rules can get you removed from the Telegram group and unassigned from issues.
 
 ---
 
@@ -347,6 +394,9 @@ bun run test
 cd apps/api && bun test
 cd apps/webapp && bun test
 cd apps/contracts && cargo test
+
+# Run the webapp's Playwright e2e suite (see apps/webapp/README.md#testing)
+cd apps/webapp && bun run test:e2e
 ```
 
 ### What makes a good test
@@ -367,39 +417,38 @@ cd apps/contracts && cargo test
 
 ## CI/CD: Workflows Must Pass
 
-Akkuea runs five GitHub Actions workflows on every pull request. **All five must pass before a pull request can be merged.** No exceptions.
+Akkuea runs six GitHub Actions workflows on every pull request. **All six must pass before a pull request can be merged.** No exceptions.
 
-| Workflow           | What it validates                                                                                         |
-| ------------------ | --------------------------------------------------------------------------------------------------------- |
-| `monorepo-ci.yml`  | Workspace integrity, dependency consistency, cross-workspace type compatibility, security compliance scan |
-| `api-ci.yml`       | API lint, type-check, unit and integration tests, build                                                   |
-| `webapp-ci.yml`    | Webapp lint, type-check, unit tests, build                                                                |
-| `shared-ci.yml`    | Shared library lint, type-check, build                                                                    |
-| `contracts-ci.yml` | Rust format (`rustfmt`), linting (`cargo clippy`), unit tests, WASM build                                 |
+| Workflow           | What it validates                                                                                       |
+| ------------------ | ------------------------------------------------------------------------------------------------------- |
+| `monorepo-ci.yml`  | Workspace integrity, the single dependency audit, cross-workspace integration, security compliance scan |
+| `api-ci.yml`       | API lint, type-check, unit and integration tests, build                                                 |
+| `webapp-ci.yml`    | Webapp lint, type-check, unit tests, build, Playwright e2e tests (isolated job)                         |
+| `land-ci.yml`      | Land (Akkuea Land) lint, type-check, unit tests, build                                                  |
+| `shared-ci.yml`    | Shared library lint, type-check, build                                                                  |
+| `contracts-ci.yml` | Rust format (`rustfmt`), linting (`cargo clippy`), unit tests, WASM build                               |
+
+The dependency audit (`bash .github/scripts/dependency-audit.sh .`) runs **once**, in `monorepo-ci.yml`. Do not add another copy to a per-app workflow: two audits of the same lockfile only double the runtime and can disagree.
+
+`monorepo-ci.yml` also runs the cheap gates (`style-quality-gate`, `shell-lint`) on every pull request, while the expensive jobs (`performance-benchmark`, `integration-test`) detect changed paths first and skip themselves when a pull request only touches docs, scripts or `.github`. A docs-only pull request therefore stays fast without dropping the checks that actually apply to it.
 
 ### Before opening your pull request
 
-Run every check locally to catch failures before CI does:
+Run this from the repository root:
 
 ```bash
-# Type checking
-bun run typecheck
-
-# Linting
-bun run lint
-
-# Tests
-bun run test
-
-# Full build
-bun run build
-
-# Smart contracts (from apps/contracts/)
-cargo fmt --check
-cargo clippy -- -D warnings
-cargo test
-cargo build --target wasm32-unknown-unknown --release
+make check
 ```
+
+It runs the same checks as the pull-request workflows for the parts of the repository your branch changes, and ends with a pass/fail summary. Fix everything it reports and run it again until it passes.
+
+- `make fix` applies the formatting fixes (Prettier per workspace, `cargo fmt`).
+- `make check-all` runs every check, whatever you changed.
+- The API database tests need Docker running. Playwright end-to-end tests run with `E2E=1 make check`.
+- If a tool is missing, `make check` tells you how to install it. Skipped checks still run in CI.
+- CI tests your branch merged into `develop`. Keep it current with `git fetch upstream && git rebase upstream/develop`.
+
+If you use an AI assistant, see [AGENTS.md](AGENTS.md).
 
 ### Investigating CI failures
 
@@ -420,7 +469,7 @@ Do not ask maintainers to merge a pull request with failing workflows. If a work
 ### Before you open it
 
 - [ ] Your branch is rebased on the latest `upstream/develop`.
-- [ ] All five CI workflows pass locally (lint, typecheck, tests, build).
+- [ ] All six CI workflows pass locally (lint, typecheck, tests, build).
 - [ ] Your commits are atomic and follow the Conventional Commits format.
 - [ ] Your changes are limited to what the issue requested - no bonus features, no unrelated cleanup.
 - [ ] You have not introduced any new warnings in TypeScript, ESLint, or Cargo Clippy output.
@@ -496,6 +545,7 @@ Use this checklist in your pull request description. Every item must be checked 
 - [ ] `monorepo-ci.yml` passes
 - [ ] `api-ci.yml` passes
 - [ ] `webapp-ci.yml` passes
+- [ ] `land-ci.yml` passes
 - [ ] `shared-ci.yml` passes
 - [ ] `contracts-ci.yml` passes (if contracts were modified)
 

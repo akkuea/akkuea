@@ -1,5 +1,5 @@
 import { describe, expect, it, spyOn, beforeEach, afterEach } from 'bun:test';
-import type { PropertyInfo } from '@real-estate-defi/shared';
+import type { PropertyInfo } from '@akkuea/shared';
 import { MarketplaceController } from '../controllers/MarketplaceController';
 import { propertyRepository, type PropertyListRow } from '../repositories/PropertyRepository';
 import { userRepository } from '../repositories/UserRepository';
@@ -185,6 +185,7 @@ describe('MarketplaceController.getListing', () => {
       updatedAt: new Date(),
       lastLoginAt: null,
       kycExpiresAt: null,
+      kycReminderSentFor: null,
     });
 
     const result = await MarketplaceController.getListing('p-1');

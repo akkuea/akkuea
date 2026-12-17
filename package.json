@@ -29,40 +29,40 @@
     "deploy:contracts": "./scripts/deploy.sh",
     "format": "prettier --write \"**/*.{js,ts,tsx,json,md,rs}\" \"!apps/contracts/**\"",
     "smoke": "./scripts/smoke/run-smoke-tests.sh",
+    "smoke:pilot": "cd apps/api && bun test tests/e2e/pilot-lifecycle.e2e.ts",
     "storybook": "cd apps/webapp && bun run storybook",
     "build-storybook": "cd apps/webapp && bun run build-storybook"
   },
   "devDependencies": {
-    "@types/node": "^25.3.0",
-    "concurrently": "^9.2.1",
-    "jsdom": "^29.0.1",
-    "prettier": "^3.8.1",
-    "typescript": "^5.9.3"
-  },
-  "dependencies": {
-    "@creit.tech/stellar-wallets-kit": "^1.9.5",
-    "@hookform/resolvers": "^5.2.2",
-    "@testing-library/jest-dom": "^6.9.1",
-    "@testing-library/react": "^16.3.2",
-    "@testing-library/user-event": "^14.6.1",
-    "@types/jest": "^30.0.0",
-    "@typescript-eslint/eslint-plugin": "^8.54.0",
-    "@typescript-eslint/parser": "^8.54.0",
-    "eslint": "^9.39.2",
-    "jest": "^30.2.0",
-    "react-hook-form": "^7.71.2",
-    "@stellar/stellar-sdk": "^13.3.0"
+    "@types/node": "^25.9.5",
+    "concurrently": "^9.2.4",
+    "jsdom": "^29.1.1",
+    "prettier": "^3.9.6",
+    "typescript": "~5.9.3"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   },
-  "packageManager": "bun@1.2.23",
+  "packageManager": "bun@1.4.3",
   "overrides": {
-    "ajv": "^6.14.0",
     "flatted": "^3.4.0",
-    "axios": "^1.13.5",
+    "axios": "^1.20.0",
     "file-type": "^21.3.4",
     "minimatch": ">=10.2.1",
-    "eslint-visitor-keys": "^5.0.1"
+    "eslint-visitor-keys": "^5.0.1",
+    "browserslist": "^4.28.8",
+    "next": "^16.3.6",
+    "sharp": "^0.35.5",
+    "shell-quote": "^1.11.0",
+    "source-map-js": "^1.2.2",
+    "typescript": "~5.9.3",
+    "@creit-tech/stellar-wallets-kit": "npm:@creit.tech/stellar-wallets-kit@2.7.1",
+    "brace-expansion": "^5.0.12",
+    "undici": "^7.30.0",
+    "webpack-dev-middleware": "^7.4.6",
+    "nanoid": "^5.1.16",
+    "postcss": "^8.5.18",
+    "ws": "^8.21.0",
+    "cross-spawn": "^7.1.2"
   }
 }

@@ -1,17 +1,22 @@
 import "@/test/setup-dom";
-import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  mock,
+  spyOn,
+} from "bun:test";
 import { act, cleanup, renderHook } from "@testing-library/react";
-
-interface MockWalletOption {
-  id: string;
-}
+import type {
+  AuthEntrySigningProvider,
+  SignableWalletProvider,
+} from "@/services/wallet";
 
 interface MockKit {
-  openModal: (opts: {
-    onWalletSelected: (option: MockWalletOption) => Promise<void> | void;
-    onClosed: () => void;
-  }) => Promise<void>;
-  setWallet: (id: string) => void;
+  authModal: () => Promise<{ address: string }>;
+  selectedModule: { productId: string };
   getAddress: () => Promise<{ address: string }>;
   getNetwork: () => Promise<{ networkPassphrase: string }>;
 }
@@ -30,9 +35,19 @@ mock.module("@/lib/stellar", () => ({
   fetchBalance: fetchBalanceMock,
 }));
 
-const { useWallet } = await import("../useWallet.hook");
+// PropertyPage's and the marketplace page's tests each mock.module() the
+// "@/components/auth/hooks" barrel and never restore it. Once that specifier
+// has been mocked from more than one file in the same `bun test` process,
+// Bun's module resolution also starts returning that stub for a plain
+// "../useWallet.hook" import here, even though this file never touches the
+// barrel itself. A cache-busting query string forces a fresh module load
+// that isn't subject to that stale resolution.
+const freshWalletHookSpecifier: string = "../useWallet.hook.ts?fresh-import";
+const { useWallet } = await import(freshWalletHookSpecifier);
 const { useAuthenticationStore } =
   await import("../../store/data/slices/authentication.slice");
+const { walletRegistry, StellarWalletsKitProvider } =
+  await import("@/services/wallet");
 
 const TEST_NETWORK_PASSPHRASE = "Test SDF Network ; September 2015";
 
@@ -53,11 +68,11 @@ function resetStore() {
 
 function makeMockKit(overrides: Partial<MockKit> = {}): MockKit {
   return {
-    setWallet: () => {},
     getAddress: async () => ({ address: "GADDRESSRECONNECTED" }),
     getNetwork: async () => ({ networkPassphrase: TEST_NETWORK_PASSPHRASE }),
-    openModal: async (opts) => {
-      opts.onClosed();
+    selectedModule: { productId: "freighter" },
+    authModal: async () => {
+      throw { code: -1, message: "The user closed the modal." };
     },
     ...overrides,
   };
@@ -98,9 +113,7 @@ describe("useWallet - reconnection flow", () => {
       pendingAction,
     });
     mockKit = makeMockKit({
-      openModal: async (opts) => {
-        await opts.onWalletSelected({ id: "freighter" });
-      },
+      authModal: async () => ({ address: "GADDRESSRECONNECTED" }),
     });
 
     const { result } = renderHook(() => useWallet());
@@ -124,9 +137,7 @@ describe("useWallet - reconnection flow", () => {
       pendingAction,
     });
     mockKit = makeMockKit({
-      openModal: async (opts) => {
-        await opts.onWalletSelected({ id: "freighter" });
-      },
+      authModal: async () => ({ address: "GADDRESSRECONNECTED" }),
     });
 
     const { result } = renderHook(() => useWallet());
@@ -143,12 +154,9 @@ describe("useWallet - reconnection flow", () => {
   it("a failed reconnect attempt (resetSession) does not clear isWalletDisconnected", async () => {
     useAuthenticationStore.setState({ isWalletDisconnected: true });
     mockKit = makeMockKit({
-      openModal: async (opts) => {
-        // Selection succeeds but the address lookup fails, forcing the
-        // onWalletSelected catch branch (store.resetSession()).
-        await opts.onWalletSelected({ id: "freighter" });
-      },
-      getAddress: async () => {
+      // A genuine kit failure (not a user-cancelled modal) after selection
+      // forces the catch branch (store.resetSession()).
+      authModal: async () => {
         throw new Error("kit unavailable");
       },
     });
@@ -237,5 +245,208 @@ describe("useAuthenticationStore - reconnection state", () => {
     const state = useAuthenticationStore.getState();
     expect(state.isWalletDisconnected).toBe(false);
     expect(state.pendingAction).toBeNull();
+  });
+});
+
+/** A minimal provider that can sign both transactions and auth entries. */
+function makeAuthEntrySigningProvider(
+  overrides: Partial<AuthEntrySigningProvider> = {},
+): AuthEntrySigningProvider {
+  return {
+    id: "test-auth-entry-signer",
+    name: "Test Auth Entry Signer",
+    isConnected: true,
+    connect: async () => ({ address: "GADDRESS" }),
+    disconnect: async () => {},
+    signTransaction: async () => "signed-tx-xdr",
+    signAuthEntry: async () => "signed-auth-entry-xdr",
+    ...overrides,
+  };
+}
+
+describe("useWallet - signAuthEntry / canSignAuthEntries", () => {
+  beforeEach(() => {
+    resetStore();
+    mockKit = null;
+    fetchBalanceMock.mockClear();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("canSignAuthEntries is false when no wallet is selected", () => {
+    const { result } = renderHook(() => useWallet());
+    expect(result.current.canSignAuthEntries).toBe(false);
+  });
+
+  it("canSignAuthEntries is false for a provider that only signs transactions (e.g. Privy, Pollar)", () => {
+    const txOnlyProvider: SignableWalletProvider = {
+      id: "test-tx-only-signer",
+      name: "Test Transaction-Only Signer",
+      isConnected: true,
+      connect: async () => ({ address: "GADDRESS" }),
+      disconnect: async () => {},
+      signTransaction: async () => "signed-tx-xdr",
+    };
+    walletRegistry.register(txOnlyProvider);
+    useAuthenticationStore.setState({
+      selectedWalletId: "test-tx-only-signer",
+    });
+
+    const { result } = renderHook(() => useWallet());
+    expect(result.current.canSignAuthEntries).toBe(false);
+  });
+
+  it("canSignAuthEntries is true for a provider that can sign auth entries", () => {
+    walletRegistry.register(makeAuthEntrySigningProvider());
+    useAuthenticationStore.setState({
+      selectedWalletId: "test-auth-entry-signer",
+    });
+
+    const { result } = renderHook(() => useWallet());
+    expect(result.current.canSignAuthEntries).toBe(true);
+  });
+
+  it("signAuthEntry() throws immediately, without a reconnection prompt, when the wallet cannot sign auth entries at all", async () => {
+    const { result } = renderHook(() => useWallet());
+
+    let caught: unknown;
+    await act(async () => {
+      try {
+        await result.current.signAuthEntry(
+          "raw-auth-entry-xdr",
+          "GOPERATOR",
+          TEST_NETWORK_PASSPHRASE,
+        );
+      } catch (error) {
+        caught = error;
+      }
+    });
+
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toBe(
+      "Connected wallet does not support signing authorization entries",
+    );
+    expect(useAuthenticationStore.getState().isWalletDisconnected).toBe(false);
+  });
+
+  it("signAuthEntry() returns the signed auth entry from a capable provider", async () => {
+    walletRegistry.register(
+      makeAuthEntrySigningProvider({
+        signAuthEntry: async (authEntryXdr, signerAddress, network) =>
+          `signed:${authEntryXdr}:${signerAddress}:${network}`,
+      }),
+    );
+    useAuthenticationStore.setState({
+      selectedWalletId: "test-auth-entry-signer",
+    });
+
+    const { result } = renderHook(() => useWallet());
+    let signed = "";
+    await act(async () => {
+      signed = await result.current.signAuthEntry(
+        "raw-auth-entry-xdr",
+        "GOPERATOR",
+        TEST_NETWORK_PASSPHRASE,
+      );
+    });
+
+    expect(signed).toBe(
+      `signed:raw-auth-entry-xdr:GOPERATOR:${TEST_NETWORK_PASSPHRASE}`,
+    );
+  });
+
+  it("signAuthEntry() triggers the reconnection prompt when a capable provider's call rejects", async () => {
+    walletRegistry.register(
+      makeAuthEntrySigningProvider({
+        signAuthEntry: async () => {
+          throw new Error('wallet does not support "signAuthEntry"');
+        },
+      }),
+    );
+    useAuthenticationStore.setState({
+      selectedWalletId: "test-auth-entry-signer",
+    });
+
+    const { result } = renderHook(() => useWallet());
+
+    let caught: unknown;
+    await act(async () => {
+      try {
+        await result.current.signAuthEntry(
+          "raw-auth-entry-xdr",
+          "GOPERATOR",
+          TEST_NETWORK_PASSPHRASE,
+        );
+      } catch (error) {
+        caught = error;
+      }
+    });
+
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toBe(
+      'wallet does not support "signAuthEntry"',
+    );
+    expect(useAuthenticationStore.getState().isWalletDisconnected).toBe(true);
+  });
+});
+
+describe("useWallet - legacy connect() session", () => {
+  beforeEach(() => {
+    resetStore();
+    mockKit = makeMockKit();
+  });
+
+  afterEach(() => {
+    cleanup();
+    mockKit = null;
+  });
+
+  it("stores the kit provider's registry id so the session can sign auth entries", async () => {
+    class FakeKitProvider extends StellarWalletsKitProvider {
+      override async connect() {
+        return { address: "GKITADDRESS" };
+      }
+      override async signAuthEntry(authEntryXdr: string) {
+        return `signed:${authEntryXdr}`;
+      }
+    }
+    const fake = new FakeKitProvider();
+    // Not walletRegistry.register(): the registry has no unregister, so a
+    // registered fake would leak into every later test file in this process.
+    const getAll = spyOn(walletRegistry, "getAll").mockReturnValue([fake]);
+    const get = spyOn(walletRegistry, "get").mockImplementation((id: string) =>
+      id === fake.id ? fake : undefined,
+    );
+
+    try {
+      const { result } = renderHook(() => useWallet());
+
+      await act(async () => {
+        await result.current.connect();
+      });
+
+      // Storing the picked module's own id (the mock kit's "freighter") would
+      // not resolve in the registry, leaving the session unable to sign.
+      const state = useAuthenticationStore.getState();
+      expect(state.selectedWalletId).toBe("stellar-wallets-kit");
+      expect(state.isConnected).toBe(true);
+      expect(state.address).toBe("GKITADDRESS");
+      expect(result.current.canSignAuthEntries).toBe(true);
+
+      let signed = "";
+      await act(async () => {
+        signed = await result.current.signAuthEntry(
+          "raw-entry",
+          "GKITADDRESS",
+          TEST_NETWORK_PASSPHRASE,
+        );
+      });
+      expect(signed).toBe("signed:raw-entry");
+    } finally {
+      getAll.mockRestore();
+      get.mockRestore();
+    }
   });
 });

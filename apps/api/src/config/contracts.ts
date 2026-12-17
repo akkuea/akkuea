@@ -1,4 +1,4 @@
-import { CONTRACT_IDS } from '@real-estate-defi/shared';
+import { CONTRACT_IDS } from '@akkuea/shared';
 
 /**
  * Resolves Soroban contract IDs for the API.
@@ -47,4 +47,35 @@ export function getDefiRwaContractId(): string {
     return fromEnv;
   }
   return CONTRACT_IDS.DEFI_LENDING[resolveNetworkKey()] ?? '';
+}
+
+/**
+ * Payment token accepted for property share purchases (env override → shared
+ * deployment artifact). Share purchases are paid in this token on-chain, so the
+ * API must agree with the address the contract was listed with.
+ */
+export function getPaymentTokenContractId(): string {
+  const fromEnv = process.env.PAYMENT_TOKEN_CONTRACT_ID?.trim();
+  if (fromEnv) {
+    return fromEnv;
+  }
+  return CONTRACT_IDS.USDC_TOKEN[resolveNetworkKey()] ?? '';
+}
+
+/** Pilot Whitelist contract ID (env override → shared deployment artifact). */
+export function getPilotWhitelistContractId(): string {
+  const fromEnv = process.env.WHITELIST_CONTRACT_ID?.trim();
+  if (fromEnv) {
+    return fromEnv;
+  }
+  return CONTRACT_IDS.PILOT_WHITELIST[resolveNetworkKey()] ?? '';
+}
+
+/** Pilot Payout Split contract ID (env override → shared deployment artifact). */
+export function getPilotPayoutSplitContractId(): string {
+  const fromEnv = process.env.PILOT_PAYOUT_SPLIT_CONTRACT_ID?.trim();
+  if (fromEnv) {
+    return fromEnv;
+  }
+  return CONTRACT_IDS.PILOT_PAYOUT_SPLIT[resolveNetworkKey()] ?? '';
 }

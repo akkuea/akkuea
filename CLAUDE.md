@@ -72,13 +72,13 @@ Deployment: [`docs/deployment/deploy-contracts.md`](docs/deployment/deploy-contr
 
 Five applications in one Bun monorepo (four `bun` workspaces plus the Rust contracts workspace, built separately):
 
-| Path | Role |
-|---|---|
-| `apps/webapp` | Next.js 16 / React 19 frontend for the existing platform build |
-| `apps/akkuea-land` | Next.js frontend for the game, the pilot's visual companion |
-| `apps/api` | Elysia REST API on Bun, admin-signs transactions against `defi-rwa`, orchestrates KYC review |
-| `apps/shared` | `@akkuea/shared`: types, validation, Stellar SDK helpers, contract-ID resolution, test factories, imported identically by all three TypeScript workspaces |
-| `apps/contracts` | Rust/Soroban. Two independent contract systems today: `defi-rwa` (fractional shares + lending, existing platform) and `game-property-nft` / `game-land-token` / `game-engine` / `game-marketplace` (Akkuea Land). The pilot's own contract surface (income-participation token, whitelist, payout-split) is being built here as a third, independent system, not as a change to `defi-rwa`. |
+| Path               | Role                                                                                                                                                                                                                                                                                                                                                                                        |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/webapp`      | Next.js 16 / React 19 frontend for the existing platform build                                                                                                                                                                                                                                                                                                                              |
+| `apps/akkuea-land` | Next.js frontend for the game, the pilot's visual companion                                                                                                                                                                                                                                                                                                                                 |
+| `apps/api`         | Elysia REST API on Bun, admin-signs transactions against `defi-rwa`, orchestrates KYC review                                                                                                                                                                                                                                                                                                |
+| `apps/shared`      | `@akkuea/shared`: types, validation, Stellar SDK helpers, contract-ID resolution, test factories, imported identically by all three TypeScript workspaces                                                                                                                                                                                                                                   |
+| `apps/contracts`   | Rust/Soroban. Two independent contract systems today: `defi-rwa` (fractional shares + lending, existing platform) and `game-property-nft` / `game-land-token` / `game-engine` / `game-marketplace` (Akkuea Land). The pilot's own contract surface (income-participation token, whitelist, payout-split) is being built here as a third, independent system, not as a change to `defi-rwa`. |
 
 Contract IDs are data, not code: `apps/shared/src/contracts.testnet.json`, `apps/shared/src/contracts.mainnet.json`, and `apps/shared/src/contracts/game-contracts.testnet.json` are the source of truth, read by both the API and both frontends. Recording a new deployment means updating one of these JSON files, not editing application code.
 
@@ -88,21 +88,15 @@ Full breakdown, diagrams, and data flows: [`docs/architecture/system-architectur
 
 ## Before considering a task complete
 
-This repo runs five required GitHub Actions workflows on every pull request (`monorepo-ci.yml`, `api-ci.yml`, `webapp-ci.yml`, `shared-ci.yml`, `contracts-ci.yml`). **All five must pass, no exceptions** (see [`CONTRIBUTING.md`](CONTRIBUTING.md#cicd-workflows-must-pass)). Before saying a change is done, reproduce what each relevant workflow checks, locally:
+Every GitHub Actions workflow that runs on a pull request must pass, no exceptions (see [`CONTRIBUTING.md`](CONTRIBUTING.md#cicd-workflows-must-pass)). Before saying a change is done, run this from the repository root and fix everything it reports until it passes:
 
 ```bash
-bun run typecheck
-bun run lint
-bun run test
-bun run build
-
-# only if apps/contracts changed:
-cd apps/contracts/contracts/<changed-contract>
-cargo fmt --all -- --check
-cargo clippy -- -D warnings
-cargo test
-stellar contract build
+make check
 ```
+
+It runs, locally, the same checks the pull-request workflows run for the parts of the repository you changed: style rules, shell lint, shared, API (including the database tests when Docker is running), webapp, land, cross-workspace integration, and contracts. `make fix` applies the formatting fixes (Prettier per workspace, `cargo fmt`). `make check-all` runs everything. Then follow the pre-push checklist in [`AGENTS.md`](AGENTS.md).
+
+After `make fix`, check that `git diff` only covers files this change actually touches. Unrelated reformatting must not be swept into the same commit.
 
 If a check fails, fix the root cause and re-run it, don't suppress or skip it. If a workflow failure looks unrelated to the change (flaky test, transient network error), say so explicitly rather than silently ignoring it.
 

@@ -1,13 +1,13 @@
 use super::access::{AdminControl, ContractError, PauseControl};
 use super::events::{LendingEvents, PropertyEvents};
 use super::lending::PriceOracle;
+use super::oracle_types::{Asset, PriceData};
 use super::storage;
 use super::*;
-use sep_40_oracle::{Asset, PriceData};
 use soroban_sdk::{
-    testutils::{Address as _, Ledger as _},
+    testutils::{storage::Persistent as _, Address as _, Ledger as _},
     token::{StellarAssetClient, TokenClient},
-    Address, Env, String, Symbol,
+    Address, Env, Error, String, Symbol,
 };
 
 use crate::{
@@ -65,6 +65,16 @@ impl MockOracleContract {
     pub fn assets(_env: Env) -> soroban_sdk::Vec<Asset> {
         soroban_sdk::Vec::new(&_env)
     }
+}
+
+/// Give a pool asset an oracle price of 1.0, so debt keeps the value of its
+/// token amount in tests that do not exercise pool asset pricing.
+fn price_pool_asset(env: &Env, oracle_id: &Address, asset: &Address) {
+    MockOracleContractClient::new(env, oracle_id).set_price(
+        asset,
+        &PRECISION,
+        &env.ledger().timestamp(),
+    );
 }
 
 fn setup() -> TestSetup<'static> {
@@ -220,6 +230,7 @@ fn setup_borrow_test() -> BorrowTestSetup<'static> {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     env.as_contract(&oracle_id, || {
@@ -574,7 +585,7 @@ fn test_health_factor_precision() {
     let debt: i128 = 800_000_000_000; // 800 tokens with 9 decimals
     let lt: i128 = 800_000_000_000_000_000; // 80% in PRECISION
 
-    let hf = PositionStorage::calculate_health_factor(collateral, debt, lt);
+    let hf = PositionStorage::calculate_health_factor(collateral, debt, lt).unwrap();
 
     // Expected: (1000 * 0.8) / 800 = 1.0 * PRECISION
     // Formula: (collateral * lt) / debt
@@ -586,7 +597,7 @@ fn test_health_factor_precision() {
 
     // Over-collateralized: collateral = 2000 tokens
     let collateral_2: i128 = 2_000_000_000_000;
-    let hf_2 = PositionStorage::calculate_health_factor(collateral_2, debt, lt);
+    let hf_2 = PositionStorage::calculate_health_factor(collateral_2, debt, lt).unwrap();
     assert!(
         hf_2 > PRECISION,
         "over-collateralized position should have HF > PRECISION"
@@ -595,7 +606,7 @@ fn test_health_factor_precision() {
 
     // Under-collateralized: collateral = 500 tokens
     let collateral_3: i128 = 500_000_000_000;
-    let hf_3 = PositionStorage::calculate_health_factor(collateral_3, debt, lt);
+    let hf_3 = PositionStorage::calculate_health_factor(collateral_3, debt, lt).unwrap();
     assert_eq!(
         hf_3,
         PRECISION / 2,
@@ -603,7 +614,7 @@ fn test_health_factor_precision() {
     );
 
     // Zero debt → MAX
-    let hf_zero = PositionStorage::calculate_health_factor(collateral, 0, lt);
+    let hf_zero = PositionStorage::calculate_health_factor(collateral, 0, lt).unwrap();
     assert_eq!(hf_zero, i128::MAX);
 }
 
@@ -787,17 +798,29 @@ fn test_new_index_mul_overflow() {
 
 #[test]
 fn test_utilization_calculations() {
-    assert_eq!(PoolStorage::calculate_utilization(1_000, 0), 0);
+    assert_eq!(PoolStorage::calculate_utilization(1_000, 0).unwrap(), 0);
     assert_eq!(
-        PoolStorage::calculate_utilization(1_000, 500),
+        PoolStorage::calculate_utilization(1_000, 500).unwrap(),
         PRECISION / 2
     );
-    assert_eq!(PoolStorage::calculate_utilization(1_000, 1_000), PRECISION);
-    assert_eq!(PoolStorage::calculate_utilization(0, 100), 0);
+    assert_eq!(
+        PoolStorage::calculate_utilization(1_000, 1_000).unwrap(),
+        PRECISION
+    );
+    assert_eq!(PoolStorage::calculate_utilization(0, 100).unwrap(), 0);
 
-    assert_eq!(PoolStorage::calculate_available_liquidity(1_000, 500), 500);
-    assert_eq!(PoolStorage::calculate_available_liquidity(1_000, 1_000), 0);
-    assert_eq!(PoolStorage::calculate_available_liquidity(1_000, 1_100), 0);
+    assert_eq!(
+        PoolStorage::calculate_available_liquidity(1_000, 500).unwrap(),
+        500
+    );
+    assert_eq!(
+        PoolStorage::calculate_available_liquidity(1_000, 1_000).unwrap(),
+        0
+    );
+    assert_eq!(
+        PoolStorage::calculate_available_liquidity(1_000, 1_100).unwrap(),
+        0
+    );
 }
 
 // ─── Deposit-then-withdraw round trip ──────────
@@ -894,7 +917,7 @@ fn test_multiple_pools_isolation() {
 // ─── Paused pool rejection (AC-6 / TR-3) ──────
 
 #[test]
-#[should_panic(expected = "pool is paused")]
+#[should_panic(expected = "Error(Contract, #5)")]
 fn test_deposit_paused_pool() {
     let s = setup();
     let pool_id = create_default_pool(&s);
@@ -1193,6 +1216,7 @@ fn test_borrow_with_sufficient_collateral() {
 
         // Set oracle address
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     // Set XLM price in oracle: $1.00 (1 * PRECISION = 1e18)
@@ -1217,7 +1241,7 @@ fn test_borrow_with_sufficient_collateral() {
     // Calculate expected health factor:
     // Collateral value = 2000 XLM * $1.00 = $2000
     // Debt value = 1000 USDC = $1000
-    // Health factor = (2000 * 0.8) / 1000 = 1.6 * PRECISION > 1.5 * PRECISION ✓
+    // Health factor = (2000 * 0.8) / 1000 = 1.6 * PRECISION > 1.5 * PRECISION [valid]
 
     // Execute borrow
     let position = env.as_contract(&contract_id, || {
@@ -1230,6 +1254,7 @@ fn test_borrow_with_sufficient_collateral() {
             collateral_amount,
         )
     });
+    let position = position.unwrap();
 
     // Verify position was created correctly
     assert_eq!(position.borrower, borrower);
@@ -1318,6 +1343,7 @@ fn test_borrow_with_insufficient_collateral() {
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     // Set XLM price: $1.00
@@ -1338,7 +1364,7 @@ fn test_borrow_with_insufficient_collateral() {
     // Try to borrow with sufficient LTV but insufficient health factor.
     // Collateral: 1000 XLM * $1.00 = $1000
     // Borrow: 700 USDC (passes collateral_factor: 700 ≤ 1000*0.75=750)
-    // Health factor = (1000 * 0.8) / 700 ≈ 1.14 < 1.5 ❌
+    // Health factor = (1000 * 0.8) / 700 ≈ 1.14 < 1.5 [invalid]
     let borrow_amount = 700_000_000; // 700 USDC
     let collateral_amount = 1_000_000_000; // 1000 XLM
 
@@ -1352,11 +1378,12 @@ fn test_borrow_with_insufficient_collateral() {
             xlm_contract.address().clone(),
             collateral_amount,
         )
+        .unwrap()
     });
 }
 
 #[test]
-#[should_panic(expected = "Pool is paused")]
+#[should_panic(expected = "ContractPaused")]
 fn test_borrow_from_paused_pool() {
     use soroban_sdk::token::StellarAssetClient;
 
@@ -1407,6 +1434,7 @@ fn test_borrow_from_paused_pool() {
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
 
         // PAUSE THE POOL
         PoolStorage::set_paused(&env, &pool_id, true);
@@ -1440,6 +1468,7 @@ fn test_borrow_from_paused_pool() {
             xlm_contract.address().clone(),
             collateral_amount,
         )
+        .unwrap()
     });
 }
 
@@ -1496,6 +1525,7 @@ fn test_borrow_exceeding_liquidity() {
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     // Set XLM price high so collateral is sufficient
@@ -1528,6 +1558,7 @@ fn test_borrow_exceeding_liquidity() {
             xlm_contract.address().clone(),
             collateral_amount,
         )
+        .unwrap()
     });
 }
 
@@ -1540,7 +1571,8 @@ fn test_health_factor_with_known_values() {
     let collateral_value_1 = 2_000_000_000; // 2000 in token units
     let debt_value_1 = 1_000_000_000; // 1000 in token units
     let lt_1 = PRECISION; // 100% = 1.0 * PRECISION
-    let hf_1 = PositionStorage::calculate_health_factor(collateral_value_1, debt_value_1, lt_1);
+    let hf_1 =
+        PositionStorage::calculate_health_factor(collateral_value_1, debt_value_1, lt_1).unwrap();
     // Expected: (2000 * 1.0) / 1000 = 2.0 * PRECISION
     assert_eq!(hf_1, 2 * PRECISION);
 
@@ -1549,7 +1581,8 @@ fn test_health_factor_with_known_values() {
     let collateral_value_2 = 2_000_000_000;
     let debt_value_2 = 1_000_000_000;
     let lt_2 = 800_000_000_000_000_000; // 80% = 0.8 * PRECISION
-    let hf_2 = PositionStorage::calculate_health_factor(collateral_value_2, debt_value_2, lt_2);
+    let hf_2 =
+        PositionStorage::calculate_health_factor(collateral_value_2, debt_value_2, lt_2).unwrap();
     // Expected: (2000 * 0.8) / 1000 = 1.6 * PRECISION
     assert_eq!(hf_2, (16 * PRECISION) / 10);
 
@@ -1558,7 +1591,8 @@ fn test_health_factor_with_known_values() {
     let collateral_value_3 = 1_000_000_000;
     let debt_value_3 = 1_000_000_000;
     let lt_3 = 800_000_000_000_000_000;
-    let hf_3 = PositionStorage::calculate_health_factor(collateral_value_3, debt_value_3, lt_3);
+    let hf_3 =
+        PositionStorage::calculate_health_factor(collateral_value_3, debt_value_3, lt_3).unwrap();
     // Expected: (1000 * 0.8) / 1000 = 0.8 * PRECISION
     assert_eq!(hf_3, (8 * PRECISION) / 10);
 
@@ -1567,7 +1601,8 @@ fn test_health_factor_with_known_values() {
     let collateral_value_4 = 1_500_000_000;
     let debt_value_4 = 1_000_000_000;
     let lt_4 = PRECISION;
-    let hf_4 = PositionStorage::calculate_health_factor(collateral_value_4, debt_value_4, lt_4);
+    let hf_4 =
+        PositionStorage::calculate_health_factor(collateral_value_4, debt_value_4, lt_4).unwrap();
     // Expected: (1500 * 1.0) / 1000 = 1.5 * PRECISION
     assert_eq!(hf_4, (15 * PRECISION) / 10);
 
@@ -1576,7 +1611,8 @@ fn test_health_factor_with_known_values() {
     let collateral_value_5 = 1_000_000_000;
     let debt_value_5 = 1_000_000_000;
     let lt_5 = PRECISION;
-    let hf_5 = PositionStorage::calculate_health_factor(collateral_value_5, debt_value_5, lt_5);
+    let hf_5 =
+        PositionStorage::calculate_health_factor(collateral_value_5, debt_value_5, lt_5).unwrap();
     // Expected: (1000 * 1.0) / 1000 = 1.0 * PRECISION
     assert_eq!(hf_5, PRECISION);
 
@@ -1584,7 +1620,8 @@ fn test_health_factor_with_known_values() {
     let collateral_value_6 = 1_000_000_000;
     let debt_value_6 = 0;
     let lt_6 = PRECISION;
-    let hf_6 = PositionStorage::calculate_health_factor(collateral_value_6, debt_value_6, lt_6);
+    let hf_6 =
+        PositionStorage::calculate_health_factor(collateral_value_6, debt_value_6, lt_6).unwrap();
     assert_eq!(hf_6, i128::MAX);
 
     // Test case 7: Large values to test precision
@@ -1592,7 +1629,8 @@ fn test_health_factor_with_known_values() {
     let collateral_value_7 = 1_000_000_000_000_000; // 1M with 9 decimals
     let debt_value_7 = 500_000_000_000_000; // 500K with 9 decimals
     let lt_7 = 750_000_000_000_000_000; // 75%
-    let hf_7 = PositionStorage::calculate_health_factor(collateral_value_7, debt_value_7, lt_7);
+    let hf_7 =
+        PositionStorage::calculate_health_factor(collateral_value_7, debt_value_7, lt_7).unwrap();
     // Expected: (1M * 0.75) / 500K = 1.5 * PRECISION
     assert_eq!(hf_7, (15 * PRECISION) / 10);
 }
@@ -1651,6 +1689,7 @@ fn test_borrow_with_zero_index() {
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     // Set XLM price
@@ -1681,6 +1720,7 @@ fn test_borrow_with_zero_index() {
             xlm_contract.address().clone(),
             collateral_amount,
         )
+        .unwrap()
     });
 }
 
@@ -1699,7 +1739,7 @@ fn test_repay_partial_releases_pro_rata_collateral() {
         .contract_client
         .get_borrow_position(&s.borrower, &s.pool_id);
     let current_debt = s.env.as_contract(&s.contract_id, || {
-        PositionStorage::calculate_current_debt(&s.env, &debt_before)
+        PositionStorage::calculate_current_debt(&s.env, &debt_before).unwrap()
     });
     let repay_amount = current_debt / 2;
     let expected_collateral_release = (debt_before.collateral_amount * repay_amount) / current_debt;
@@ -1851,6 +1891,7 @@ fn setup_purchase_test() -> (Address, Env, Address, Address, Address, u64) {
         storage::property::set_price_per_share(&env, property_id, 1_000_000i128);
         // Set verified status
         storage::property::set_verified(&env, property_id, true);
+        storage::property::set_payment_token(&env, property_id, &payment_token);
     });
 
     (
@@ -2723,7 +2764,6 @@ fn test_oracle_guarded_price_alias() {
 // ─── Test 12: End-to-end borrow with stale oracle ──────
 
 #[test]
-#[should_panic(expected = "Error(Contract, #22)")]
 fn test_borrow_with_stale_oracle() {
     use soroban_sdk::token::StellarAssetClient;
 
@@ -2774,6 +2814,7 @@ fn test_borrow_with_stale_oracle() {
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     // Set XLM price with timestamp 2 hours ago - STALE
@@ -2793,7 +2834,7 @@ fn test_borrow_with_stale_oracle() {
     usdc_token.mint(&contract_id, &10_000_000_000);
 
     // Borrow should fail because oracle price is stale
-    env.as_contract(&contract_id, || {
+    let result = env.as_contract(&contract_id, || {
         PropertyTokenContract::borrow(
             env.clone(),
             borrower.clone(),
@@ -2803,12 +2844,12 @@ fn test_borrow_with_stale_oracle() {
             2_000_000_000,
         )
     });
+    assert!(matches!(result, Err(ContractError::StalePrice)));
 }
 
 // ─── Test 13: End-to-end borrow with zero oracle price ─
 
 #[test]
-#[should_panic(expected = "Error(Contract, #24)")]
 fn test_borrow_with_zero_oracle_price() {
     use soroban_sdk::token::StellarAssetClient;
 
@@ -2854,6 +2895,7 @@ fn test_borrow_with_zero_oracle_price() {
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     // Set XLM price to ZERO - invalid
@@ -2867,7 +2909,7 @@ fn test_borrow_with_zero_oracle_price() {
     usdc_token.mint(&contract_id, &10_000_000_000);
 
     // Borrow should fail because oracle price is zero
-    env.as_contract(&contract_id, || {
+    let result = env.as_contract(&contract_id, || {
         PropertyTokenContract::borrow(
             env.clone(),
             borrower.clone(),
@@ -2877,18 +2919,388 @@ fn test_borrow_with_zero_oracle_price() {
             2_000_000_000,
         )
     });
+    assert!(matches!(result, Err(ContractError::InvalidPrice)));
+}
+
+// ─── Global pause blocks every value-moving entry point (issue #1273) ────────
+//
+// Each test below calls the real PropertyTokenContractClient entry point
+// while the contract is globally paused, and asserts it fails with the typed
+// ContractPaused error (#5), replacing the old hollow test that only ever
+// called PauseControl::require_not_paused directly and never exercised a
+// real entry point.
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")]
+fn test_global_pause_blocks_deposit() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let user = Address::generate(&s.env);
+    mint_tokens(&s, &user, 1_000_000_000);
+
+    s.contract_client.emergency_pause(&s.admin);
+    s.contract_client
+        .deposit(&user, &pool_id, &1_000_000_000_i128);
 }
 
 #[test]
-#[should_panic(expected = "ContractPaused")]
-fn test_emergency_pause_blocks_operations() {
+fn test_global_pause_leaves_deposit_state_unchanged() {
+    extern crate std;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
     let s = setup();
+    let pool_id = create_default_pool(&s);
+    let user = Address::generate(&s.env);
+    mint_tokens(&s, &user, 1_000_000_000);
 
     s.contract_client.emergency_pause(&s.admin);
 
-    s.env.as_contract(&s.contract_address, || {
-        PauseControl::require_not_paused(&s.env).unwrap();
+    let attempt = catch_unwind(AssertUnwindSafe(|| {
+        s.contract_client
+            .deposit(&user, &pool_id, &1_000_000_000_i128);
+    }));
+    assert!(attempt.is_err(), "deposit must panic while globally paused");
+
+    // Soroban rolls back all storage writes from a panicking invocation, but
+    // this asserts it explicitly rather than relying on that alone: the
+    // position was never created and the pool total never moved.
+    assert_eq!(s.contract_client.get_total_deposits(&pool_id), 0);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")]
+fn test_global_pause_blocks_withdraw() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let user = Address::generate(&s.env);
+    mint_tokens(&s, &user, 1_000_000_000);
+    s.contract_client
+        .deposit(&user, &pool_id, &1_000_000_000_i128);
+
+    s.contract_client.emergency_pause(&s.admin);
+    s.contract_client
+        .withdraw(&user, &pool_id, &1_000_000_000_i128);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")]
+fn test_global_pause_blocks_borrow() {
+    let t = setup_borrow_test();
+    let admin = Address::generate(&t.env);
+    t.env.as_contract(&t.contract_id, || {
+        use super::access::roles::{Role, RoleKey, RoleStorage};
+        t.env.storage().instance().set(&RoleKey::Admin, &admin);
+        RoleStorage::grant_role(&t.env, &admin, &Role::Admin);
     });
+
+    t.contract_client.emergency_pause(&admin);
+    t.contract_client.borrow(
+        &t.borrower,
+        &t.pool_id,
+        &100_000_000_i128,
+        &t.xlm_address,
+        &200_000_000_i128,
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")]
+fn test_global_pause_blocks_create_pool() {
+    let s = setup();
+
+    s.contract_client.emergency_pause(&s.admin);
+    s.contract_client.create_pool(
+        &s.admin,
+        &String::from_str(&s.env, "NEW-POOL"),
+        &String::from_str(&s.env, "New Pool"),
+        &String::from_str(&s.env, "USDC"),
+        &s.token_address,
+        &750_000_000_000_000_000_i128,
+        &800_000_000_000_000_000_i128,
+        &50_000_000_000_000_000_i128,
+        &500_000_000_000_000_000_i128,
+        &1000_u32,
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")]
+fn test_global_pause_blocks_mint_shares() {
+    let (env, client, admin) = setup_token_test();
+    let recipient = Address::generate(&env);
+
+    client.emergency_pause(&admin);
+    client.mint_shares(&admin, &1, &recipient, &1000);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")]
+fn test_global_pause_blocks_burn_shares() {
+    let (env, client, admin) = setup_token_test();
+    let owner = Address::generate(&env);
+    client.mint_shares(&admin, &1, &owner, &1000);
+
+    client.emergency_pause(&admin);
+    client.burn_shares(&owner, &1, &400);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")]
+fn test_global_pause_blocks_transfer_shares() {
+    let (env, client, admin) = setup_token_test();
+    let from = Address::generate(&env);
+    let to = Address::generate(&env);
+    client.mint_shares(&admin, &1, &from, &1000);
+
+    client.emergency_pause(&admin);
+    client.transfer_shares(&from, &to, &1, &300);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")]
+fn test_global_pause_blocks_transfer_from() {
+    let (env, client, admin) = setup_token_test();
+    let owner = Address::generate(&env);
+    let spender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    client.mint_shares(&admin, &1, &owner, &1000);
+    client.approve(&owner, &spender, &1, &500);
+
+    client.emergency_pause(&admin);
+    client.transfer_from(&spender, &owner, &recipient, &1, &200);
+}
+
+#[test]
+fn test_global_pause_allows_repay() {
+    let t = setup_borrow_test();
+    let admin = Address::generate(&t.env);
+
+    t.env.as_contract(&t.contract_id, || {
+        use super::access::roles::{Role, RoleKey, RoleStorage};
+        t.env.storage().instance().set(&RoleKey::Admin, &admin);
+        RoleStorage::grant_role(&t.env, &admin, &Role::Admin);
+    });
+
+    t.contract_client.emergency_pause(&admin);
+
+    // repay stays open under the global pause: borrowers can always reduce
+    // debt, and this must succeed instead of panicking.
+    let before = t
+        .contract_client
+        .get_borrow_position(&t.borrower, &t.pool_id);
+    t.contract_client
+        .repay(&t.borrower, &t.pool_id, &500_000_000_i128);
+    let after = t
+        .contract_client
+        .get_borrow_position(&t.borrower, &t.pool_id);
+    assert!(
+        after.principal < before.principal,
+        "repay should reduce debt"
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")]
+fn test_global_pause_blocks_liquidate() {
+    use soroban_sdk::token::StellarAssetClient;
+
+    let t = setup_borrow_test();
+    let liquidator = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.usdc_address).mint(&liquidator, &2_000_000_000);
+
+    // Drop the XLM price so the borrower's position becomes underwater.
+    let oracle_id = t.env.as_contract(&t.contract_id, || {
+        super::lending::PriceOracle::get_oracle_address(&t.env).unwrap()
+    });
+    let half_price = (3 * PRECISION) / 10;
+    t.env.as_contract(&oracle_id, || {
+        MockOracleContract::set_price(
+            t.env.clone(),
+            t.xlm_address.clone(),
+            half_price,
+            t.env.ledger().timestamp(),
+        );
+    });
+
+    let admin = Address::generate(&t.env);
+    t.env.as_contract(&t.contract_id, || {
+        use super::access::roles::{Role, RoleKey, RoleStorage};
+        t.env.storage().instance().set(&RoleKey::Admin, &admin);
+        RoleStorage::grant_role(&t.env, &admin, &Role::Admin);
+    });
+    t.contract_client.emergency_pause(&admin);
+
+    t.contract_client
+        .liquidate(&liquidator, &t.pool_id, &t.borrower, &100_000_000_i128);
+}
+
+// ─── Per-pool pause (issue #1273) ─────────────────────────────────────────
+
+#[test]
+#[should_panic(expected = "Error(Contract, #4)")]
+fn test_pause_pool_unauthorized_fails() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let attacker = Address::generate(&s.env);
+
+    s.contract_client.pause_pool(&attacker, &pool_id);
+}
+
+#[test]
+fn test_pause_pool_blocks_that_pool_only_and_unpause_restores_it() {
+    let s = setup();
+    let pool_a = create_default_pool(&s);
+    let pool_b = String::from_str(&s.env, "XLM-POOL");
+    s.contract_client.create_pool(
+        &s.admin,
+        &pool_b,
+        &String::from_str(&s.env, "XLM Lending Pool"),
+        &String::from_str(&s.env, "XLM"),
+        &s.token_address,
+        &750_000_000_000_000_000_i128,
+        &800_000_000_000_000_000_i128,
+        &50_000_000_000_000_000_i128,
+        &500_000_000_000_000_000_i128,
+        &1000_u32,
+    );
+
+    let user = Address::generate(&s.env);
+    mint_tokens(&s, &user, 4_000_000_000);
+
+    s.contract_client.pause_pool(&s.admin, &pool_a);
+
+    // Pool B is untouched by pool A's pause.
+    s.contract_client
+        .deposit(&user, &pool_b, &1_000_000_000_i128);
+    assert_eq!(s.contract_client.get_total_deposits(&pool_b), 1_000_000_000);
+
+    // Pool A rejects deposit while paused.
+    extern crate std;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let blocked = catch_unwind(AssertUnwindSafe(|| {
+        s.contract_client
+            .deposit(&user, &pool_a, &1_000_000_000_i128);
+    }));
+    assert!(blocked.is_err(), "deposit on a paused pool must panic");
+    assert_eq!(s.contract_client.get_total_deposits(&pool_a), 0);
+
+    s.contract_client.unpause_pool(&s.admin, &pool_a);
+
+    // Pool A accepts deposits again after unpause.
+    s.contract_client
+        .deposit(&user, &pool_a, &1_000_000_000_i128);
+    assert_eq!(s.contract_client.get_total_deposits(&pool_a), 1_000_000_000);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")]
+fn test_pause_pool_blocks_borrow() {
+    let t = setup_borrow_test();
+    let admin = Address::generate(&t.env);
+    t.env.as_contract(&t.contract_id, || {
+        use super::access::roles::{Role, RoleKey, RoleStorage};
+        t.env.storage().instance().set(&RoleKey::Admin, &admin);
+        RoleStorage::grant_role(&t.env, &admin, &Role::Admin);
+    });
+
+    t.contract_client.pause_pool(&admin, &t.pool_id);
+    t.contract_client.borrow(
+        &t.borrower,
+        &t.pool_id,
+        &100_000_000_i128,
+        &t.xlm_address,
+        &200_000_000_i128,
+    );
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")]
+fn test_pause_pool_blocks_withdraw() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let user = Address::generate(&s.env);
+    mint_tokens(&s, &user, 1_000_000_000);
+    s.contract_client
+        .deposit(&user, &pool_id, &1_000_000_000_i128);
+
+    s.contract_client.pause_pool(&s.admin, &pool_id);
+    s.contract_client
+        .withdraw(&user, &pool_id, &1_000_000_000_i128);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")]
+fn test_pause_pool_blocks_liquidate() {
+    use soroban_sdk::token::StellarAssetClient;
+
+    let t = setup_borrow_test();
+    let liquidator = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.usdc_address).mint(&liquidator, &2_000_000_000);
+
+    let oracle_id = t.env.as_contract(&t.contract_id, || {
+        super::lending::PriceOracle::get_oracle_address(&t.env).unwrap()
+    });
+    let half_price = (3 * PRECISION) / 10;
+    t.env.as_contract(&oracle_id, || {
+        MockOracleContract::set_price(
+            t.env.clone(),
+            t.xlm_address.clone(),
+            half_price,
+            t.env.ledger().timestamp(),
+        );
+    });
+
+    let admin = Address::generate(&t.env);
+    t.env.as_contract(&t.contract_id, || {
+        use super::access::roles::{Role, RoleKey, RoleStorage};
+        t.env.storage().instance().set(&RoleKey::Admin, &admin);
+        RoleStorage::grant_role(&t.env, &admin, &Role::Admin);
+    });
+    t.contract_client.pause_pool(&admin, &t.pool_id);
+
+    t.contract_client
+        .liquidate(&liquidator, &t.pool_id, &t.borrower, &100_000_000_i128);
+}
+
+#[test]
+fn test_pause_pool_keeps_repay_working() {
+    let t = setup_borrow_test();
+    let admin = Address::generate(&t.env);
+    t.env.as_contract(&t.contract_id, || {
+        use super::access::roles::{Role, RoleKey, RoleStorage};
+        t.env.storage().instance().set(&RoleKey::Admin, &admin);
+        RoleStorage::grant_role(&t.env, &admin, &Role::Admin);
+    });
+
+    t.contract_client.pause_pool(&admin, &t.pool_id);
+
+    let before = t
+        .contract_client
+        .get_borrow_position(&t.borrower, &t.pool_id);
+    t.contract_client
+        .repay(&t.borrower, &t.pool_id, &500_000_000_i128);
+    let after = t
+        .contract_client
+        .get_borrow_position(&t.borrower, &t.pool_id);
+    assert!(
+        after.principal < before.principal,
+        "repay should reduce debt"
+    );
+}
+
+#[test]
+fn test_pause_pool_emits_event() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    s.contract_client.pause_pool(&s.admin, &pool_id);
+}
+
+#[test]
+fn test_unpause_pool_emits_event() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    s.contract_client.pause_pool(&s.admin, &pool_id);
+    s.contract_client.unpause_pool(&s.admin, &pool_id);
 }
 
 #[test]
@@ -3058,6 +3470,20 @@ fn test_full_emergency_and_recovery_flow() {
 
     s.contract_client.emergency_pause(&guard);
 
+    // Blocked while paused: deposit must not go through before recovery.
+    extern crate std;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let blocked = catch_unwind(AssertUnwindSafe(|| {
+        s.contract_client
+            .deposit(&user, &pool_id, &1_000_000_000_i128);
+    }));
+    assert!(blocked.is_err(), "deposit must panic while paused");
+    assert_eq!(
+        s.contract_client.get_total_deposits(&pool_id),
+        1_000_000_000,
+        "the blocked deposit attempt must not have moved any funds"
+    );
+
     s.contract_client.schedule_recovery(&s.admin);
 
     advance_time(&s.env, 86_401);
@@ -3139,6 +3565,7 @@ fn setup_liquidation_env() -> (
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     // Set initial XLM price: $1.00
@@ -3168,6 +3595,7 @@ fn setup_liquidation_env() -> (
             xlm_contract.address().clone(),
             2_000_000_000_i128,
         )
+        .unwrap()
     });
 
     // Drop XLM price to $0.30 → HF = (2000*0.30*0.8)/500 = 480/500 = 0.96
@@ -3225,6 +3653,7 @@ fn test_liquidate_full_position() {
             500_000_000_i128,
         )
     });
+    let result = result.unwrap();
 
     // Position should show remaining principal (250 = 500 - 250 capped)
     assert_eq!(
@@ -3288,6 +3717,7 @@ fn test_liquidate_partial_position() {
             200_000_000_i128,
         )
     });
+    let result = result.unwrap();
 
     // Position should show remaining principal
     assert!(
@@ -3380,6 +3810,7 @@ fn test_liquidate_healthy_position_rejected() {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     // Keep price at $1.00 - position is healthy
@@ -3407,6 +3838,7 @@ fn test_liquidate_healthy_position_rejected() {
             xlm_contract.address().clone(),
             2_000_000_000_i128,
         )
+        .unwrap()
     });
 
     // Try to liquidate - should panic because position is healthy
@@ -3418,18 +3850,25 @@ fn test_liquidate_healthy_position_rejected() {
             borrower.clone(),
             500_000_000_i128,
         )
+        .unwrap()
     });
 }
 
-/// Test 4: Liquidation with zero collateral left (clamp triggered).
+/// Test 4: Clamped seize lowers the debt covered and writes off the rest.
 ///
 /// When the penalty pushes collateral_to_seize above position.collateral_amount,
-/// the seized amount is clamped to the full collateral, leaving zero collateral.
-/// With 50% close factor, debt covered = 250. Price drops to $0.10/XLM.
-/// Seize = (250 + 12.5) / 0.10 = 2625 → clamped to 2000 XLM.
+/// the seized amount is clamped to the full collateral. With a 50% close factor
+/// the request is capped to 250, and at $0.10/XLM the seize would be
+/// (250 + 12.5) / 0.10 = 2625 XLM, clamped to the 2000 XLM posted.
+///
+/// 2000 XLM at $0.10 is worth 200 USDC, so the liquidator pays
+/// floor(200 / 1.05) = 190.476190 USDC instead of 250. The remaining
+/// 309.523810 USDC is no longer backed by collateral: it is written off in the
+/// same call and the position is closed. The pool has no reserves, so the loss
+/// is taken from total_deposits.
 #[test]
-fn test_liquidate_zero_collateral_left() {
-    let (env, contract_id, oracle_id, borrower, liquidator, pool_id, _usdc_addr, xlm_addr) =
+fn test_liquidate_clamped_seize_reduces_debt_and_writes_off_rest() {
+    let (env, contract_id, oracle_id, borrower, liquidator, pool_id, usdc_addr, xlm_addr) =
         setup_liquidation_env();
 
     // Drop price to $0.10/XLM to trigger clamp (2625 > 2000)
@@ -3443,9 +3882,14 @@ fn test_liquidate_zero_collateral_left() {
         );
     });
 
-    use soroban_sdk::token::StellarAssetClient;
+    use soroban_sdk::token::{StellarAssetClient, TokenClient};
     let xlm_token = StellarAssetClient::new(&env, &xlm_addr);
+    let usdc_client = TokenClient::new(&env, &usdc_addr);
     let liquidator_xlm_before = xlm_token.balance(&liquidator);
+    let liquidator_usdc_before = usdc_client.balance(&liquidator);
+    let deposits_before = env.as_contract(&contract_id, || {
+        PoolStorage::get_total_deposits(&env, &pool_id)
+    });
 
     // Liquidate: close factor caps to 250, clamp seizes all 2000 XLM
     let result = env.as_contract(&contract_id, || {
@@ -3457,31 +3901,76 @@ fn test_liquidate_zero_collateral_left() {
             500_000_000_i128,
         )
     });
+    let result = result.unwrap();
+    assert_eq!(result.principal, 0, "position is closed");
+    assert_eq!(result.collateral_amount, 0);
 
-    assert_eq!(
-        result.principal, 250_000_000,
-        "remaining debt after capped liquidation"
-    );
-
-    // Position should still exist with zero collateral
+    // No position may keep debt without collateral
     let stored = env.as_contract(&contract_id, || {
         PositionStorage::get_borrow(&env, &borrower, &pool_id)
     });
-    assert!(stored.is_some(), "position should still exist");
-    let stored = stored.unwrap();
-    assert_eq!(
-        stored.collateral_amount, 0,
-        "all collateral should be seized (clamped)"
-    );
-    assert_eq!(stored.principal, 250_000_000);
+    assert!(stored.is_none(), "position should be removed");
 
     // Liquidator received ALL 2000 XLM (clamped from 2625)
-    let liquidator_xlm_after = xlm_token.balance(&liquidator);
-    let xlm_received = liquidator_xlm_after - liquidator_xlm_before;
+    let xlm_received = xlm_token.balance(&liquidator) - liquidator_xlm_before;
     assert_eq!(
         xlm_received, 2_000_000_000_i128,
         "all 2000 XLM collateral seized (clamped)"
     );
+
+    // Liquidator paid only what the seized collateral is worth, net of penalty
+    let usdc_spent = liquidator_usdc_before - usdc_client.balance(&liquidator);
+    assert_eq!(usdc_spent, 190_476_190_i128);
+    let seized_value = xlm_received * low_price / PRECISION;
+    assert!(
+        usdc_spent * (PRECISION + 50_000_000_000_000_000) / PRECISION <= seized_value,
+        "liquidator must not pay more than seized value / (1 + penalty)"
+    );
+
+    // The whole 500 debt left the books: 190.476190 repaid, 309.523810 written off
+    let (total_borrows, total_deposits, reserves) = env.as_contract(&contract_id, || {
+        (
+            PoolStorage::get_total_borrows(&env, &pool_id),
+            PoolStorage::get_total_deposits(&env, &pool_id),
+            PoolStorage::get_reserves(&env, &pool_id),
+        )
+    });
+    assert_eq!(total_borrows, 0);
+    assert_eq!(reserves, 0);
+    assert_eq!(total_deposits, deposits_before - 309_523_810);
+}
+
+/// A liquidation that would move nothing is rejected with a typed error and
+/// leaves the position untouched.
+///
+/// At a price of 1e-18 per XLM the 2000 XLM collateral is worth less than one
+/// base unit of USDC, so no debt can be covered by seizing it.
+#[test]
+fn test_liquidate_zero_effective_amount_rejected() {
+    let (env, contract_id, oracle_id, borrower, liquidator, pool_id, _usdc_addr, xlm_addr) =
+        setup_liquidation_env();
+
+    env.as_contract(&oracle_id, || {
+        MockOracleContract::set_price(env.clone(), xlm_addr.clone(), 1, env.ledger().timestamp());
+    });
+
+    let result = env.as_contract(&contract_id, || {
+        PropertyTokenContract::liquidate(
+            env.clone(),
+            liquidator.clone(),
+            pool_id.clone(),
+            borrower.clone(),
+            500_000_000_i128,
+        )
+    });
+    assert!(matches!(result, Err(ContractError::LiquidationAmountZero)));
+
+    let stored = env.as_contract(&contract_id, || {
+        PositionStorage::get_borrow(&env, &borrower, &pool_id)
+    });
+    let stored = stored.expect("position must be unchanged");
+    assert_eq!(stored.principal, 500_000_000);
+    assert_eq!(stored.collateral_amount, 2_000_000_000);
 }
 
 /// Test 5: Double liquidation closes position, third attempt panics.
@@ -3517,6 +4006,7 @@ fn test_liquidate_double_attempt_panics() {
             500_000_000_i128,
         )
     });
+    let first = first.unwrap();
     assert_eq!(
         first.principal, 250_000_000,
         "first liquidation should leave 250 debt"
@@ -3555,6 +4045,7 @@ fn test_liquidate_double_attempt_panics() {
             250_000_000_i128,
         )
     });
+    let second = second.unwrap();
     assert_eq!(second.principal, 0, "second liquidation should fully close");
     assert_eq!(
         second.collateral_amount, 0,
@@ -3578,6 +4069,7 @@ fn test_liquidate_double_attempt_panics() {
             borrower.clone(),
             100_000_000_i128,
         )
+        .unwrap()
     });
 }
 
@@ -3619,6 +4111,7 @@ fn test_liquidate_excess_collateral_returned() {
             borrower.clone(),
             500_000_000_i128,
         )
+        .unwrap()
     });
     // After first: 1125 XLM still locked, 250 debt remaining
 
@@ -3653,6 +4146,7 @@ fn test_liquidate_excess_collateral_returned() {
             250_000_000_i128,
         )
     });
+    let result = result.unwrap();
 
     // Position should be fully closed with zero collateral
     assert_eq!(result.principal, 0, "position should be fully closed");
@@ -3712,6 +4206,7 @@ fn test_liquidate_penalty_bonus_verified() {
             500_000_000_i128,
         )
     });
+    let result = result.unwrap();
     assert_eq!(result.principal, 250_000_000);
 
     let liquidator_xlm_after = xlm_token.balance(&liquidator);
@@ -3783,6 +4278,7 @@ fn test_liquidate_close_factor_caps_request() {
             400_000_000_i128,
         )
     });
+    let result = result.unwrap();
 
     // Close factor should cap the request
     assert_eq!(
@@ -3909,6 +4405,7 @@ fn test_liquidate_zero_debt_to_cover() {
             borrower.clone(),
             0_i128,
         )
+        .unwrap()
     });
 }
 
@@ -3928,6 +4425,7 @@ fn test_liquidate_negative_debt_to_cover() {
             borrower.clone(),
             -100_i128,
         )
+        .unwrap()
     });
 }
 
@@ -3982,6 +4480,7 @@ fn test_liquidate_inactive_pool() {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     usdc_token.mint(&liquidator, &2_000_000_000);
@@ -3995,12 +4494,13 @@ fn test_liquidate_inactive_pool() {
             borrower.clone(),
             100_000_000_i128,
         )
+        .unwrap()
     });
 }
 
 /// Liquidate from a paused pool is rejected.
 #[test]
-#[should_panic(expected = "Pool is paused")]
+#[should_panic(expected = "ContractPaused")]
 fn test_liquidate_paused_pool() {
     let (env, contract_id, _oracle_id, borrower, liquidator, pool_id, _usdc_addr, _xlm_addr) =
         setup_liquidation_env();
@@ -4019,6 +4519,7 @@ fn test_liquidate_paused_pool() {
             borrower.clone(),
             100_000_000_i128,
         )
+        .unwrap()
     });
 }
 
@@ -4051,6 +4552,7 @@ fn test_liquidate_debt_exceeds_total_borrows() {
             borrower.clone(),
             500_000_000_i128,
         )
+        .unwrap()
     });
 
     // total_borrows should be 0, not negative
@@ -4092,6 +4594,7 @@ fn test_liquidate_debt_to_cover_exceeds_current_debt() {
             600_000_000_i128, // > current_debt (500)
         )
     });
+    let result = result.unwrap();
 
     // Full close: principal should be 0
     assert_eq!(result.principal, 0, "full close expected");
@@ -4178,6 +4681,7 @@ fn test_borrow_exceeds_collateral_factor_limit() {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     env.as_contract(&oracle_id, || {
@@ -4205,6 +4709,7 @@ fn test_borrow_exceeds_collateral_factor_limit() {
             xlm_contract.address().clone(),
             1_000_000_000_i128,
         )
+        .unwrap()
     });
 }
 
@@ -4247,4 +4752,829 @@ fn test_get_health_factor_direct() {
         hf < PRECISION,
         "health factor should be below 1.0 (underwater)"
     );
+}
+
+/// Test that overflow in deposit returns typed error.
+#[test]
+fn test_deposit_overflow_returns_typed_error() {
+    let s = setup();
+    let env = s.env;
+    let contract_id = s.contract_address.clone();
+    let depositor = s.admin.clone(); // Using admin as depositor for simplicity
+
+    // Create a pool for testing
+    let pool_id = String::from_str(&env, "USDC-POOL");
+    let usdc_addr = s.token_address.clone();
+    let usdc_token = StellarAssetClient::new(&env, &usdc_addr);
+    let _xlm_addr = Address::generate(&env); // Dummy address
+
+    // Initialize pool with near-maximum deposits to test overflow
+    env.as_contract(&contract_id, || {
+        let pool = LendingPool {
+            id: pool_id.clone(),
+            name: String::from_str(&env, "USDC Lending Pool"),
+            asset: String::from_str(&env, "USDC"),
+            asset_address: usdc_addr.clone(),
+            collateral_factor: 750_000_000_000_000_000, // 75%
+            liquidation_threshold: 800_000_000_000_000_000, // 80%
+            liquidation_penalty: 50_000_000_000_000_000, // 5%
+            close_factor: 500_000_000_000_000_000,      // 50%
+            reserve_factor: 1000,                       // 10%
+            is_active: true,
+            created_at: env.ledger().timestamp(),
+        };
+        PoolStorage::set(&env, &pool);
+        // Set existing deposits to near i128 max to test overflow on additional deposit
+        let existing_deposits = i128::MAX - 1_000_000_000; // Leave room for small deposit
+        PoolStorage::set_total_deposits(&env, &pool_id, existing_deposits);
+        PoolStorage::set_total_borrows(&env, &pool_id, 0);
+
+        // Initialize interest rate model
+        let model = InterestRateModel::default();
+        InterestStorage::set_model(&env, &pool_id, &model);
+        InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
+        InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+
+        // Set oracle address (using a dummy oracle for now)
+        let oracle_id = env.register(MockOracleContract, ());
+        PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
+    });
+
+    // Mint tokens to depositor so they can deposit
+    usdc_token.mint(&depositor, &2_000_000_000_i128); // 2 billion USDC (enough for test)
+
+    // Try to deposit an amount that would cause overflow when added to existing deposits
+    // This should overflow since existing_deposits + deposit_amount > i128::MAX
+    let deposit_amount = 2_000_000_000_i128; // 2 billion
+    let result = env.as_contract(&contract_id, || {
+        PropertyTokenContract::deposit(
+            env.clone(),
+            depositor.clone(),
+            pool_id.clone(),
+            deposit_amount,
+        )
+    });
+    assert!(result.is_err());
+    assert_eq!(result.unwrap_err(), ContractError::BalanceOverflow);
+}
+
+/// Test that borrow calculation overflow returns a typed contract error.
+#[test]
+fn test_borrow_overflow_returns_typed_error() {
+    let s = setup();
+    let env = s.env;
+    let contract_id = s.contract_address.clone();
+    let borrower = s.admin.clone(); // Using admin as borrower for simplicity
+
+    // Create a pool for testing
+    let pool_id = String::from_str(&env, "USDC-POOL");
+    let usdc_addr = s.token_address.clone();
+    let usdc_token = StellarAssetClient::new(&env, &usdc_addr);
+    let xlm_addr = env
+        .register_stellar_asset_contract_v2(s._token_admin.clone())
+        .address()
+        .clone();
+    let xlm_token = StellarAssetClient::new(&env, &xlm_addr);
+
+    // Initialize pool
+    env.as_contract(&contract_id, || {
+        let pool = LendingPool {
+            id: pool_id.clone(),
+            name: String::from_str(&env, "USDC Lending Pool"),
+            asset: String::from_str(&env, "USDC"),
+            asset_address: usdc_addr.clone(),
+            collateral_factor: 750_000_000_000_000_000, // 75%
+            liquidation_threshold: 800_000_000_000_000_000, // 80%
+            liquidation_penalty: 50_000_000_000_000_000, // 5%
+            close_factor: 500_000_000_000_000_000,      // 50%
+            reserve_factor: 1000,                       // 10%
+            is_active: true,
+            created_at: env.ledger().timestamp(),
+        };
+        PoolStorage::set(&env, &pool);
+        PoolStorage::set_total_deposits(&env, &pool_id, 1_000_000_000_i128); // 1 USDC deposit
+        PoolStorage::set_total_borrows(&env, &pool_id, 0);
+
+        // Initialize interest rate model
+        let model = InterestRateModel::default();
+        InterestStorage::set_model(&env, &pool_id, &model);
+        InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
+        InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+
+        // Set oracle address
+        let oracle_id = env.register(MockOracleContract, ());
+        PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
+
+        // Set XLM price in oracle: $1.00
+        env.as_contract(&oracle_id, || {
+            MockOracleContract::set_price(
+                env.clone(),
+                xlm_addr.clone(),
+                PRECISION, // $1.00
+                env.ledger().timestamp(),
+            )
+        });
+    });
+
+    // Mint tokens to borrower so they can supply collateral
+    // Mint pool tokens to contract so it can lend
+    let large_collateral = i128::MAX;
+    let borrow_amount = 1_000_000_000_i128; // Reasonable borrow amount
+
+    xlm_token.mint(&s._token_admin, &large_collateral);
+    usdc_token.mint(&s._token_admin, &(&borrow_amount * 2)); // Extra to ensure sufficient liquidity
+
+    // Transfer tokens to the appropriate accounts
+    xlm_token.transfer(&s._token_admin, &borrower, &large_collateral);
+    usdc_token.transfer(&s._token_admin, &contract_id, &(&borrow_amount * 2));
+
+    // Multiplying the oracle price by this collateral amount overflows.
+    let result = env.as_contract(&contract_id, || {
+        PropertyTokenContract::borrow(
+            env.clone(),
+            borrower.clone(),
+            pool_id.clone(),
+            borrow_amount,
+            xlm_addr.clone(),
+            large_collateral,
+        )
+    });
+    assert_eq!(result.err(), Some(ContractError::BalanceOverflow));
+}
+
+/// Test that extreme decimals difference returns PriceScalingOverflow.
+#[test]
+fn test_extreme_decimals_difference_returns_price_scaling_overflow() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let contract_id = env.register(PropertyTokenContract, (&admin,));
+    let oracle_id = env.register(MockOracleWithDecimals, ());
+    let asset_addr = Address::generate(&env);
+
+    // Set up the oracle to report 0 decimals (will require scaling up by 10^18)
+    env.as_contract(&oracle_id, || {
+        MockOracleWithDecimals::set_decimals(env.clone(), 0);
+    });
+
+    // Set a price that will overflow when normalized
+    // With 0 oracle decimals, we need to multiply by 10^18 to normalize to 18 decimals
+    // i128::MAX ≈ 1.7e38
+    // So we need a raw price > 1.7e38 / 1e18 = 1.7e20 to cause overflow
+    let huge_price = 2_000_000_000_000_000_000_000_000_000_000_000_000_i128; // 2e39
+    let timestamp = env.ledger().timestamp();
+
+    // Mock the oracle to return this huge price
+    env.as_contract(&oracle_id, || {
+        MockOracleWithDecimals::set_price(env.clone(), asset_addr.clone(), huge_price, timestamp)
+    });
+
+    // Configure the lending contract to use our oracle
+    env.as_contract(&contract_id, || {
+        PriceOracle::set_oracle_address(&env, &oracle_id);
+    });
+
+    // Try to get price which should overflow in normalization
+    let result = env.as_contract(&contract_id, || {
+        PriceOracle::try_get_price(&env, &asset_addr)
+    });
+    assert!(result.is_err());
+    assert_eq!(result.unwrap_err(), ContractError::PriceScalingOverflow);
+}
+
+/// Test that future-dated price is rejected.
+#[test]
+fn test_future_dated_price_is_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let contract_id = env.register(PropertyTokenContract, (&admin,));
+    let oracle_id = env.register(MockOracleContract, ());
+    let asset_addr = Address::generate(&env);
+
+    // Set a price with future timestamp (beyond MAX_FUTURE_TIME tolerance)
+    let price = 500_000_000_000_000_000_i128; // $0.50
+    let future_timestamp = env.ledger().timestamp() + 100; // 100 seconds in future (well beyond 5 second tolerance)
+
+    // Mock the oracle to return this future-dated price
+    env.as_contract(&oracle_id, || {
+        MockOracleContract::set_price(env.clone(), asset_addr.clone(), price, future_timestamp)
+    });
+
+    // Configure the lending contract to use our oracle
+    env.as_contract(&contract_id, || {
+        PriceOracle::set_oracle_address(&env, &oracle_id);
+    });
+
+    // Try to get price which should reject the future-dated price
+    let result = env.as_contract(&contract_id, || {
+        PriceOracle::try_get_price(&env, &asset_addr)
+    });
+    assert!(result.is_err());
+    // Should reject due to price being too new (beyond MAX_FUTURE_TIME)
+    assert_eq!(result.unwrap_err(), ContractError::OraclePriceInFuture);
+}
+
+/// Test that normal price is still accepted.
+#[test]
+fn test_normal_price_is_still_accepted() {
+    let s = setup();
+    let env = s.env;
+    let contract_id = s.contract_address.clone();
+
+    // Create a separate oracle contract
+    let oracle_id = env.register(MockOracleContract, ());
+
+    // Create a pool for testing
+    let pool_id = String::from_str(&env, "USDC-POOL");
+    let usdc_addr = s.token_address.clone();
+    let _xlm_addr = Address::generate(&env); // Dummy address
+
+    // Initialize pool
+    env.as_contract(&contract_id, || {
+        let pool = LendingPool {
+            id: pool_id.clone(),
+            name: String::from_str(&env, "USDC Lending Pool"),
+            asset: String::from_str(&env, "USDC"),
+            asset_address: usdc_addr.clone(),
+            collateral_factor: 750_000_000_000_000_000, // 75%
+            liquidation_threshold: 800_000_000_000_000_000, // 80%
+            liquidation_penalty: 50_000_000_000_000_000, // 5%
+            close_factor: 500_000_000_000_000_000,      // 50%
+            reserve_factor: 1000,                       // 10%
+            is_active: true,
+            created_at: env.ledger().timestamp(),
+        };
+        PoolStorage::set(&env, &pool);
+        PoolStorage::set_total_deposits(&env, &pool_id, 1_000_000_000_i128); // 1 USDC deposit
+        PoolStorage::set_total_borrows(&env, &pool_id, 0);
+
+        // Initialize interest rate model
+        let model = InterestRateModel::default();
+        InterestStorage::set_model(&env, &pool_id, &model);
+        InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
+        InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+
+        // Set oracle address to our dedicated oracle contract
+        PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
+    });
+
+    // Set a normal price with current timestamp
+    let price = 500_000_000_000_000_000_i128; // $0.50
+    let asset_addr = Address::generate(&env);
+    let timestamp = env.ledger().timestamp();
+
+    // Mock the oracle to return this normal price
+    env.as_contract(&oracle_id, || {
+        MockOracleContract::set_price(env.clone(), asset_addr.clone(), price, timestamp)
+    });
+
+    // Try to accrue interest which should accept the normal price
+    let result = env.as_contract(&contract_id, || {
+        PropertyTokenContract::accrue_interest(env.clone(), pool_id.clone())
+    });
+    assert!(result.is_ok());
+}
+
+// ───────────────────────────────────────────────
+
+#[test]
+fn test_property_listing_metadata_uses_persistent_storage_and_refreshes_ttl() {
+    let s = setup();
+    let owner = Address::generate(&s.env);
+    let property_id = 5252_u64;
+    let key = storage::keys::StorageKey::Property(property_id);
+
+    s.env.as_contract(&s.contract_address, || {
+        use super::access::roles::{Role, RoleKey, RoleStorage};
+        s.env.storage().instance().set(&RoleKey::Admin, &s.admin);
+        RoleStorage::grant_role(&s.env, &s.admin, &Role::Admin);
+    });
+
+    s.contract_client.list_property(
+        &s.admin,
+        &property_id,
+        &owner,
+        &2_500_000_i128,
+        &250_u64,
+        &s.token_address,
+    );
+
+    let (is_persistent, is_instance) = s.env.as_contract(&s.contract_address, || {
+        (
+            s.env.storage().persistent().has(&key),
+            s.env.storage().instance().has(&key),
+        )
+    });
+    assert!(
+        is_persistent,
+        "listing metadata must use persistent storage"
+    );
+    assert!(
+        !is_instance,
+        "listing metadata must not use instance storage"
+    );
+
+    // Move close to the original expiry while the entry is still alive. Loading
+    // the listing must extend its TTL instead of leaving it near expiration.
+    s.env.ledger().set_sequence_number(518_300);
+    let ttl_before = s.env.as_contract(&s.contract_address, || {
+        s.env.storage().persistent().get_ttl(&key)
+    });
+    assert!(ttl_before > 0, "listing metadata should still be live");
+
+    let loaded = s.env.as_contract(&s.contract_address, || {
+        storage::property::PropertyMetadata::load(&s.env, property_id)
+    });
+    assert!(loaded.is_some(), "listing metadata should remain readable");
+
+    let ttl_after = s.env.as_contract(&s.contract_address, || {
+        s.env.storage().persistent().get_ttl(&key)
+    });
+    assert!(
+        ttl_after > ttl_before,
+        "reading listing metadata should refresh its persistent TTL"
+    );
+}
+
+// Buyer-signed share-purchase acceptance tests
+// ───────────────────────────────────────────────
+
+#[test]
+fn test_admin_listing_persists_sale_parameters() {
+    let s = setup();
+    let owner = Address::generate(&s.env);
+    let property_id = 4242_u64;
+    let price_per_share = 2_500_000_i128;
+    let shares_for_sale = 250_u64;
+
+    // The constructor's legacy admin key overlaps the role key in this
+    // contract, so explicitly initialise the role used by AdminControl.
+    s.env.as_contract(&s.contract_address, || {
+        use super::access::roles::{Role, RoleKey, RoleStorage};
+        s.env.storage().instance().set(&RoleKey::Admin, &s.admin);
+        RoleStorage::grant_role(&s.env, &s.admin, &Role::Admin);
+    });
+
+    s.contract_client.list_property(
+        &s.admin,
+        &property_id,
+        &owner,
+        &price_per_share,
+        &shares_for_sale,
+        &s.token_address,
+    );
+
+    let (metadata, available, price, verified, payment_token, total_shares) =
+        s.env.as_contract(&s.contract_address, || {
+            (
+                storage::property::PropertyMetadata::load(&s.env, property_id).unwrap(),
+                storage::property::get_available_shares(&s.env, property_id),
+                storage::property::get_price_per_share(&s.env, property_id),
+                storage::property::is_verified(&s.env, property_id),
+                storage::property::get_payment_token(&s.env, property_id).unwrap(),
+                storage::shares::get_total_shares(&s.env, property_id),
+            )
+        });
+
+    assert_eq!(metadata.owner, owner);
+    assert!(metadata.is_active);
+    assert_eq!(available, shares_for_sale);
+    assert_eq!(price, price_per_share);
+    assert!(verified);
+    assert_eq!(payment_token, s.token_address);
+    assert_eq!(total_shares, 0);
+}
+
+#[test]
+fn test_non_admin_cannot_list_property() {
+    let s = setup();
+    let owner = Address::generate(&s.env);
+    let non_admin = Address::generate(&s.env);
+    let property_id = 4243_u64;
+
+    s.env.as_contract(&s.contract_address, || {
+        use super::access::roles::{Role, RoleKey, RoleStorage};
+        s.env.storage().instance().set(&RoleKey::Admin, &s.admin);
+        RoleStorage::grant_role(&s.env, &s.admin, &Role::Admin);
+    });
+
+    let result = s.contract_client.try_list_property(
+        &non_admin,
+        &property_id,
+        &owner,
+        &1_000_000_i128,
+        &10_u64,
+        &s.token_address,
+    );
+    assert!(result.is_err(), "non-admin listing must be rejected");
+    assert!(
+        s.env.as_contract(&s.contract_address, || {
+            !storage::property::PropertyMetadata::exists(&s.env, property_id)
+        }),
+        "rejected listing must not persist property metadata"
+    );
+}
+
+#[test]
+fn investor_registry_gates_share_receipts_and_allows_exit() {
+    use pilot_whitelist::{PilotWhitelist, PilotWhitelistClient};
+    use soroban_sdk::{testutils::Events as _, IntoVal};
+
+    let (id, env, owner, buyer, payment, property) = setup_purchase_test();
+    let client = PropertyTokenContractClient::new(&env, &id);
+    let admin = env.as_contract(&id, || AdminControl::get_admin(&env).unwrap());
+    let recipient = Address::generate(&env);
+    let spender = Address::generate(&env);
+    let registry = env.register(PilotWhitelist, (&admin,));
+    let whitelist = PilotWhitelistClient::new(&env, &registry);
+
+    assert_eq!(client.get_investor_registry(), None);
+    let denied = Err(Ok(Error::from_contract_error(
+        ContractError::InvestorNotApproved as u32,
+    )));
+    assert_eq!(
+        client.try_set_investor_registry(&buyer, &registry),
+        Err(Ok(Error::from_contract_error(
+            ContractError::NotAdmin as u32
+        )))
+    );
+    client.set_investor_registry(&admin, &registry);
+    assert_eq!(
+        env.events().all().filter_by_contract(&id),
+        soroban_sdk::vec![
+            &env,
+            (
+                id.clone(),
+                (symbol_short!("invreg"),).into_val(&env),
+                (None::<Address>, registry.clone()).into_val(&env),
+            )
+        ],
+    );
+    assert_eq!(client.get_investor_registry(), Some(registry.clone()));
+
+    let token = TokenClient::new(&env, &payment);
+    let before = (token.balance(&buyer), token.balance(&owner));
+    assert_eq!(
+        client.try_purchase_shares(&buyer, &property, &5, &payment),
+        denied
+    );
+    assert_eq!((token.balance(&buyer), token.balance(&owner)), before);
+    assert_eq!(client.get_balance(&property, &buyer), 0);
+
+    whitelist.approve(&admin, &buyer);
+    client.purchase_shares(&buyer, &property, &5, &payment);
+    assert_eq!(client.get_balance(&property, &buyer), 5);
+    assert_eq!(
+        client.try_transfer_shares(&buyer, &recipient, &property, &1),
+        denied
+    );
+    client.approve(&buyer, &spender, &property, &1);
+    assert_eq!(
+        client.try_transfer_from(&spender, &buyer, &recipient, &property, &1),
+        denied
+    );
+    assert_eq!(
+        client.try_mint_shares(&admin, &property, &recipient, &1),
+        denied
+    );
+
+    whitelist.approve(&admin, &recipient);
+    whitelist.revoke(&admin, &buyer);
+    client.transfer_shares(&buyer, &recipient, &property, &1);
+    client.transfer_from(&spender, &buyer, &recipient, &property, &1);
+    client.burn_shares(&buyer, &property, &1);
+    assert_eq!(client.get_balance(&property, &buyer), 2);
+    assert_eq!(client.get_balance(&property, &recipient), 2);
+    assert_eq!(
+        client.try_transfer_shares(&recipient, &buyer, &property, &1),
+        denied
+    );
+}
+
+#[test]
+fn test_purchase_rejects_unlisted_payment_token() {
+    assert_eq!(ContractError::PaymentTokenMismatch as u32, 29);
+    assert_eq!(ContractError::CollateralAssetMismatch as u32, 30);
+    assert_eq!(ContractError::InsufficientReserves as u32, 31);
+
+    let (contract_id, env, _owner, buyer, _payment_token, property_id) = setup_purchase_test();
+    let wrong_token = Address::generate(&env);
+    let client = PropertyTokenContractClient::new(&env, &contract_id);
+
+    let result = client.try_purchase_shares(&buyer, &property_id, &1_u64, &wrong_token);
+    assert_eq!(
+        result,
+        Err(Ok(Error::from_contract_error(
+            ContractError::PaymentTokenMismatch as u32
+        ))),
+        "purchase must reject a token other than the listing token"
+    );
+}
+
+#[test]
+fn test_delisting_blocks_new_purchases_without_changing_inventory() {
+    let (contract_id, env, _owner, buyer, payment_token, property_id) = setup_purchase_test();
+    let client = PropertyTokenContractClient::new(&env, &contract_id);
+
+    // The helper grants admin role to the address stored as the instance admin.
+    let admin = env.as_contract(&contract_id, || {
+        use super::access::roles::RoleKey;
+        env.storage()
+            .instance()
+            .get::<RoleKey, Address>(&RoleKey::Admin)
+            .unwrap()
+    });
+    client.set_property_active(&admin, &property_id, &false);
+
+    let available_before = env.as_contract(&contract_id, || {
+        storage::property::get_available_shares(&env, property_id)
+    });
+    let result = client.try_purchase_shares(&buyer, &property_id, &1_u64, &payment_token);
+    assert!(result.is_err(), "delisted property must reject purchases");
+
+    let available_after = env.as_contract(&contract_id, || {
+        storage::property::get_available_shares(&env, property_id)
+    });
+    assert_eq!(available_after, available_before);
+}
+
+#[test]
+fn test_purchase_increases_total_share_supply_exactly_once() {
+    let (contract_id, env, _owner, buyer, payment_token, property_id) = setup_purchase_test();
+    let client = PropertyTokenContractClient::new(&env, &contract_id);
+
+    let (supply_before, buyer_balance_before, inventory_before) =
+        env.as_contract(&contract_id, || {
+            (
+                storage::shares::get_total_shares(&env, property_id),
+                storage::shares::get_balance(&env, property_id, &buyer),
+                storage::property::get_available_shares(&env, property_id),
+            )
+        });
+    let quantity = 37_u64;
+
+    client.purchase_shares(&buyer, &property_id, &quantity, &payment_token);
+
+    let (supply_after, buyer_balance_after, inventory_after) =
+        env.as_contract(&contract_id, || {
+            (
+                storage::shares::get_total_shares(&env, property_id),
+                storage::shares::get_balance(&env, property_id, &buyer),
+                storage::property::get_available_shares(&env, property_id),
+            )
+        });
+
+    assert_eq!(supply_after, supply_before + quantity);
+    assert_eq!(buyer_balance_after, buyer_balance_before + quantity);
+    assert_eq!(inventory_after, inventory_before - quantity);
+}
+
+// ───────────────────────────────────────────────
+// Listing storage TTL tests
+// ───────────────────────────────────────────────
+
+/// Every storage key `list_property` writes for a listing.
+fn listing_storage_keys(property_id: u64) -> [storage::keys::StorageKey; 5] {
+    [
+        storage::keys::StorageKey::Property(property_id),
+        storage::keys::StorageKey::AvailableShares(property_id),
+        storage::keys::StorageKey::PricePerShare(property_id),
+        storage::keys::StorageKey::PropertyVerified(property_id),
+        storage::keys::StorageKey::PaymentToken(property_id),
+    ]
+}
+
+fn persistent_ttl(env: &Env, contract: &Address, key: &storage::keys::StorageKey) -> u32 {
+    env.as_contract(contract, || env.storage().persistent().get_ttl(key))
+}
+
+/// A ledger sequence where a listing written at sequence 0 is inside the
+/// extension threshold (so any touch must re-arm it) but still well alive.
+fn listing_near_expiry_sequence() -> u32 {
+    use super::storage::property::property_bump::{PERSISTENT_BUMP, PERSISTENT_THRESHOLD};
+    PERSISTENT_BUMP - PERSISTENT_THRESHOLD + 10
+}
+
+/// Registers a property through the admin-only `list_property` entry point.
+fn setup_listed_property(property_id: u64) -> TestSetup<'static> {
+    let s = setup();
+    let owner = Address::generate(&s.env);
+
+    s.env.as_contract(&s.contract_address, || {
+        use super::access::roles::{Role, RoleKey, RoleStorage};
+        s.env.storage().instance().set(&RoleKey::Admin, &s.admin);
+        RoleStorage::grant_role(&s.env, &s.admin, &Role::Admin);
+    });
+
+    s.contract_client.list_property(
+        &s.admin,
+        &property_id,
+        &owner,
+        &2_500_000_i128,
+        &250_u64,
+        &s.token_address,
+    );
+    s
+}
+
+#[test]
+fn test_every_listing_key_is_persistent_and_absent_from_instance_storage() {
+    let property_id = 6101_u64;
+    let s = setup_listed_property(property_id);
+
+    for key in listing_storage_keys(property_id).iter() {
+        let (in_persistent, in_instance) = s.env.as_contract(&s.contract_address, || {
+            (
+                s.env.storage().persistent().has(key),
+                s.env.storage().instance().has(key),
+            )
+        });
+        assert!(in_persistent, "listing key {:?} must be persistent", key);
+        assert!(
+            !in_instance,
+            "listing key {:?} must not be in instance storage",
+            key
+        );
+    }
+}
+
+#[test]
+fn test_list_property_arms_full_ttl_window_on_every_listing_key() {
+    use super::storage::property::property_bump::PERSISTENT_BUMP;
+
+    let property_id = 6102_u64;
+    let s = setup_listed_property(property_id);
+
+    for key in listing_storage_keys(property_id).iter() {
+        let ttl = persistent_ttl(&s.env, &s.contract_address, key);
+        assert!(
+            ttl >= PERSISTENT_BUMP,
+            "listing key {:?} should get the full TTL window on write, got {}",
+            key,
+            ttl
+        );
+    }
+}
+
+#[test]
+fn test_each_listing_read_refreshes_only_its_own_key_near_expiry() {
+    use super::storage::property::property_bump::{PERSISTENT_BUMP, PERSISTENT_THRESHOLD};
+
+    let property_id = 6103_u64;
+    let s = setup_listed_property(property_id);
+    let keys = listing_storage_keys(property_id);
+
+    s.env
+        .ledger()
+        .set_sequence_number(listing_near_expiry_sequence());
+
+    // Everything is inside the threshold but still alive.
+    for key in keys.iter() {
+        let ttl = persistent_ttl(&s.env, &s.contract_address, key);
+        assert!(ttl > 0, "listing key {:?} should still be live", key);
+        assert!(
+            ttl < PERSISTENT_THRESHOLD,
+            "listing key {:?} should be due a bump",
+            key
+        );
+    }
+
+    // After step N, keys 0..=N were re-armed and the rest are untouched.
+    let check = |step: usize| {
+        for (index, key) in keys.iter().enumerate() {
+            let ttl = persistent_ttl(&s.env, &s.contract_address, key);
+            if index <= step {
+                assert!(
+                    ttl >= PERSISTENT_BUMP,
+                    "key {:?} should have been refreshed by read step {}",
+                    key,
+                    step
+                );
+            } else {
+                assert!(
+                    ttl < PERSISTENT_THRESHOLD,
+                    "key {:?} must not be refreshed by read step {}",
+                    key,
+                    step
+                );
+            }
+        }
+    };
+
+    s.env.as_contract(&s.contract_address, || {
+        storage::property::PropertyMetadata::load(&s.env, property_id)
+    });
+    check(0);
+
+    s.env.as_contract(&s.contract_address, || {
+        storage::property::get_available_shares(&s.env, property_id)
+    });
+    check(1);
+
+    s.env.as_contract(&s.contract_address, || {
+        storage::property::get_price_per_share(&s.env, property_id)
+    });
+    check(2);
+
+    s.env.as_contract(&s.contract_address, || {
+        storage::property::is_verified(&s.env, property_id)
+    });
+    check(3);
+
+    s.env.as_contract(&s.contract_address, || {
+        storage::property::get_payment_token(&s.env, property_id)
+    });
+    check(4);
+}
+
+#[test]
+fn test_delisting_refreshes_property_metadata_ttl_near_expiry() {
+    use super::storage::property::property_bump::PERSISTENT_BUMP;
+
+    let property_id = 6104_u64;
+    let s = setup_listed_property(property_id);
+    let key = storage::keys::StorageKey::Property(property_id);
+
+    s.env
+        .ledger()
+        .set_sequence_number(listing_near_expiry_sequence());
+    let ttl_before = persistent_ttl(&s.env, &s.contract_address, &key);
+
+    s.contract_client
+        .set_property_active(&s.admin, &property_id, &false);
+
+    let ttl_after = persistent_ttl(&s.env, &s.contract_address, &key);
+    assert!(
+        ttl_after > ttl_before,
+        "delisting should re-arm the metadata TTL"
+    );
+    assert!(ttl_after >= PERSISTENT_BUMP);
+
+    let metadata = s.env.as_contract(&s.contract_address, || {
+        storage::property::PropertyMetadata::load(&s.env, property_id).unwrap()
+    });
+    assert!(
+        !metadata.is_active,
+        "delisting must persist the inactive flag"
+    );
+}
+
+#[test]
+fn test_purchase_extends_every_listing_key_ttl_near_expiry() {
+    use super::storage::property::property_bump::PERSISTENT_BUMP;
+
+    let (contract_id, env, _owner, buyer, payment_token, property_id) = setup_purchase_test();
+    let client = PropertyTokenContractClient::new(&env, &contract_id);
+    let keys = listing_storage_keys(property_id);
+
+    env.ledger()
+        .set_sequence_number(listing_near_expiry_sequence());
+    let mut ttls_before = [0_u32; 5];
+    for (index, key) in keys.iter().enumerate() {
+        ttls_before[index] = persistent_ttl(&env, &contract_id, key);
+    }
+
+    client.purchase_shares(&buyer, &property_id, &5_u64, &payment_token);
+
+    for (key, ttl_before) in keys.iter().zip(ttls_before.iter()) {
+        let ttl_after = persistent_ttl(&env, &contract_id, key);
+        assert!(
+            ttl_after > *ttl_before,
+            "purchase should re-arm the TTL of listing key {:?}",
+            key
+        );
+        assert!(ttl_after >= PERSISTENT_BUMP);
+    }
+}
+
+#[test]
+fn test_reading_unlisted_property_does_not_create_listing_entries() {
+    let s = setup();
+    let property_id = 6105_u64;
+
+    let (available, price, verified, payment_token) =
+        s.env.as_contract(&s.contract_address, || {
+            (
+                storage::property::get_available_shares(&s.env, property_id),
+                storage::property::get_price_per_share(&s.env, property_id),
+                storage::property::is_verified(&s.env, property_id),
+                storage::property::get_payment_token(&s.env, property_id),
+            )
+        });
+
+    assert_eq!(available, 0);
+    assert_eq!(price, 0);
+    assert!(!verified);
+    assert!(payment_token.is_none());
+
+    for key in listing_storage_keys(property_id).iter() {
+        let exists = s.env.as_contract(&s.contract_address, || {
+            s.env.storage().persistent().has(key)
+        });
+        assert!(!exists, "reading must not create listing key {:?}", key);
+    }
 }

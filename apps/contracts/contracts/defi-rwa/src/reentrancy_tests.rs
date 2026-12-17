@@ -24,9 +24,8 @@
 //!    totals, balances) are internally consistent.
 
 use super::lending::PriceOracle;
+use super::oracle_types::{Asset, PriceData};
 use super::*;
-
-use sep_40_oracle::{Asset, PriceData};
 use soroban_sdk::{
     contract, contractimpl, testutils::Address as _, token::StellarAssetClient, Address, Env,
     String, Symbol,
@@ -151,6 +150,12 @@ fn setup_reentrancy_env() -> ReentrancyTestEnv<'static> {
             PRECISION,
             env.ledger().timestamp(),
         );
+        ReentrancyMockOracle::set_price(
+            env.clone(),
+            usdc_contract.address().clone(),
+            PRECISION,
+            env.ledger().timestamp(),
+        );
     });
 
     // Fund participants
@@ -230,9 +235,7 @@ fn test_borrow_state_updated_before_interactions() {
 }
 
 /// Simulate a "double borrow" attempt - a second borrow call with the
-/// same borrower/pool overwrites the position but the pool total borrows
-/// should reflect both operations consistently (no double-counting or
-/// state corruption).
+/// same borrower and pool adds to the existing position and pool total.
 #[test]
 fn test_borrow_double_call_does_not_corrupt_state() {
     let t = setup_reentrancy_env();
@@ -251,8 +254,7 @@ fn test_borrow_double_call_does_not_corrupt_state() {
     let total_borrows_after_first = t.client.get_total_borrows(&t.pool_id);
     assert_eq!(total_borrows_after_first, borrow_amount);
 
-    // Second borrow with same params - this overwrites the position
-    // but should not double-count or corrupt pool totals in an unsafe way
+    // A second borrow adds both its debt and collateral to the position.
     t.client.borrow(
         &t.borrower,
         &t.pool_id,
@@ -269,11 +271,17 @@ fn test_borrow_double_call_does_not_corrupt_state() {
         "State corruption: total borrows inconsistent after double borrow"
     );
 
-    // The position should reflect the SECOND borrow (overwrite)
+    // The position should preserve the debt and collateral from both borrows.
     let position = t.client.get_borrow_position(&t.borrower, &t.pool_id);
     assert_eq!(
-        position.principal, borrow_amount,
-        "Position should reflect the latest borrow"
+        position.principal,
+        borrow_amount * 2,
+        "Position should include both borrows"
+    );
+    assert_eq!(
+        position.collateral_amount,
+        collateral_amount * 2,
+        "Position should include collateral from both borrows"
     );
 }
 
@@ -287,7 +295,7 @@ fn test_borrow_rejected_at_checks_no_state_mutation() {
     // Try to borrow with sufficient LTV but insufficient health factor.
     // Collateral: 100 XLM * $1.00 = $100
     // Borrow: 70 USDC (passes collateral_factor: 70 ≤ 100*0.75=75)
-    // Health factor = (100 * 0.8) / 70 ≈ 1.14 < 1.5 ❌
+    // Health factor = (100 * 0.8) / 70 ≈ 1.14 < 1.5 [invalid]
     t.client.borrow(
         &t.borrower,
         &t.pool_id,
@@ -572,9 +580,11 @@ fn test_liquidation_health_factor_deterministic() {
     let debt_value: i128 = 1000;
     let threshold: i128 = 800_000_000_000_000_000; // 80%
 
-    let hf1 = PositionStorage::calculate_health_factor(collateral_value, debt_value, threshold);
+    let hf1 =
+        PositionStorage::calculate_health_factor(collateral_value, debt_value, threshold).unwrap();
     // Call again - must produce identical result (no side effects / reentrancy risk)
-    let hf2 = PositionStorage::calculate_health_factor(collateral_value, debt_value, threshold);
+    let hf2 =
+        PositionStorage::calculate_health_factor(collateral_value, debt_value, threshold).unwrap();
 
     assert_eq!(
         hf1, hf2,

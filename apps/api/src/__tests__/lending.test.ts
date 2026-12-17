@@ -4,7 +4,7 @@ import { lendingRoutes } from '../routes/lending';
 import { errorHandler } from '../middleware/errorHandler';
 import { CreatePoolDto, DepositDto, WithdrawDto, BorrowDto, RepayDto } from '../dto/lending.dto';
 import jwt from 'jsonwebtoken';
-import { VALID_STELLAR_ADDRESS, VALID_UUID } from '@real-estate-defi/shared';
+import { VALID_STELLAR_ADDRESS, VALID_UUID } from '@akkuea/shared';
 const TEST_WALLET = 'GCO5CVUVFNX4KZQMYCALTJ5QSG6USOVLFQ74AQCCX7TGJKBNZ33KC5ZC'; // Unique wallet for lending tests
 
 describe('Lending DTO Validation', () => {
@@ -171,7 +171,9 @@ describe('Lending Routes', () => {
 
   describe('GET /lending/pools/:id', () => {
     it('should return pool when id is provided', async () => {
-      const response = await app.handle(new Request('http://localhost/lending/pools/test-pool-id'));
+      const response = await app.handle(
+        new Request(`http://localhost/lending/pools/${VALID_UUID}`),
+      );
       expect([200, 404, 500]).toContain(response.status);
     });
   });
@@ -298,7 +300,9 @@ describe('Lending Routes', () => {
       );
       expect(response.status).toBe(400);
       const body = await response.json();
-      expect(body.error).toBe('INVALID_ADDRESS');
+      expect(body.error).toBe('VALIDATION_ERROR');
+      expect(body.details.source).toBe('params');
+      expect(body.details.errors.address).toContain('Invalid Stellar address format');
     });
   });
 });
@@ -365,7 +369,6 @@ describe.skipIf(!process.env.DATABASE_URL)('Lending Integration Tests (DB requir
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${testToken}`,
-          'x-test-bypass-ratelimit': 'true',
         },
         body: JSON.stringify({
           name: 'Integration Test Pool',
@@ -402,7 +405,6 @@ describe.skipIf(!process.env.DATABASE_URL)('Lending Integration Tests (DB requir
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${testToken}`,
-          'x-test-bypass-ratelimit': 'true',
         },
         body: JSON.stringify({ amount: '1000' }),
       }),
@@ -430,7 +432,6 @@ describe.skipIf(!process.env.DATABASE_URL)('Lending Integration Tests (DB requir
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${testToken}`,
-          'x-test-bypass-ratelimit': 'true',
         },
         body: JSON.stringify({
           borrowAmount: '300',
@@ -463,7 +464,6 @@ describe.skipIf(!process.env.DATABASE_URL)('Lending Integration Tests (DB requir
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${testToken}`,
-          'x-test-bypass-ratelimit': 'true',
         },
         body: JSON.stringify({ amount: '100' }),
       }),

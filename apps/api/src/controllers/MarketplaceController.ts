@@ -1,5 +1,5 @@
-import type { PropertyInfo } from '@real-estate-defi/shared';
-import { NotFoundError, ValidationError } from '@real-estate-defi/shared';
+import type { PropertyInfo } from '@akkuea/shared';
+import { NotFoundError, ValidationError } from '@akkuea/shared';
 import { logger } from '../services/logger';
 import {
   propertyRepository,
@@ -12,7 +12,7 @@ import { cacheService } from '../services/CacheService';
 import type { PaginatedResponse } from './PropertyController';
 
 const MARKETPLACE_CACHE_TTL = 30;
-const MARKETPLACE_CACHE_PREFIX = 'marketplace:list:';
+export const MARKETPLACE_CACHE_PREFIX = 'marketplace:list:';
 
 /**
  * Maps a PropertyListRow to a PropertyInfo response.

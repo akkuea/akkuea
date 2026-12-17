@@ -39,6 +39,17 @@ pub enum ContractError {
     OracleNotConfigured = 26,
     /// Decimal normalization overflowed or underflowed
     PriceScalingOverflow = 27,
+    /// Oracle price timestamp is too far in the future
+    OraclePriceInFuture = 28,
+    /// Buyer offered a payment token the listing does not accept
+    PaymentTokenMismatch = 29,
+    /// A borrow position cannot mix collateral assets
+    CollateralAssetMismatch = 30,
+    /// The requested reserve withdrawal exceeds withdrawable reserves
+    InsufficientReserves = 31,
+    InvestorNotApproved = 32,
+    /// A liquidation would repay no debt or seize no collateral
+    LiquidationAmountZero = 33,
 }
 
 pub struct AdminControl;

@@ -124,18 +124,12 @@ mock.module("recharts", () => {
     XAxis: () => null,
     YAxis: () => null,
     CartesianGrid: () => null,
-    Tooltip: () => null,
+    Tooltip: ({ content }: { content?: ReactNode }) => (
+      <div data-testid="recharts-tooltip">{content}</div>
+    ),
     Legend: () => null,
   };
 });
-
-// ---------------------------------------------------------------------------
-// Mock next-intl - useTranslations falls back to the key
-// ---------------------------------------------------------------------------
-
-mock.module("next-intl", () => ({
-  useTranslations: () => (key: string) => key,
-}));
 
 // ---------------------------------------------------------------------------
 // Mock the data hook - each test controls what the component receives

@@ -8,22 +8,16 @@
  * signAndSubmitTx.
  */
 
-// @ts-expect-error: jsdom types not fully compatible with bun runtime
-import { JSDOM } from "jsdom";
-
-const dom = new JSDOM("<!doctype html><html><body></body></html>", {
-  url: "http://localhost",
-});
-globalThis.window = dom.window as any;
-globalThis.document = dom.window.document as any;
-globalThis.navigator = dom.window.navigator as any;
-globalThis.HTMLElement = dom.window.HTMLElement as any;
-globalThis.MutationObserver = dom.window.MutationObserver as any;
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+// All land tests share one JSDOM realm (see src/test/setupJsdom.ts).
+// axe-core captures window/document when it is first imported, so renders
+// and axe.run calls must use the same realm or axe rejects the container.
+import { ensureSharedDom } from "@/test/setupJsdom";
 
 import { beforeEach, describe, expect, it, mock, vi } from "bun:test";
 import React from "react";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, waitFor } from "@testing-library/react";
+import axe from "axe-core";
+import { renderWithIntl } from "@/test/renderWithIntl";
 
 mock.module("framer-motion", () => {
   const passthrough = new Proxy(
@@ -71,6 +65,9 @@ vi.mock("@/hooks/useGameWallet", () => ({
 }));
 
 import { ClaimPropertyStep } from "../ClaimPropertyStep";
+import { TxNotConfirmedError } from "@/lib/tx-confirmation";
+
+beforeEach(ensureSharedDom);
 
 beforeEach(() => {
   cleanup();
@@ -86,7 +83,7 @@ beforeEach(() => {
 
 /** Selects the first tile marked claimable ("(i * 7 + 3) % 2 === 0"). */
 function selectFirstClaimableTile(
-  view: ReturnType<typeof render>,
+  view: ReturnType<typeof renderWithIntl>,
 ): HTMLElement {
   const buttons = view.container.querySelectorAll("button[type='button']");
   const enabled = Array.from(buttons).find(
@@ -98,7 +95,7 @@ function selectFirstClaimableTile(
 
 describe("ClaimPropertyStep", () => {
   it("builds a real treasury-transfer XDR for the selected tile and signs it", async () => {
-    const view = render(
+    const view = renderWithIntl(
       <ClaimPropertyStep onComplete={() => {}} onSkip={() => {}} />,
     );
 
@@ -119,7 +116,7 @@ describe("ClaimPropertyStep", () => {
   });
 
   it("does not sign a hardcoded placeholder string", async () => {
-    const view = render(
+    const view = renderWithIntl(
       <ClaimPropertyStep onComplete={() => {}} onSkip={() => {}} />,
     );
 
@@ -135,13 +132,35 @@ describe("ClaimPropertyStep", () => {
     );
   });
 
+  it("stays on the step when the transaction is not confirmed", async () => {
+    mockSignAndSubmitTx.mockRejectedValueOnce(new TxNotConfirmedError("hash"));
+    const onComplete = vi.fn();
+
+    const view = renderWithIntl(
+      <ClaimPropertyStep onComplete={onComplete} onSkip={() => {}} />,
+    );
+
+    fireEvent.click(selectFirstClaimableTile(view));
+    fireEvent.click(view.getByRole("button", { name: /Claim Free Property/i }));
+
+    await waitFor(() => {
+      expect(mockSignAndSubmitTx).toHaveBeenCalled();
+    });
+    await waitFor(() => {
+      expect(
+        view.getByRole("button", { name: /Claim Free Property/i }),
+      ).not.toBeNull();
+    });
+    expect(onComplete).not.toHaveBeenCalled();
+  });
+
   it("does not attempt to claim when no wallet address is connected", () => {
     mockUseGameWallet.mockReturnValue({
       address: null,
       signAndSubmitTx: mockSignAndSubmitTx,
     });
 
-    const view = render(
+    const view = renderWithIntl(
       <ClaimPropertyStep onComplete={() => {}} onSkip={() => {}} />,
     );
 
@@ -150,5 +169,28 @@ describe("ClaimPropertyStep", () => {
 
     expect(mockBuildBuyFromTreasuryXdr).not.toHaveBeenCalled();
     expect(mockSignAndSubmitTx).not.toHaveBeenCalled();
+  });
+
+  it("renders in Spanish", () => {
+    const view = renderWithIntl(
+      <ClaimPropertyStep onComplete={() => {}} onSkip={() => {}} />,
+      { locale: "es" },
+    );
+
+    expect(
+      view.getByRole("button", { name: /Reclamar Propiedad Gratis/i }),
+    ).not.toBeNull();
+  });
+
+  it("has no axe violations", async () => {
+    const view = renderWithIntl(
+      <ClaimPropertyStep onComplete={() => {}} onSkip={() => {}} />,
+    );
+
+    const results = await axe.run(view.container, {
+      runOnly: { type: "tag", values: ["wcag2a", "wcag2aa"] },
+    });
+
+    expect(results.violations).toEqual([]);
   });
 });

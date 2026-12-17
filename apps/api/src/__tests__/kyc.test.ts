@@ -2,7 +2,7 @@ import { describe, expect, it, beforeAll } from 'bun:test';
 import { Elysia } from 'elysia';
 import { kycRoutes } from '../routes/kyc';
 import { errorHandler } from '../middleware/errorHandler';
-import { VALID_UUID } from '@real-estate-defi/shared';
+import { VALID_UUID } from '@akkuea/shared';
 import { userRepository } from '../repositories/UserRepository';
 import jwt from 'jsonwebtoken';
 
@@ -23,6 +23,17 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
   let testUserId = VALID_UUID;
   let testToken = '';
 
+  /**
+   * The upload route is rate-limited per wallet and every router in the process
+   * shares one limiter, so each upload test signs in as its own wallet. That
+   * keeps one test's requests from spending another test's budget (the
+   * rate-limit test below needs a wallet of its own).
+   */
+  function uploadToken(): string {
+    const wallet = `G${crypto.randomUUID().replace(/-/g, '').toUpperCase().padEnd(55, '0')}`;
+    return jwt.sign({ id: testUserId, walletAddress: wallet }, JWT_SECRET);
+  }
+
   beforeAll(async () => {
     if (!skipIfNoDatabase) {
       const user = await userRepository.getOrCreateByWallet(TEST_WALLET);
@@ -33,9 +44,13 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
   describe('GET /kyc/status/:userId', () => {
     it.skipIf(skipIfNoDatabase)('returns 404 for non-existent user (authorized)', async () => {
       const app = createApp();
+      const matchingToken = jwt.sign(
+        { id: NON_EXISTENT_USER_ID, walletAddress: 'GOTHER' },
+        JWT_SECRET,
+      );
       const response = await app.handle(
         new Request(`http://localhost/kyc/status/${NON_EXISTENT_USER_ID}`, {
-          headers: { Authorization: `Bearer ${testToken}` },
+          headers: { Authorization: `Bearer ${matchingToken}` },
         }),
       );
       expect(response.status).toBe(404);
@@ -93,8 +108,7 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'x-test-bypass-ratelimit': 'true',
-            Authorization: `Bearer ${testToken}`,
+            Authorization: `Bearer ${uploadToken()}`,
           },
           body: JSON.stringify({}),
         }),
@@ -112,7 +126,7 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
       const response = await app.handle(
         new Request('http://localhost/kyc/upload', {
           method: 'POST',
-          headers: { 'x-test-bypass-ratelimit': 'true', Authorization: `Bearer ${testToken}` },
+          headers: { Authorization: `Bearer ${uploadToken()}` },
           body: formData,
         }),
       );
@@ -130,7 +144,7 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
       const response = await app.handle(
         new Request('http://localhost/kyc/upload', {
           method: 'POST',
-          headers: { 'x-test-bypass-ratelimit': 'true', Authorization: `Bearer ${testToken}` },
+          headers: { Authorization: `Bearer ${uploadToken()}` },
           body: formData,
         }),
       );
@@ -155,7 +169,7 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
       const response = await app.handle(
         new Request('http://localhost/kyc/upload', {
           method: 'POST',
-          headers: { 'x-test-bypass-ratelimit': 'true', Authorization: `Bearer ${testToken}` },
+          headers: { Authorization: `Bearer ${uploadToken()}` },
           body: formData,
         }),
       );
@@ -178,7 +192,7 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
       const response = await app.handle(
         new Request('http://localhost/kyc/upload', {
           method: 'POST',
-          headers: { 'x-test-bypass-ratelimit': 'true', Authorization: `Bearer ${testToken}` },
+          headers: { Authorization: `Bearer ${uploadToken()}` },
           body: formData,
         }),
       );
@@ -198,7 +212,7 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
       const response = await app.handle(
         new Request('http://localhost/kyc/upload', {
           method: 'POST',
-          headers: { 'x-test-bypass-ratelimit': 'true', Authorization: `Bearer ${testToken}` },
+          headers: { Authorization: `Bearer ${uploadToken()}` },
           body: formData,
         }),
       );
@@ -217,7 +231,7 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
       const response = await app.handle(
         new Request('http://localhost/kyc/upload', {
           method: 'POST',
-          headers: { 'x-test-bypass-ratelimit': 'true', Authorization: `Bearer ${testToken}` },
+          headers: { Authorization: `Bearer ${uploadToken()}` },
           body: formData,
         }),
       );
@@ -277,7 +291,7 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
       const response = await app.handle(
         new Request(`http://localhost/kyc/verify/${NON_EXISTENT_DOC_ID}`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'internal-api-key': INTERNAL_KEY },
+          headers: { 'Content-Type': 'application/json', 'x-internal-api-key': INTERNAL_KEY },
           body: JSON.stringify({ verified: true }),
         }),
       );
@@ -299,7 +313,7 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
       const uploadRes = await app.handle(
         new Request('http://localhost/kyc/upload', {
           method: 'POST',
-          headers: { Authorization: `Bearer ${testToken}` },
+          headers: { Authorization: `Bearer ${uploadToken()}` },
           body: formData,
         }),
       );
@@ -314,7 +328,7 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
       const response = await app.handle(
         new Request(`http://localhost/kyc/verify/${documentId}`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'internal-api-key': INTERNAL_KEY },
+          headers: { 'Content-Type': 'application/json', 'x-internal-api-key': INTERNAL_KEY },
           body: JSON.stringify({ verified: true }),
         }),
       );
@@ -339,7 +353,7 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
       const uploadRes = await app.handle(
         new Request('http://localhost/kyc/upload', {
           method: 'POST',
-          headers: { Authorization: `Bearer ${testToken}` },
+          headers: { Authorization: `Bearer ${uploadToken()}` },
           body: formData,
         }),
       );
@@ -351,7 +365,7 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
       const response = await app.handle(
         new Request(`http://localhost/kyc/verify/${documentId}`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'internal-api-key': INTERNAL_KEY },
+          headers: { 'Content-Type': 'application/json', 'x-internal-api-key': INTERNAL_KEY },
           body: JSON.stringify({ verified: false, notes: 'Document expired' }),
         }),
       );
@@ -396,32 +410,80 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
       expect(lastStatus).toBe(429);
     });
   });
+});
 
-  describe('Verify endpoint auth rules', () => {
-    it.skipIf(skipIfNoDatabase)('returns 401 when called with a user JWT', async () => {
-      const app = createApp();
-      const token = jwt.sign({ id: testUserId, walletAddress: TEST_WALLET }, JWT_SECRET);
-      const response = await app.handle(
-        new Request(`http://localhost/kyc/verify/${NON_EXISTENT_DOC_ID}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ verified: true }),
-        }),
-      );
-      expect(response.status).toBe(401);
-    });
-
-    it.skipIf(skipIfNoDatabase)('accepts internal API key', async () => {
-      const app = createApp();
-      const response = await app.handle(
-        new Request(`http://localhost/kyc/verify/${NON_EXISTENT_DOC_ID}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'internal-api-key': INTERNAL_KEY },
-          body: JSON.stringify({ verified: true }),
-        }),
-      );
-      // With a missing document this should still reach auth then return 404
-      expect([200, 404]).toContain(response.status);
-    });
+describe('KYC Verify Endpoint Auth Rules (Unit Tests)', () => {
+  it('returns 401 when called with no authentication headers at all', async () => {
+    const app = createApp();
+    const response = await app.handle(
+      new Request(`http://localhost/kyc/verify/${NON_EXISTENT_DOC_ID}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ verified: true }),
+      }),
+    );
+    expect(response.status).toBe(401);
   });
+
+  it('returns 401 when called with an invalid internal API key', async () => {
+    const app = createApp();
+    const response = await app.handle(
+      new Request(`http://localhost/kyc/verify/${NON_EXISTENT_DOC_ID}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-internal-api-key': 'invalid-key' },
+        body: JSON.stringify({ verified: true }),
+      }),
+    );
+    expect(response.status).toBe(401);
+  });
+
+  it('returns 401 when called with a user JWT', async () => {
+    const app = createApp();
+    const token = jwt.sign({ id: NON_EXISTENT_USER_ID, walletAddress: TEST_WALLET }, JWT_SECRET);
+    const response = await app.handle(
+      new Request(`http://localhost/kyc/verify/${NON_EXISTENT_DOC_ID}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ verified: true }),
+      }),
+    );
+    expect(response.status).toBe(401);
+  });
+
+  it.skipIf(skipIfNoDatabase)('accepts internal API key', async () => {
+    const app = createApp();
+    const response = await app.handle(
+      new Request(`http://localhost/kyc/verify/${NON_EXISTENT_DOC_ID}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-internal-api-key': INTERNAL_KEY },
+        body: JSON.stringify({ verified: true }),
+      }),
+    );
+    // With a missing document this should still reach auth then return 404
+    expect([200, 404]).toContain(response.status);
+  });
+
+  it.skipIf(skipIfNoDatabase)(
+    'accepts OPERATIONS_BACKEND_CREDENTIAL via x-internal-api-key',
+    async () => {
+      const origCred = process.env.OPERATIONS_BACKEND_CREDENTIAL;
+      process.env.OPERATIONS_BACKEND_CREDENTIAL = 'test-ops-credential-123';
+      try {
+        const app = createApp();
+        const response = await app.handle(
+          new Request(`http://localhost/kyc/verify/${NON_EXISTENT_DOC_ID}`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-internal-api-key': 'test-ops-credential-123',
+            },
+            body: JSON.stringify({ verified: true }),
+          }),
+        );
+        expect([200, 404]).toContain(response.status);
+      } finally {
+        process.env.OPERATIONS_BACKEND_CREDENTIAL = origCred;
+      }
+    },
+  );
 });

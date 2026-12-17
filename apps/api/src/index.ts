@@ -14,11 +14,19 @@ import { notificationRoutes } from './routes/notifications';
 import { internalOperationsRoutes } from './routes/internalOperations';
 import { notificationDlqRoutes } from './routes/notificationDlq';
 import { ledgerRoutes } from './routes/ledger';
+import { whitelistRoutes } from './routes/whitelist';
+import { treasuryRoutes } from './routes/treasury';
 import { errorHandler } from './middleware/errorHandler';
 import { cacheService } from './services/CacheService';
 import { NotificationService } from './services/NotificationService';
 import { createNotificationWorkerFromEnv } from './workers/notificationWorker';
 import { createKycExpiryJobFromEnv } from './workers/kycExpiryJob';
+import { createPilotEscalationJobFromEnv } from './workers/pilotEscalationJob';
+import { createIdempotencyCleanupJobFromEnv } from './workers/idempotencyCleanupJob';
+import { validateApiEnv } from '@akkuea/shared';
+
+// Validate environment variables on startup (fails fast with actionable guide if missing)
+validateApiEnv();
 
 app
   .use(
@@ -43,6 +51,15 @@ app
           { name: 'Internal Operations', description: 'Internal property review and operations' },
           { name: 'Notification DLQ', description: 'Dead letter queue for failed notifications' },
           { name: 'Ledger', description: 'Stellar ledger streaming via SSE' },
+          {
+            name: 'Pilot Whitelist',
+            description: 'Investor self-serve whitelist request and operator review flow (C6-001)',
+          },
+          {
+            name: 'Treasury',
+            description:
+              'Phase 1a treasury track: platform fee deposited into DeFindex and Etherfuse venues',
+          },
         ],
         components: {
           securitySchemes: {
@@ -77,6 +94,8 @@ app
   .use(internalOperationsRoutes)
   .use(notificationDlqRoutes)
   .use(ledgerRoutes)
+  .use(whitelistRoutes)
+  .use(treasuryRoutes)
   .get('/health', async () => {
     const dbHealth = await checkDatabaseHealth();
 
@@ -113,6 +132,14 @@ notificationWorker?.start();
 const kycExpiryJob = createKycExpiryJobFromEnv();
 kycExpiryJob?.start();
 
+// Start the pilot ally reporting-cycle escalation job (opt-out via PILOT_ESCALATION_JOB_ENABLED=false)
+const pilotEscalationJob = createPilotEscalationJobFromEnv();
+pilotEscalationJob?.start();
+
+// Start the idempotency key cleanup job (opt-out via IDEMPOTENCY_CLEANUP_JOB_ENABLED=false)
+const idempotencyCleanupJob = createIdempotencyCleanupJobFromEnv();
+idempotencyCleanupJob?.start();
+
 const shutdown = async (signal: string) => {
   console.log(`\n${signal} received, closing connections...`);
   await Promise.all([
@@ -120,6 +147,8 @@ const shutdown = async (signal: string) => {
     cacheService.disconnect(),
     notificationWorker?.stop() ?? Promise.resolve(),
     kycExpiryJob?.stop() ?? Promise.resolve(),
+    pilotEscalationJob?.stop() ?? Promise.resolve(),
+    idempotencyCleanupJob?.stop() ?? Promise.resolve(),
   ]);
 
   console.log('Connections closed. Exiting...');

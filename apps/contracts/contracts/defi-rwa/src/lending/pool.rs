@@ -1,7 +1,13 @@
 use soroban_sdk::{contracttype, Address, Env, String, Vec};
 
+use crate::access::ContractError;
+
 use super::interest::PRECISION;
 use super::keys::{lending_bump, LendingKey};
+
+/// Default debt, in pool asset base units, below which a liquidation may close
+/// the whole position regardless of the close factor (1 token at 7 decimals).
+pub const DEFAULT_MIN_POSITION_DEBT: i128 = 10_000_000;
 
 /// Lending pool configuration and state
 #[derive(Clone)]
@@ -108,27 +114,72 @@ impl PoolStorage {
         env.storage().persistent().get(&key).unwrap_or(0)
     }
 
-    /// Add to pool reserves
-    pub fn add_reserves(env: &Env, pool_id: &String, amount: i128) {
-        let current = Self::get_reserves(env, pool_id);
+    /// Set pool reserves
+    pub fn set_reserves(env: &Env, pool_id: &String, amount: i128) {
         let key = LendingKey::PoolReserves(pool_id.clone());
-        env.storage().persistent().set(&key, &(current + amount));
+        env.storage().persistent().set(&key, &amount);
+        env.storage().persistent().extend_ttl(
+            &key,
+            lending_bump::PERSISTENT_BUMP,
+            lending_bump::PERSISTENT_BUMP,
+        );
+    }
+
+    /// Add to pool reserves
+    pub fn add_reserves(env: &Env, pool_id: &String, amount: i128) -> Result<(), ContractError> {
+        let current = Self::get_reserves(env, pool_id);
+        let updated = current
+            .checked_add(amount)
+            .ok_or(ContractError::BalanceOverflow)?;
+        Self::set_reserves(env, pool_id, updated);
+        Ok(())
+    }
+
+    /// Get the debt below which a liquidation may close the whole position
+    pub fn get_min_position_debt(env: &Env, pool_id: &String) -> i128 {
+        let key = LendingKey::PoolMinPositionDebt(pool_id.clone());
+        env.storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(DEFAULT_MIN_POSITION_DEBT)
+    }
+
+    /// Set the debt below which a liquidation may close the whole position
+    pub fn set_min_position_debt(env: &Env, pool_id: &String, amount: i128) {
+        let key = LendingKey::PoolMinPositionDebt(pool_id.clone());
+        env.storage().persistent().set(&key, &amount);
+        env.storage().persistent().extend_ttl(
+            &key,
+            lending_bump::PERSISTENT_BUMP,
+            lending_bump::PERSISTENT_BUMP,
+        );
     }
 
     /// Calculate utilization rate
-    pub fn calculate_utilization(total_deposits: i128, total_borrows: i128) -> i128 {
+    pub fn calculate_utilization(
+        total_deposits: i128,
+        total_borrows: i128,
+    ) -> Result<i128, ContractError> {
         if total_deposits == 0 {
-            return 0;
+            return Ok(0);
         }
-        (total_borrows * PRECISION) / total_deposits
+        total_borrows
+            .checked_mul(PRECISION)
+            .and_then(|value| value.checked_div(total_deposits))
+            .ok_or(ContractError::BalanceOverflow)
     }
 
     /// Calculate available liquidity
-    pub fn calculate_available_liquidity(total_deposits: i128, total_borrows: i128) -> i128 {
+    pub fn calculate_available_liquidity(
+        total_deposits: i128,
+        total_borrows: i128,
+    ) -> Result<i128, ContractError> {
         if total_deposits <= total_borrows {
-            return 0;
+            return Ok(0);
         }
-        total_deposits - total_borrows
+        total_deposits
+            .checked_sub(total_borrows)
+            .ok_or(ContractError::BalanceOverflow)
     }
 
     /// Get pool list
@@ -158,5 +209,13 @@ impl PoolStorage {
     pub fn set_paused(env: &Env, pool_id: &String, paused: bool) {
         let key = LendingKey::PoolPaused(pool_id.clone());
         env.storage().instance().set(&key, &paused);
+    }
+
+    /// Fail with the typed `ContractPaused` error if this pool is paused.
+    pub fn require_not_paused(env: &Env, pool_id: &String) -> Result<(), ContractError> {
+        if Self::is_paused(env, pool_id) {
+            return Err(ContractError::ContractPaused);
+        }
+        Ok(())
     }
 }

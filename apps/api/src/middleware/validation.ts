@@ -1,5 +1,6 @@
 import { Elysia } from 'elysia';
-import { z, ZodSchema, ZodError } from 'zod';
+import { z } from 'zod';
+import type { ZodError, ZodType } from 'zod';
 import { logger } from '../services/logger';
 
 /**
@@ -25,11 +26,23 @@ function formatZodErrors(error: ZodError): Record<string, string[]> {
 function createValidationError(
   errors: Record<string, string[]>,
   source: 'body' | 'query' | 'params',
-) {
+): {
+  success: false;
+  error: 'VALIDATION_ERROR';
+  code: 'VALIDATION_ERROR';
+  message: string;
+  statusCode: 400;
+  details: { source: 'body' | 'query' | 'params'; errors: Record<string, string[]> };
+} {
+  // Same envelope `handleError` returns for an ApiError, so a validation
+  // failure looks the same whether the schema rejected the request or a
+  // controller threw: `error` carries the code and `success` is false.
   return {
-    status: 400,
+    success: false,
+    error: 'VALIDATION_ERROR',
     code: 'VALIDATION_ERROR',
     message: `Invalid ${source} parameters`,
+    statusCode: 400,
     details: {
       source,
       errors,
@@ -40,7 +53,7 @@ function createValidationError(
 /**
  * Body validation plugin using Elysia's derive pattern
  */
-export function validateBody<T extends ZodSchema>(schema: T) {
+export function validateBody<T extends ZodType>(schema: T) {
   return new Elysia({ name: 'validate-body' })
     .resolve({ as: 'scoped' }, ({ body }: { body: unknown }) => {
       try {
@@ -61,10 +74,12 @@ export function validateBody<T extends ZodSchema>(schema: T) {
         return {
           validatedBody: null as z.infer<T> | null,
           bodyValidationError: {
-            status: 400,
+            success: false,
+            error: 'INVALID_JSON',
             code: 'INVALID_JSON',
             message: 'Request body must be valid JSON',
-          } as const,
+            statusCode: 400,
+          },
         };
       }
     })
@@ -76,7 +91,7 @@ export function validateBody<T extends ZodSchema>(schema: T) {
       }: {
         bodyValidationError:
           | ReturnType<typeof createValidationError>
-          | { status: number; code: string; message: string }
+          | { success: false; error: string; code: string; message: string; statusCode: number }
           | null;
         set: { status?: number | string };
       }) => {
@@ -91,7 +106,7 @@ export function validateBody<T extends ZodSchema>(schema: T) {
 /**
  * Query validation plugin using Elysia's derive pattern
  */
-export function validateQuery<T extends ZodSchema>(schema: T) {
+export function validateQuery<T extends ZodType>(schema: T) {
   return new Elysia({ name: 'validate-query' })
     .resolve({ as: 'scoped' }, ({ query }: { query: Record<string, string | undefined> }) => {
       const result = schema.safeParse(query);
@@ -128,7 +143,7 @@ export function validateQuery<T extends ZodSchema>(schema: T) {
 /**
  * Path params validation plugin using Elysia's derive pattern
  */
-export function validateParams<T extends ZodSchema>(schema: T) {
+export function validateParams<T extends ZodType>(schema: T) {
   return new Elysia({ name: 'validate-params' })
     .resolve({ as: 'scoped' }, ({ params }: { params: Record<string, string | undefined> }) => {
       const result = schema.safeParse(params);
@@ -163,15 +178,28 @@ export function validateParams<T extends ZodSchema>(schema: T) {
 }
 
 /**
+ * Monotonic counter backing the per-call `seed`. Elysia deduplicates plugins
+ * by `name` + `seed`, so without a unique seed two `validate()` calls in the
+ * same instance collapse into one plugin and the first schema silently wins.
+ * A counter is unique per call, unlike a seed derived from schema key names,
+ * which collides for two different schemas that share the same keys.
+ */
+let validateSeq = 0;
+
+/**
  * Combined validation plugin for body, query, and params
  * Uses Elysia's derive pattern for type-safe validated data access
+ *
+ * Each call is its own plugin, and callers register it inside a group next to
+ * the single route it guards. A scoped hook added with `.use()` at instance
+ * level would otherwise apply to every route registered after it.
  */
 export function validate<
-  TBody extends ZodSchema | undefined = undefined,
-  TQuery extends ZodSchema | undefined = undefined,
-  TParams extends ZodSchema | undefined = undefined,
+  TBody extends ZodType | undefined = undefined,
+  TQuery extends ZodType | undefined = undefined,
+  TParams extends ZodType | undefined = undefined,
 >(options: { body?: TBody; query?: TQuery; params?: TParams }) {
-  return new Elysia({ name: 'validate' })
+  return new Elysia({ name: 'validate', seed: ++validateSeq })
     .resolve(
       { as: 'scoped' },
       ({
@@ -184,17 +212,17 @@ export function validate<
         params: Record<string, string | undefined>;
       }) => {
         const result: {
-          validatedBody: TBody extends ZodSchema ? z.infer<TBody> : undefined;
-          validatedQuery: TQuery extends ZodSchema ? z.infer<TQuery> : undefined;
-          validatedParams: TParams extends ZodSchema ? z.infer<TParams> : undefined;
+          validatedBody: TBody extends ZodType ? z.infer<TBody> : undefined;
+          validatedQuery: TQuery extends ZodType ? z.infer<TQuery> : undefined;
+          validatedParams: TParams extends ZodType ? z.infer<TParams> : undefined;
           validationError:
             | ReturnType<typeof createValidationError>
-            | { status: number; code: string; message: string }
+            | { success: false; error: string; code: string; message: string; statusCode: number }
             | null;
         } = {
-          validatedBody: undefined as TBody extends ZodSchema ? z.infer<TBody> : undefined,
-          validatedQuery: undefined as TQuery extends ZodSchema ? z.infer<TQuery> : undefined,
-          validatedParams: undefined as TParams extends ZodSchema ? z.infer<TParams> : undefined,
+          validatedBody: undefined as TBody extends ZodType ? z.infer<TBody> : undefined,
+          validatedQuery: undefined as TQuery extends ZodType ? z.infer<TQuery> : undefined,
+          validatedParams: undefined as TParams extends ZodType ? z.infer<TParams> : undefined,
           validationError: null,
         };
 
@@ -211,13 +239,17 @@ export function validate<
               return result;
             }
 
-            result.validatedBody = bodyResult.data;
+            result.validatedBody = bodyResult.data as TBody extends ZodType
+              ? z.infer<TBody>
+              : undefined;
           } catch (e) {
             logger.error('Error parsing JSON body', e);
             result.validationError = {
-              status: 400,
+              success: false,
+              error: 'INVALID_JSON',
               code: 'INVALID_JSON',
               message: 'Request body must be valid JSON',
+              statusCode: 400,
             };
             return result;
           }
@@ -235,7 +267,9 @@ export function validate<
             return result;
           }
 
-          result.validatedQuery = queryResult.data;
+          result.validatedQuery = queryResult.data as TQuery extends ZodType
+            ? z.infer<TQuery>
+            : undefined;
         }
 
         // Validate params
@@ -250,7 +284,9 @@ export function validate<
             return result;
           }
 
-          result.validatedParams = paramsResult.data;
+          result.validatedParams = paramsResult.data as TParams extends ZodType
+            ? z.infer<TParams>
+            : undefined;
         }
 
         return result;
@@ -264,7 +300,7 @@ export function validate<
       }: {
         validationError:
           | ReturnType<typeof createValidationError>
-          | { status: number; code: string; message: string }
+          | { success: false; error: string; code: string; message: string; statusCode: number }
           | null;
         set: { status?: number | string };
       }) => {
@@ -277,7 +313,7 @@ export function validate<
 }
 
 export const uuidParamSchema = z.object({
-  id: z.string().uuid('Invalid UUID format'),
+  id: z.uuid('Invalid UUID format'),
 });
 
 export const paginationQuerySchema = z.object({
@@ -291,6 +327,6 @@ export const paginationQuerySchema = z.object({
  * Schema for property shares owner param validation
  */
 export const ownerParamSchema = z.object({
-  id: z.string().uuid('Invalid UUID format'),
+  id: z.uuid('Invalid UUID format'),
   owner: z.string().min(1, 'Owner address is required'),
 });

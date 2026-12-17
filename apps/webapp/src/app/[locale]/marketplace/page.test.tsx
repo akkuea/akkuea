@@ -15,7 +15,8 @@ import {
   render,
   waitFor,
 } from "@testing-library/react";
-import type { PropertyInfo } from "@real-estate-defi/shared";
+import type { PropertyInfo } from "@akkuea/shared";
+import { PROPERTY_IMAGE_PLACEHOLDER } from "@/components/marketplace/marketplace.utils";
 import { propertyApi } from "@/services/api/properties";
 
 type PropertiesResponse = {
@@ -34,15 +35,19 @@ const mockGetAll = mock<() => Promise<PropertiesResponse>>(() =>
     pagination: { page: 1, limit: 100, total: 0, totalPages: 0 },
   }),
 );
-const mockBuyShares = mock(() =>
+const mockPrepareBuyShares = mock(() =>
   Promise.resolve({
-    transactionHash: "b".repeat(64),
-    newBalance: 8,
+    xdr: "AAAA-UNSIGNED-XDR",
+    contractId: "CBFQV2RY5VHVFU3HT2I72FLXWY5YNZC37LWJSOZQCX45B76NBO4YZHM4",
+    sorobanPropertyId: "42",
+    shares: 8,
+    paymentToken: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+    totalAmount: "800.0000000",
   }),
 );
 const connectMock = mock(() => Promise.resolve());
 const originalGetAll = propertyApi.getAll;
-const originalBuyShares = propertyApi.buyShares;
+const originalPrepareBuyShares = propertyApi.prepareBuyShares;
 
 mock.module("next/image", () => ({
   default: ({
@@ -168,7 +173,7 @@ describe("MarketplacePage", () => {
   beforeEach(() => {
     cleanup();
     propertyApi.getAll = mockGetAll;
-    propertyApi.buyShares = mockBuyShares;
+    propertyApi.prepareBuyShares = mockPrepareBuyShares;
     mockGetAll.mockReset();
     mockGetAll.mockImplementation(() =>
       Promise.resolve({
@@ -176,13 +181,13 @@ describe("MarketplacePage", () => {
         pagination: { page: 1, limit: 100, total: 1, totalPages: 1 },
       }),
     );
-    mockBuyShares.mockClear();
+    mockPrepareBuyShares.mockClear();
     connectMock.mockClear();
   });
 
   afterAll(() => {
     propertyApi.getAll = originalGetAll;
-    propertyApi.buyShares = originalBuyShares;
+    propertyApi.prepareBuyShares = originalPrepareBuyShares;
   });
 
   it("renders loading skeletons before showing properties", async () => {
@@ -226,6 +231,20 @@ describe("MarketplacePage", () => {
     fireEvent.click(view.getByRole("button", { name: /Invest Now/i }));
 
     expect(view.queryByText(/Invest in Property/i)).not.toBeNull();
+  });
+
+  it("shows the placeholder image on the card of a property without images", async () => {
+    mockGetAll.mockResolvedValueOnce({
+      data: [{ ...property, images: [] }],
+      pagination: { page: 1, limit: 100, total: 1, totalPages: 1 },
+    });
+
+    const view = render(<MarketplacePage />);
+
+    const image = await view.findByAltText(
+      `${property.name} - ${property.location.city}, ${property.location.country}`,
+    );
+    expect(image.getAttribute("src")).toBe(PROPERTY_IMAGE_PLACEHOLDER);
   });
 
   it("renders an error state with retry when the API request fails", async () => {

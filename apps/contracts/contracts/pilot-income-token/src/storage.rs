@@ -1,0 +1,127 @@
+use soroban_sdk::{contracttype, Address, Env, Vec};
+
+use crate::ttl::extend_persistent;
+use crate::WoundDownRecord;
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DataKey {
+    Admin,
+    Whitelist,
+    Name,
+    Symbol,
+    Decimals,
+    TotalSupply,
+    Balance(Address),
+    Holders,
+    Minted,
+    WoundDown,
+    PendingAdmin,
+    Paused,
+}
+
+pub struct Storage;
+
+impl Storage {
+    pub fn set_admin(env: &Env, admin: &Address) {
+        env.storage().instance().set(&DataKey::Admin, admin);
+    }
+
+    pub fn admin(env: &Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::Admin)
+    }
+
+    pub fn set_whitelist(env: &Env, whitelist: &Address) {
+        env.storage().instance().set(&DataKey::Whitelist, whitelist);
+    }
+
+    pub fn whitelist(env: &Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::Whitelist)
+    }
+
+    pub fn balance(env: &Env, owner: &Address) -> i128 {
+        let key = DataKey::Balance(owner.clone());
+        // `extend_persistent` is a no-op for a missing key, so a holder with no
+        // entry yet is read (as 0) without trying to extend it.
+        extend_persistent(env, &key);
+        env.storage().persistent().get(&key).unwrap_or(0)
+    }
+
+    pub fn set_balance(env: &Env, owner: &Address, amount: i128) {
+        let key = DataKey::Balance(owner.clone());
+        env.storage().persistent().set(&key, &amount);
+        extend_persistent(env, &key);
+    }
+
+    pub fn total_supply(env: &Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::TotalSupply)
+            .unwrap_or(0)
+    }
+
+    pub fn set_total_supply(env: &Env, amount: i128) {
+        env.storage().instance().set(&DataKey::TotalSupply, &amount);
+    }
+
+    pub fn holders(env: &Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Holders)
+            .unwrap_or_else(|| Vec::new(env))
+    }
+
+    pub fn set_holders(env: &Env, holders: &Vec<Address>) {
+        env.storage().instance().set(&DataKey::Holders, holders);
+    }
+
+    pub fn has_minted(env: &Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Minted)
+            .unwrap_or(false)
+    }
+
+    pub fn set_minted(env: &Env) {
+        env.storage().instance().set(&DataKey::Minted, &true);
+    }
+
+    /// The terminal wound-down record, if the pilot has been permanently ended
+    /// via `mark_wound_down`. Absence means the pilot is still active. Stored in
+    /// instance storage: a single contract-wide fact, set once and never
+    /// removed, readable without any cross-contract call.
+    pub fn wound_down_record(env: &Env) -> Option<WoundDownRecord> {
+        env.storage().instance().get(&DataKey::WoundDown)
+    }
+
+    pub fn set_wound_down_record(env: &Env, record: &WoundDownRecord) {
+        env.storage().instance().set(&DataKey::WoundDown, record);
+    }
+
+    /// The address named by the current admin as the next admin, if a
+    /// transfer is in progress. Cleared on accept or cancel.
+    pub fn pending_admin(env: &Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    pub fn set_pending_admin(env: &Env, pending: &Address) {
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, pending);
+    }
+
+    pub fn clear_pending_admin(env: &Env) {
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+    }
+
+    pub fn is_paused(env: &Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    pub fn set_paused(env: &Env, paused: bool) {
+        env.storage().instance().set(&DataKey::Paused, &paused);
+    }
+}

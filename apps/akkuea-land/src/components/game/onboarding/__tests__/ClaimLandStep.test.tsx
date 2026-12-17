@@ -7,22 +7,16 @@
  * "placeholder-faucet-xdr" string straight to a stubbed signAndSubmitTx.
  */
 
-// @ts-expect-error: jsdom types not fully compatible with bun runtime
-import { JSDOM } from "jsdom";
-
-const dom = new JSDOM("<!doctype html><html><body></body></html>", {
-  url: "http://localhost",
-});
-globalThis.window = dom.window as any;
-globalThis.document = dom.window.document as any;
-globalThis.navigator = dom.window.navigator as any;
-globalThis.HTMLElement = dom.window.HTMLElement as any;
-globalThis.MutationObserver = dom.window.MutationObserver as any;
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+// All land tests share one JSDOM realm (see src/test/setupJsdom.ts).
+// axe-core captures window/document when it is first imported, so renders
+// and axe.run calls must use the same realm or axe rejects the container.
+import { ensureSharedDom } from "@/test/setupJsdom";
 
 import { beforeEach, describe, expect, it, mock, vi } from "bun:test";
 import React from "react";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, waitFor } from "@testing-library/react";
+import axe from "axe-core";
+import { renderWithIntl } from "@/test/renderWithIntl";
 
 mock.module("framer-motion", () => {
   const passthrough = new Proxy(
@@ -65,6 +59,9 @@ vi.mock("@/hooks/useGameWallet", () => ({
 }));
 
 import { ClaimLandStep } from "../ClaimLandStep";
+import { TxNotConfirmedError } from "@/lib/tx-confirmation";
+
+beforeEach(ensureSharedDom);
 
 beforeEach(() => {
   cleanup();
@@ -83,7 +80,9 @@ describe("ClaimLandStep", () => {
     const onNext = () => {};
     const onSkip = () => {};
 
-    const view = render(<ClaimLandStep onNext={onNext} onSkip={onSkip} />);
+    const view = renderWithIntl(
+      <ClaimLandStep onNext={onNext} onSkip={onSkip} />,
+    );
 
     fireEvent.click(view.getByRole("button", { name: /Claim 1,000 LAND/i }));
 
@@ -100,7 +99,9 @@ describe("ClaimLandStep", () => {
   });
 
   it("does not call the faucet builder with a hardcoded placeholder string", async () => {
-    const view = render(<ClaimLandStep onNext={() => {}} onSkip={() => {}} />);
+    const view = renderWithIntl(
+      <ClaimLandStep onNext={() => {}} onSkip={() => {}} />,
+    );
 
     fireEvent.click(view.getByRole("button", { name: /Claim 1,000 LAND/i }));
 
@@ -116,7 +117,9 @@ describe("ClaimLandStep", () => {
   it("shows the error state when the transaction fails", async () => {
     mockSignAndSubmitTx.mockRejectedValueOnce(new Error("User rejected"));
 
-    const view = render(<ClaimLandStep onNext={() => {}} onSkip={() => {}} />);
+    const view = renderWithIntl(
+      <ClaimLandStep onNext={() => {}} onSkip={() => {}} />,
+    );
 
     fireEvent.click(view.getByRole("button", { name: /Claim 1,000 LAND/i }));
 
@@ -125,17 +128,61 @@ describe("ClaimLandStep", () => {
     });
   });
 
+  it("stays on the step when the transaction is not confirmed", async () => {
+    mockSignAndSubmitTx.mockRejectedValueOnce(new TxNotConfirmedError("hash"));
+    const onNext = vi.fn();
+
+    const view = renderWithIntl(
+      <ClaimLandStep onNext={onNext} onSkip={() => {}} />,
+    );
+
+    fireEvent.click(view.getByRole("button", { name: /Claim 1,000 LAND/i }));
+
+    await waitFor(() => {
+      expect(view.queryByText("Claim failed. Try again.")).not.toBeNull();
+    });
+    expect(
+      view.queryByText("Transaction successfully recorded on-chain"),
+    ).toBeNull();
+    expect(onNext).not.toHaveBeenCalled();
+  });
+
   it("does not attempt to claim when no wallet address is connected", async () => {
     mockUseGameWallet.mockReturnValue({
       address: null,
       signAndSubmitTx: mockSignAndSubmitTx,
     });
 
-    const view = render(<ClaimLandStep onNext={() => {}} onSkip={() => {}} />);
+    const view = renderWithIntl(
+      <ClaimLandStep onNext={() => {}} onSkip={() => {}} />,
+    );
 
     fireEvent.click(view.getByRole("button", { name: /Claim 1,000 LAND/i }));
 
     expect(mockBuildFaucetClaimXdr).not.toHaveBeenCalled();
     expect(mockSignAndSubmitTx).not.toHaveBeenCalled();
+  });
+
+  it("renders in Spanish", () => {
+    const view = renderWithIntl(
+      <ClaimLandStep onNext={() => {}} onSkip={() => {}} />,
+      { locale: "es" },
+    );
+
+    expect(
+      view.getByRole("button", { name: /Reclamar 1,000 LAND/i }),
+    ).not.toBeNull();
+  });
+
+  it("has no axe violations", async () => {
+    const view = renderWithIntl(
+      <ClaimLandStep onNext={() => {}} onSkip={() => {}} />,
+    );
+
+    const results = await axe.run(view.container, {
+      runOnly: { type: "tag", values: ["wcag2a", "wcag2aa"] },
+    });
+
+    expect(results.violations).toEqual([]);
   });
 });

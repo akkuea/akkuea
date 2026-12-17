@@ -22,7 +22,7 @@ The Akkuea API is built with the [Elysia](https://elysiajs.com) framework runnin
 
 - Type-safe request/response handling
 - Structured error handling with a consistent response shape
-- Built-in CORS for frontend integration
+- CORS restricted to an allowlist of frontend origins (`CORS_ALLOWED_ORIGINS`, see [environment variables](../deployment/environment-variables.md#cors))
 - Rate limiting
 - Health checks for monitoring
 
@@ -65,9 +65,7 @@ Some endpoints (e.g. property creation, tokenization) instead check an `x-user-a
 ```json
 {
   "success": true,
-  "data": {
-    /* Response data */
-  }
+  "data": {/* Response data */}
 }
 ```
 
@@ -105,15 +103,19 @@ Some endpoints (e.g. property creation, tokenization) instead check an `x-user-a
 4. **Blockchain errors** - Stellar/Soroban transaction failures
 5. **Business logic errors** - invalid operations (insufficient shares, already tokenized, etc.)
 
+Only errors the API raises on purpose (its `ApiError` and `AppError` classes, the `@akkuea/shared` error classes, and request validation, parsing, and routing errors) return their own `error` code, `message`, and status. Any other failure, such as a database driver error, is logged in full on the server and returned to the client as a generic `500` with `"error": "INTERNAL_ERROR"` and `"message": "An unexpected error occurred"`, so internal details such as SQL text never reach the caller.
+
 ## Rate Limiting
 
-Both `/auth/challenge` and `/auth/session` are explicitly rate-limited (10 requests / 60 seconds per IP, see [`authentication.md`](authentication.md)). Rate limit headers are included on responses:
+Both `/auth/challenge` and `/auth/session` are explicitly rate-limited (10 requests / 60 seconds per client, see [`authentication.md`](authentication.md)). Rate limit headers are included on responses:
 
 ```
 X-RateLimit-Limit
 X-RateLimit-Remaining
 X-RateLimit-Reset
 ```
+
+A client is identified by the address of the socket it connected from, which no request header can change. `x-forwarded-for` is read only when `TRUSTED_PROXY_HOPS` states how many reverse proxies sit in front of the API, and only the entry those proxies appended is used; see [`../deployment/environment-variables.md`](../deployment/environment-variables.md). `x-real-ip` is never read. Requests that arrive without a socket (in-process calls such as a test handler) have no client to identify and are not counted, rather than being pooled into one shared bucket.
 
 ## Security Features
 

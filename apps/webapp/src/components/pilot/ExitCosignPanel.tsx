@@ -26,7 +26,7 @@ type Step =
   | { name: "confirming" }
   | { name: "preparing" }
   | { name: "prepared"; payloadJson: string; summary: ExitSummary }
-  | { name: "finalizing"; payloadJson: string }
+  | { name: "finalizing"; payloadJson: string; summary: ExitSummary }
   | { name: "done"; hash: string };
 
 /**
@@ -67,12 +67,20 @@ export function ExitCosignPanel({
     }
   }
 
-  async function finalize(payloadJson: string) {
+  async function finalize(candidatePayloadJson: string) {
+    if (step.name !== "prepared") return;
+    const preparedPayloadJson = step.payloadJson;
+    const preparedSummary = step.summary;
     setError(null);
-    setStep({ name: "finalizing", payloadJson });
+    setStep({
+      name: "finalizing",
+      payloadJson: preparedPayloadJson,
+      summary: preparedSummary,
+    });
     try {
       const { hash } = await finalizeAndSubmitExit({
-        payloadJson,
+        payloadJson: candidatePayloadJson,
+        expectedPayloadJson: preparedPayloadJson,
         operatorAddress,
         signTransaction,
       });
@@ -81,8 +89,8 @@ export function ExitCosignPanel({
     } catch (finalizeError) {
       setStep({
         name: "prepared",
-        payloadJson,
-        summary: summarizeExit(payloadJson),
+        payloadJson: preparedPayloadJson,
+        summary: preparedSummary,
       });
       setError(describeError(finalizeError, t("queue.actionFailed")));
     }
@@ -175,8 +183,7 @@ export function ExitCosignPanel({
     );
   }
 
-  const summary =
-    step.name === "prepared" ? step.summary : summarizeExit(step.payloadJson);
+  const summary = step.summary;
   const payloadJson = step.payloadJson;
 
   return (
@@ -254,7 +261,11 @@ export function ExitCosignPanel({
                 size="sm"
                 variant="secondary"
                 className="mt-2"
-                disabled={returnedPayload.trim().length === 0}
+                isLoading={step.name === "finalizing"}
+                disabled={
+                  step.name === "finalizing" ||
+                  returnedPayload.trim().length === 0
+                }
                 onClick={() => void finalize(returnedPayload.trim())}
               >
                 {t("cosign.checkResponseButton")}

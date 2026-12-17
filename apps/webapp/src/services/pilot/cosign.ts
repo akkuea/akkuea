@@ -82,7 +82,8 @@ export class CosignError extends Error {
       | "invalid_evidence_hash"
       | "missing_evidence_link"
       | "missing_reason"
-      | "wrong_contract",
+      | "wrong_contract"
+      | "payload_mismatch",
   ) {
     super(message);
     this.name = "CosignError";
@@ -423,10 +424,18 @@ export function summarizeExecuteDistribution(
  * function would decode and summarize as if it were ours, and an ally could
  * sign an authorization for a contract they never intended to trust.
  */
-function decodeInvocationArgs(
+interface BuiltContractCall {
+  source: string;
+  sequence: string;
+  fee: string;
+  contractId: string;
+  functionName: string;
+  rawArgs: xdr.ScVal[];
+}
+
+function extractBuiltContractCall(
   tx: AssembledTransaction<unknown>,
-  methodName: string,
-): { contractId: string; args: Record<string, unknown> } {
+): BuiltContractCall {
   if (!tx.built) {
     throw new CosignError(
       "This payload has not been simulated and cannot be summarized.",
@@ -434,6 +443,12 @@ function decodeInvocationArgs(
     );
   }
   const built = tx.built as Transaction;
+  if (built.operations.length !== 1) {
+    throw new CosignError(
+      "This payload must contain exactly one contract invocation.",
+      "not_ready_to_finalize",
+    );
+  }
   const operation = built.operations[0] as Operation.InvokeHostFunction;
   if (
     operation.type !== "invokeHostFunction" ||
@@ -448,6 +463,115 @@ function decodeInvocationArgs(
   const contractId = Address.fromScAddress(
     invokeArgs.contractAddress,
   ).toString();
+  return {
+    source: built.source,
+    sequence: built.sequence,
+    fee: built.fee,
+    contractId,
+    functionName: invokeArgs.functionName.toStringStrict(),
+    rawArgs: invokeArgs.args,
+  };
+}
+
+function areInvocationValuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a instanceof Uint8Array && b instanceof Uint8Array) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    return a.every((item, index) => areInvocationValuesEqual(item, b[index]));
+  }
+  if (
+    a !== null &&
+    b !== null &&
+    typeof a === "object" &&
+    typeof b === "object"
+  ) {
+    const keysA = Object.keys(a as Record<string, unknown>);
+    const keysB = Object.keys(b as Record<string, unknown>);
+    if (keysA.length !== keysB.length) return false;
+    return keysA.every(
+      (key) =>
+        Object.prototype.hasOwnProperty.call(b, key) &&
+        areInvocationValuesEqual(
+          (a as Record<string, unknown>)[key],
+          (b as Record<string, unknown>)[key],
+        ),
+    );
+  }
+  return false;
+}
+
+/**
+ * Verifies that the ally's returned transaction matches the exact invocation
+ * and transaction envelope the operator prepared. The ally's step
+ * (`coSignAsAllyGeneric`, via `tx.signAuthEntries`) only signs authorization
+ * entries and never modifies the envelope or invocation arguments, so any
+ * difference in contract id, function name, invocation arguments, source
+ * account, sequence number, or fee is rejected before the operator signs.
+ */
+function assertPayloadMatchesExpected(
+  expectedTx: AssembledTransaction<unknown>,
+  returnedTx: AssembledTransaction<unknown>,
+  methodName: CosignPayloadKind,
+): void {
+  const mismatchError = () =>
+    new CosignError(
+      "The returned payload does not match the request you prepared. Refusing to sign; ask the ally to co-sign the original payload again.",
+      "payload_mismatch",
+    );
+
+  const expectedCall = extractBuiltContractCall(expectedTx);
+  if (
+    !returnedTx.built ||
+    (returnedTx.built as Transaction).operations.length !== 1
+  ) {
+    throw mismatchError();
+  }
+  const returnedCall = extractBuiltContractCall(returnedTx);
+
+  if (
+    expectedCall.source !== returnedCall.source ||
+    expectedCall.sequence !== returnedCall.sequence ||
+    expectedCall.fee !== returnedCall.fee
+  ) {
+    throw mismatchError();
+  }
+
+  if (
+    expectedCall.contractId !== returnedCall.contractId ||
+    expectedCall.functionName !== returnedCall.functionName ||
+    expectedCall.functionName !== methodName ||
+    expectedCall.rawArgs.length !== returnedCall.rawArgs.length
+  ) {
+    throw mismatchError();
+  }
+
+  const expectedDecoded = decodeInvocationArgs(expectedTx, methodName);
+  const returnedDecoded = decodeInvocationArgs(returnedTx, methodName);
+
+  for (const key of Object.keys(expectedDecoded.args)) {
+    if (
+      !areInvocationValuesEqual(
+        expectedDecoded.args[key],
+        returnedDecoded.args[key],
+      )
+    ) {
+      throw mismatchError();
+    }
+  }
+}
+
+function decodeInvocationArgs(
+  tx: AssembledTransaction<unknown>,
+  methodName: string,
+): { contractId: string; args: Record<string, unknown> } {
+  const { contractId, rawArgs } = extractBuiltContractCall(tx);
   const expectedContractId = pilotContractIds().payoutSplit;
   if (contractId !== expectedContractId) {
     throw new CosignError(
@@ -464,7 +588,7 @@ function decodeInvocationArgs(
   const decoded: Record<string, unknown> = {};
   funcSpec.inputs.forEach((input: xdr.ScSpecFunctionInputV0, index: number) => {
     decoded[input.name.toString()] = spec.scValToNative(
-      invokeArgs.args[index],
+      rawArgs[index],
       input.type,
     );
   });
@@ -598,6 +722,8 @@ async function finalizeAndSubmitGeneric<
   TSummary extends CosignableSummary,
 >(args: {
   tx: AssembledTransaction<unknown>;
+  expectedTx: AssembledTransaction<unknown>;
+  methodName: CosignPayloadKind;
   operatorAddress: string;
   decode: (tx: AssembledTransaction<unknown>) => TSummary;
   /** Re-checks preconditions against current on-chain state, called just
@@ -607,6 +733,7 @@ async function finalizeAndSubmitGeneric<
    * against is still current. */
   revalidate: (summary: TSummary) => Promise<void>;
 }): Promise<{ hash: string }> {
+  assertPayloadMatchesExpected(args.expectedTx, args.tx, args.methodName);
   const summary = args.decode(args.tx);
 
   if (summary.operator !== args.operatorAddress) {
@@ -626,7 +753,13 @@ async function finalizeAndSubmitGeneric<
   try {
     await args.tx.sign();
     const sent = await args.tx.send();
-    return { hash: sent.sendTransactionResponse?.hash ?? "" };
+    const hash = sent.sendTransactionResponse?.hash;
+    if (!hash) {
+      throw new Error(
+        "The transaction was signed but the network returned no transaction hash, so it cannot be confirmed as submitted. Check the explorer before trying again.",
+      );
+    }
+    return { hash };
   } catch (error) {
     throw translateAssembledTransactionError(error);
   }
@@ -663,13 +796,19 @@ export async function coSignAsAlly(args: {
  */
 export async function finalizeAndSubmitExecuteDistribution(args: {
   payloadJson: string;
+  expectedPayloadJson: string;
   operatorAddress: string;
   signTransaction: SignXdr;
 }): Promise<{ hash: string }> {
   const payout = payoutClient(args.operatorAddress, args.signTransaction);
+  const expectedTx = payout.fromJSON.execute_distribution(
+    args.expectedPayloadJson,
+  );
   const tx = payout.fromJSON.execute_distribution(args.payloadJson);
   return finalizeAndSubmitGeneric({
     tx,
+    expectedTx,
+    methodName: "execute_distribution",
     operatorAddress: args.operatorAddress,
     decode: decodeExecuteDistributionSummary,
     revalidate: (summary) =>
@@ -816,13 +955,17 @@ export async function coSignRecordEvidenceAsAlly(args: {
 /** The operator's final step for `record_evidence`. */
 export async function finalizeAndSubmitRecordEvidence(args: {
   payloadJson: string;
+  expectedPayloadJson: string;
   operatorAddress: string;
   signTransaction: SignXdr;
 }): Promise<{ hash: string }> {
   const payout = payoutClient(args.operatorAddress, args.signTransaction);
+  const expectedTx = payout.fromJSON.record_evidence(args.expectedPayloadJson);
   const tx = payout.fromJSON.record_evidence(args.payloadJson);
   return finalizeAndSubmitGeneric({
     tx,
+    expectedTx,
+    methodName: "record_evidence",
     operatorAddress: args.operatorAddress,
     decode: decodeRecordEvidenceSummary,
     revalidate: (summary) =>
@@ -921,13 +1064,17 @@ export async function coSignExitAsAlly(args: {
 /** The operator's final step for `exit`. */
 export async function finalizeAndSubmitExit(args: {
   payloadJson: string;
+  expectedPayloadJson: string;
   operatorAddress: string;
   signTransaction: SignXdr;
 }): Promise<{ hash: string }> {
   const payout = payoutClient(args.operatorAddress, args.signTransaction);
+  const expectedTx = payout.fromJSON.exit(args.expectedPayloadJson);
   const tx = payout.fromJSON.exit(args.payloadJson);
   return finalizeAndSubmitGeneric({
     tx,
+    expectedTx,
+    methodName: "exit",
     operatorAddress: args.operatorAddress,
     decode: decodeExitSummary,
     revalidate: () => assertExitStillValid(payout),

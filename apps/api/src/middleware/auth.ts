@@ -1,8 +1,7 @@
 import { Elysia } from 'elysia';
 import { jwt } from '@elysiajs/jwt';
 import { ApiError } from '../errors/ApiError';
-
-const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-default-key-for-dev';
+import { JWT_SECRET } from '../config/jwt';
 
 /**
  * The shape of context properties derived by authPlugin.

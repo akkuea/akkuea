@@ -5,13 +5,13 @@ import { errorHandler } from '../middleware/errorHandler';
 import { VALID_UUID } from '@akkuea/shared';
 import { userRepository } from '../repositories/UserRepository';
 import jwt from 'jsonwebtoken';
+import { TEST_JWT_SECRET as JWT_SECRET } from '../../test/helpers/jwt';
 
 const skipIfNoDatabase = !process.env.DATABASE_URL;
 // Use a unique dummy address for KYC tests to avoid parallel test collisions with webhooks
 const TEST_WALLET = 'GAKYCTESTWALLETXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX';
 const NON_EXISTENT_USER_ID = crypto.randomUUID();
 const NON_EXISTENT_DOC_ID = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
-const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-default-key-for-dev';
 const INTERNAL_KEY = process.env.INTERNAL_API_KEY || 'test-internal-api-key';
 process.env.INTERNAL_API_KEY = INTERNAL_KEY;
 

@@ -5,6 +5,7 @@ import { errorHandler } from '../middleware/errorHandler';
 import { CreatePoolDto, DepositDto, WithdrawDto, BorrowDto, RepayDto } from '../dto/lending.dto';
 import jwt from 'jsonwebtoken';
 import { VALID_STELLAR_ADDRESS, VALID_UUID } from '@akkuea/shared';
+import { TEST_JWT_SECRET } from '../../test/helpers/jwt';
 const TEST_WALLET = 'GCO5CVUVFNX4KZQMYCALTJ5QSG6USOVLFQ74AQCCX7TGJKBNZ33KC5ZC'; // Unique wallet for lending tests
 
 describe('Lending DTO Validation', () => {
@@ -150,7 +151,7 @@ describe('Lending Routes', () => {
       // Mock valid token for validation test
       const validToken = jwt.sign(
         { id: VALID_UUID, walletAddress: VALID_STELLAR_ADDRESS },
-        process.env.JWT_SECRET || 'super-secret-default-key-for-dev',
+        TEST_JWT_SECRET,
       );
 
       const response = await app.handle(
@@ -193,7 +194,7 @@ describe('Lending Routes', () => {
     it('should reject invalid amount', async () => {
       const validToken = jwt.sign(
         { id: VALID_UUID, walletAddress: VALID_STELLAR_ADDRESS },
-        process.env.JWT_SECRET || 'super-secret-default-key-for-dev',
+        TEST_JWT_SECRET,
       );
 
       const response = await app.handle(
@@ -244,7 +245,7 @@ describe('Lending Routes', () => {
     it('should reject invalid body', async () => {
       const validToken = jwt.sign(
         { id: VALID_UUID, walletAddress: VALID_STELLAR_ADDRESS },
-        process.env.JWT_SECRET || 'super-secret-default-key-for-dev',
+        TEST_JWT_SECRET,
       );
       const response = await app.handle(
         new Request(`http://localhost/lending/pools/${VALID_UUID}/borrow`, {
@@ -322,10 +323,7 @@ describe.skipIf(!process.env.DATABASE_URL)('Lending Integration Tests (DB requir
     const user = await userRepository.getOrCreateByWallet(TEST_WALLET);
     testUserId = user.id;
 
-    testToken = jwt.sign(
-      { id: testUserId, walletAddress: VALID_STELLAR_ADDRESS },
-      process.env.JWT_SECRET || 'super-secret-default-key-for-dev',
-    );
+    testToken = jwt.sign({ id: testUserId, walletAddress: VALID_STELLAR_ADDRESS }, TEST_JWT_SECRET);
   });
 
   afterAll(async () => {

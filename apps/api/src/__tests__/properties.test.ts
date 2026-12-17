@@ -3,6 +3,7 @@ import { Elysia } from 'elysia';
 import { propertyRoutes } from '../routes/properties';
 import jwt from 'jsonwebtoken';
 import { VALID_UUID } from '@akkuea/shared';
+import { TEST_JWT_SECRET } from '../../test/helpers/jwt';
 const TEST_WALLET = 'GCVCMAB2RFWXYUOURL7XY3MW6LZUK6FQ5T6E7UFRHH4Y6OL43WER4QYF'; // Unique wallet for property tests
 const NON_EXISTENT_UUID = crypto.randomUUID();
 import { userRepository } from '../repositories/UserRepository';
@@ -21,10 +22,7 @@ describe.skipIf(skipIfNoDatabase)('Property Routes Integration Tests', () => {
     if (!skipIfNoDatabase) {
       await userRepository.getOrCreateByWallet(TEST_WALLET);
     }
-    testToken = jwt.sign(
-      { id: VALID_UUID, walletAddress: TEST_WALLET },
-      process.env.JWT_SECRET || 'super-secret-default-key-for-dev',
-    );
+    testToken = jwt.sign({ id: VALID_UUID, walletAddress: TEST_WALLET }, TEST_JWT_SECRET);
   });
 
   afterAll(() => {

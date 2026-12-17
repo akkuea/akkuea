@@ -64,6 +64,7 @@ cp apps/api/.env.example apps/api/.env
 - `REDIS_URL`: (Optional) Connection string for Redis caching (`redis://localhost:6379`).
 - `STELLAR_NETWORK`: Set to `testnet` or `mainnet`.
 - `LIQUIDATOR_API_KEY` & `INTERNAL_API_KEY`: Secrets for restricted API endpoints.
+- `JWT_SECRET`: Signs API session tokens. Required, at least 32 characters, no default (generate with `openssl rand -hex 32`).
 
 #### Webapp Configuration
 

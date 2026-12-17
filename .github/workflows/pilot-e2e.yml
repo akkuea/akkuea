@@ -63,7 +63,9 @@ jobs:
           bun run db:migrate
 
       - name: Generate per-run internal operations credential
-        run: echo "OPERATIONS_BACKEND_CREDENTIAL=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+        run: |
+          echo "OPERATIONS_BACKEND_CREDENTIAL=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          echo "JWT_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
 
       - name: Start the API in the background
         env:
@@ -71,6 +73,7 @@ jobs:
           PORT: "3001"
           NODE_ENV: development
           WEBHOOK_SECRET: pilot-e2e-webhook-secret
+          JWT_SECRET: ${{ env.JWT_SECRET }}
           LIQUIDATOR_API_KEY: pilot-e2e-liquidator-key
           INTERNAL_API_KEY: pilot-e2e-internal-key
           KYC_UPLOAD_DIR: /tmp/akkuea-kyc-uploads

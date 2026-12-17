@@ -81,6 +81,15 @@ To set up your local development environment:
   openssl rand -hex 32
   ```
 
+#### `JWT_SECRET`
+- **Required**: Yes
+- **Consumer**: `apps/api`
+- **Rules**: At least 32 characters, and not the old public placeholder. The API refuses to start otherwise; there is no default.
+- **Where to get a value for local development**: Generate a random 32-byte hex secret using OpenSSL:
+  ```bash
+  openssl rand -hex 32
+  ```
+
 #### `OPERATIONS_BACKEND_CREDENTIAL`
 - **Required**: Yes
 - **Consumer**: `apps/api`, `apps/webapp`

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { jwt } from '@elysiajs/jwt';
 import { validate, rateLimit } from '../middleware';
 import { AuthController } from '../controllers/AuthController';
+import { JWT_SECRET } from '../config/jwt';
 
 const challengeSchema = z.object({
   stellarAddress: z
@@ -20,8 +21,6 @@ const sessionSchema = z.object({
   // padding) encodes that as exactly 88 characters.
   signature: z.string().min(1).max(88),
 });
-
-const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-default-key-for-dev';
 
 export const authRoutes = new Elysia({ prefix: '/auth' })
   .use(jwt({ name: 'jwt', secret: JWT_SECRET }))

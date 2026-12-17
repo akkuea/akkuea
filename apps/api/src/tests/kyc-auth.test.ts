@@ -4,8 +4,8 @@ import jwt from 'jsonwebtoken';
 import { KYCController } from '../controllers/KYCController';
 import { errorHandler } from '../middleware/errorHandler';
 import { kycRoutes } from '../routes/kyc';
+import { TEST_JWT_SECRET as JWT_SECRET } from '../../test/helpers/jwt';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-default-key-for-dev';
 const USER_A = '00000000-0000-0000-0000-000000000001';
 const USER_B = '00000000-0000-0000-0000-000000000002';
 

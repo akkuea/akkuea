@@ -1,5 +1,6 @@
 import { and, desc, gte, lte, eq, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db';
+import type { DbTransaction } from '../db/types';
 import { auditLog, type AuditLog, type NewAuditLog } from '../db/schema';
 
 export interface AuditLogFilter {
@@ -22,8 +23,9 @@ export interface PaginatedAuditLogs {
 }
 
 export class AuditLogRepository {
-  async create(data: NewAuditLog): Promise<AuditLog> {
-    const results = await db.insert(auditLog).values(data).returning();
+  async create(data: NewAuditLog, tx?: DbTransaction): Promise<AuditLog> {
+    const executor = tx ?? db;
+    const results = await executor.insert(auditLog).values(data).returning();
     return results[0]!;
   }
 

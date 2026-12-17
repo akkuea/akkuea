@@ -4,6 +4,7 @@ import {
   type PaginatedAuditLogs,
 } from '../repositories/AuditLogRepository';
 import { auditLogRepository as defaultRepository } from '../repositories/AuditLogRepository';
+import type { DbTransaction } from '../db/types';
 
 export interface AuditLogActionInput {
   actor: string;
@@ -18,16 +19,19 @@ export interface AuditLogActionInput {
 export class AuditService {
   constructor(private repository: AuditLogRepository = defaultRepository) {}
 
-  async logAction(input: AuditLogActionInput): Promise<void> {
-    await this.repository.create({
-      actor: input.actor,
-      action: input.action,
-      entityType: input.entityType,
-      entityId: input.entityId,
-      beforeValue: input.beforeValue ?? null,
-      afterValue: input.afterValue ?? null,
-      metadata: input.metadata ?? null,
-    });
+  async logAction(input: AuditLogActionInput, tx?: DbTransaction): Promise<void> {
+    await this.repository.create(
+      {
+        actor: input.actor,
+        action: input.action,
+        entityType: input.entityType,
+        entityId: input.entityId,
+        beforeValue: input.beforeValue ?? null,
+        afterValue: input.afterValue ?? null,
+        metadata: input.metadata ?? null,
+      },
+      tx,
+    );
   }
 
   async getAuditLogs(filters: AuditLogFilter): Promise<PaginatedAuditLogs> {

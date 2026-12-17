@@ -140,6 +140,21 @@ pub struct EurcSwapPathStatus {
     pub eurc_token: Address,
 }
 
+/// Current payout configuration, read from the existing address storage keys.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutSplitConfig {
+    pub admin: Address,
+    pub operator: Address,
+    pub ally: Address,
+    pub platform_fee_recipient: Address,
+    pub income_token: Address,
+    pub whitelist: Address,
+    pub usdc_token: Address,
+    pub eurc_token: Address,
+    pub swap_router: Address,
+}
+
 /// Human review lifecycle of a cycle's income evidence.
 ///
 /// The pilot's credibility argument rests on an investor being able to see that
@@ -1235,6 +1250,26 @@ impl PilotPayoutSplit {
         Storage::is_paused(&env)
     }
 
+    /// Read the current configuration without authorization, including while
+    /// paused or after exit. Pending rotations do not change these addresses.
+    pub fn config(env: Env) -> PayoutSplitConfig {
+        let address = |key| {
+            Storage::address(&env, &key)
+                .unwrap_or_else(|| panic_with_error!(&env, PayoutError::NotInitialized))
+        };
+        PayoutSplitConfig {
+            admin: address(DataKey::Admin),
+            operator: address(DataKey::Operator),
+            ally: address(DataKey::Ally),
+            platform_fee_recipient: address(DataKey::PlatformFeeRecipient),
+            income_token: address(DataKey::IncomeToken),
+            whitelist: address(DataKey::Whitelist),
+            usdc_token: address(DataKey::UsdcToken),
+            eurc_token: address(DataKey::EurcToken),
+            swap_router: address(DataKey::SwapRouter),
+        }
+    }
+
     /// Begin transferring admin to a new address.
     ///
     /// Two-step, following the same pattern as `defi-rwa`'s
@@ -2220,6 +2255,77 @@ pub mod tests {
         assert_eq!(status.swap_router, s.router_id);
         assert_eq!(status.usdc_token, s.usdc_id);
         assert_eq!(status.eurc_token, s.eurc_id);
+    }
+
+    #[test]
+    fn config_returns_every_constructor_address_without_auth() {
+        let s = setup();
+        s.env.mock_auths(&[]);
+
+        let config = s.payout.config();
+        assert_eq!(config.admin, s.admin);
+        assert_eq!(config.operator, s.operator);
+        assert_eq!(config.ally, s.ally);
+        assert_eq!(config.platform_fee_recipient, s.fee_recipient);
+        assert_eq!(config.income_token, s.token.address);
+        assert_eq!(config.whitelist, s.whitelist.address);
+        assert_eq!(config.usdc_token, s.usdc_id);
+        assert_eq!(config.eurc_token, s.eurc_id);
+        assert_eq!(config.swap_router, s.router_id);
+        assert!(s.env.auths().is_empty());
+    }
+
+    #[test]
+    fn config_remains_readable_while_paused_and_after_exit() {
+        let s = setup();
+        let initial = s.payout.config();
+        s.payout.pause(&s.admin);
+        s.env.mock_auths(&[]);
+        assert_eq!(s.payout.config(), initial);
+        assert!(s.env.auths().is_empty());
+
+        s.env.mock_all_auths();
+        s.payout.exit(
+            &s.operator,
+            &s.ally,
+            &String::from_str(&s.env, "relationship ended"),
+        );
+        s.env.mock_auths(&[]);
+        assert_eq!(s.payout.config(), initial);
+        assert!(s.env.auths().is_empty());
+    }
+
+    #[test]
+    fn config_changes_only_when_admin_and_role_rotations_are_accepted() {
+        let s = setup();
+        let mut expected = s.payout.config();
+        let admin = Address::generate(&s.env);
+        s.payout.transfer_admin_start(&s.admin, &admin);
+        assert_eq!(s.payout.config(), expected);
+        s.payout.transfer_admin_accept(&admin);
+        expected.admin = admin.clone();
+        assert_eq!(s.payout.config(), expected);
+
+        let operator = Address::generate(&s.env);
+        s.payout.rotate_operator_start(&admin, &operator);
+        assert_eq!(s.payout.config(), expected);
+        s.payout.rotate_operator_accept(&operator);
+        expected.operator = operator;
+        assert_eq!(s.payout.config(), expected);
+
+        let ally = Address::generate(&s.env);
+        s.payout.rotate_ally_start(&admin, &ally);
+        assert_eq!(s.payout.config(), expected);
+        s.payout.rotate_ally_accept(&ally);
+        expected.ally = ally;
+        assert_eq!(s.payout.config(), expected);
+
+        let fee_recipient = Address::generate(&s.env);
+        s.payout.rotate_fee_recipient_start(&admin, &fee_recipient);
+        assert_eq!(s.payout.config(), expected);
+        s.payout.rotate_fee_recipient_accept(&fee_recipient);
+        expected.platform_fee_recipient = fee_recipient;
+        assert_eq!(s.payout.config(), expected);
     }
 
     #[test]

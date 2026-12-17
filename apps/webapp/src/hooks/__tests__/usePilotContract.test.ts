@@ -31,6 +31,8 @@ const fetchPilotHoldings = mock<(address: string) => Promise<PilotHoldings>>();
 const fetchPilotSettlement =
   mock<(address: string) => Promise<PilotSettlementSnapshot>>();
 const fetchPayoutPaused = mock<() => Promise<boolean>>();
+const fetchPayoutConfig =
+  mock<() => ReturnType<typeof RealReads.fetchPayoutConfig>>();
 const fetchPilotState =
   mock<() => Promise<Awaited<ReturnType<typeof RealReads.fetchPilotState>>>>();
 
@@ -40,6 +42,7 @@ mock.module("@/services/pilot/reads", () => ({
   fetchPilotHoldings,
   fetchPilotSettlement,
   fetchPayoutPaused,
+  fetchPayoutConfig,
   fetchPilotState,
 }));
 
@@ -51,11 +54,24 @@ const {
   usePilotCycles,
   usePilotHoldings,
   usePayoutPaused,
+  usePilotAllyAddress,
   usePilotSettlement,
   usePilotState,
 }: typeof import("../usePilotContract") = await import(hookSpecifier);
 
 const INVESTOR = "GINVESTOR";
+const originalAllyAddress = process.env.NEXT_PUBLIC_PILOT_ALLY_ADDRESS;
+const PAYOUT_CONFIG: Awaited<ReturnType<typeof RealReads.fetchPayoutConfig>> = {
+  admin: "GADMIN",
+  operator: "GOPERATOR",
+  ally: "GONCHAINALLY",
+  platform_fee_recipient: "GFEE",
+  income_token: "CINCOME",
+  whitelist: "CWHITELIST",
+  usdc_token: "CUSDC",
+  eurc_token: "CEURC",
+  swap_router: "CROUTER",
+};
 
 const HOLDINGS: PilotHoldings = {
   balance: BigInt(2_500),
@@ -143,6 +159,7 @@ beforeEach(() => {
     fetchPilotHoldings,
     fetchPilotSettlement,
     fetchPayoutPaused,
+    fetchPayoutConfig,
     fetchPilotState,
   ]) {
     fn.mockReset();
@@ -152,6 +169,11 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  if (originalAllyAddress === undefined) {
+    delete process.env.NEXT_PUBLIC_PILOT_ALLY_ADDRESS;
+  } else {
+    process.env.NEXT_PUBLIC_PILOT_ALLY_ADDRESS = originalAllyAddress;
+  }
   globalThis.setInterval = realSetInterval;
   globalThis.clearInterval = realClearInterval;
 });
@@ -484,6 +506,70 @@ describe("usePilotState", () => {
 
     expect(result.current.exitRecord).toBeUndefined();
     expect(result.current.isPaused).toBe(false);
+  });
+});
+
+describe("usePilotAllyAddress", () => {
+  it("waits for config() before considering the environment fallback", () => {
+    process.env.NEXT_PUBLIC_PILOT_ALLY_ADDRESS = "GFALLBACK";
+    fetchPayoutConfig.mockReturnValue(new Promise(() => {}));
+    const { result } = renderHook(() => usePilotAllyAddress());
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.allyAddress).toBeNull();
+    expect(result.current.error).toBeNull();
+  });
+
+  it("uses config().ally in preference to the environment address", async () => {
+    process.env.NEXT_PUBLIC_PILOT_ALLY_ADDRESS = "GFALLBACK";
+    fetchPayoutConfig.mockResolvedValue(PAYOUT_CONFIG);
+    const { result } = renderHook(() => usePilotAllyAddress());
+    await settle();
+    expect(fetchPayoutConfig).toHaveBeenCalledTimes(1);
+    expect(result.current.allyAddress).toBe(PAYOUT_CONFIG.ally);
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.error).toBeNull();
+  });
+
+  it("uses the environment fallback only when the contract read fails", async () => {
+    process.env.NEXT_PUBLIC_PILOT_ALLY_ADDRESS = " GFALLBACK ";
+    fetchPayoutConfig.mockRejectedValue(new Error("RPC unavailable"));
+    const { result } = renderHook(() => usePilotAllyAddress());
+    await settle();
+    expect(result.current.allyAddress).toBe("GFALLBACK");
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.error).toBeNull();
+  });
+
+  it("reports a recoverable error when the read and fallback are unavailable", async () => {
+    delete process.env.NEXT_PUBLIC_PILOT_ALLY_ADDRESS;
+    fetchPayoutConfig.mockRejectedValue(new Error("RPC unavailable"));
+    const { result } = renderHook(() => usePilotAllyAddress());
+    await settle();
+    expect(result.current.allyAddress).toBeNull();
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.error).toContain("config()");
+    expect(result.current.error).not.toContain("no get_ally");
+
+    fetchPayoutConfig.mockResolvedValue(PAYOUT_CONFIG);
+    await act(async () => result.current.refetch());
+    await settle();
+    expect(result.current.allyAddress).toBe(PAYOUT_CONFIG.ally);
+    expect(result.current.error).toBeNull();
+  });
+
+  it("refreshes accepted rotations and withholds a stale signer after a failed poll", async () => {
+    delete process.env.NEXT_PUBLIC_PILOT_ALLY_ADDRESS;
+    fetchPayoutConfig.mockResolvedValue(PAYOUT_CONFIG);
+    const { result } = renderHook(() => usePilotAllyAddress());
+    await settle();
+    fetchPayoutConfig.mockResolvedValue({ ...PAYOUT_CONFIG, ally: "GNEWALLY" });
+    await firePoll();
+    expect(result.current.allyAddress).toBe("GNEWALLY");
+
+    fetchPayoutConfig.mockRejectedValue(new Error("RPC unavailable"));
+    await firePoll();
+    expect(result.current.allyAddress).toBeNull();
+    expect(result.current.error).not.toBeNull();
   });
 });
 

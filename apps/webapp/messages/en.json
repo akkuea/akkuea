@@ -394,7 +394,7 @@
       "checkResponseButton": "Check response",
       "finalizeButton": "Finalize and submit",
       "distributed": "Distribution submitted. Transaction {hash}...",
-      "allyNotConfigured": "The pilot's ally address is not configured (NEXT_PUBLIC_PILOT_ALLY_ADDRESS). Distribution cannot be prepared until it is set.",
+      "allyNotConfigured": "The pilot's ally address is unavailable. Retry to prepare signing actions.",
       "allyPanelTitle": "Co-sign a distribution",
       "allyPanelHint": "Paste the request the operator shared with you: a distribution, a co-signed evidence record, or an exit. You will see exactly what you are authorizing before signing anything.",
       "pasteRequestPlaceholder": "Paste the payload the operator shared with you",

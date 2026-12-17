@@ -1,8 +1,12 @@
 import { describe, test, expect } from "bun:test";
+import { Address, xdr } from "@stellar/stellar-sdk";
+import { Buffer } from "buffer";
 import {
   PilotWhitelistClient,
   PilotIncomeTokenClient,
   PilotPayoutSplitClient,
+  type PilotPayoutSplitClientInterface,
+  type PayoutSplitConfig,
 } from "../src/contracts/pilot";
 import {
   WhitelistError,
@@ -33,6 +37,33 @@ describe("generated pilot clients", () => {
     const client = new PilotPayoutSplitClient(mockConfig);
     expect(client).toBeDefined();
     expect(client.options.contractId).toBe(mockConfig.contractId);
+  });
+
+  test("payout config() exposes a no-argument read and decodes all nine addresses", () => {
+    const client = new PilotPayoutSplitClient(mockConfig);
+    const methods = client as unknown as PilotPayoutSplitClientInterface;
+    expect(typeof methods.config).toBe("function");
+    expect(typeof client.fromJSON.config).toBe("function");
+    expect(client.spec.funcArgsToScVals("config", {})).toEqual([]);
+
+    const address = (seed: number) =>
+      Address.contract(Buffer.alloc(32, seed)).toString();
+    const config: PayoutSplitConfig = {
+      admin: address(1),
+      operator: address(2),
+      ally: address(3),
+      platform_fee_recipient: address(4),
+      income_token: address(5),
+      whitelist: address(6),
+      usdc_token: address(7),
+      eurc_token: address(8),
+      swap_router: address(9),
+    };
+    const type = xdr.ScSpecTypeDef.scSpecTypeUdt(
+      new xdr.ScSpecTypeUdt({ name: Buffer.from("PayoutSplitConfig") }),
+    );
+    const encoded = client.spec.nativeToScVal(config, type);
+    expect(client.spec.funcResToNative("config", encoded)).toEqual(config);
   });
 
   test("WhitelistError contains expected error codes", () => {

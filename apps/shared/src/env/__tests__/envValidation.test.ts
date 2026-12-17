@@ -16,6 +16,8 @@ import {
   isExactOrigin,
   parseCorsAllowedOrigins,
   resolveCorsAllowedOrigins,
+  JWT_SECRET_MIN_LENGTH,
+  JWT_SECRET_PLACEHOLDER,
 } from "../index";
 
 const sampleKeypair = Keypair.random();
@@ -31,6 +33,7 @@ const VALID_API_ENV = {
   NODE_ENV: "development",
   LOG_LEVEL: "info",
   WEBHOOK_SECRET: "0123456789abcdef0123456789abcdef",
+  JWT_SECRET: "0123456789abcdef0123456789abcdef",
   OPERATIONS_BACKEND_CREDENTIAL: "0123456789abcdef0123456789abcdef",
   OPERATIONS_ALLOWED_WALLETS: "*",
   LIQUIDATOR_API_KEY: "0123456789abcdef0123456789abcdef",
@@ -95,6 +98,61 @@ describe("Environment Validation Module", () => {
         expect(error.message).toContain("DATABASE_URL");
         expect(error.message).toContain("docs/ENV_SETUP.md");
       }
+    });
+
+    describe("JWT_SECRET", () => {
+      const withJwtSecret = (value: string | undefined) => {
+        const env: Record<string, string | undefined> = { ...VALID_API_ENV };
+        if (value === undefined) delete env.JWT_SECRET;
+        else env.JWT_SECRET = value;
+        return env;
+      };
+
+      const messageFor = (env: Record<string, string | undefined>): string => {
+        try {
+          validateApiEnv(env);
+        } catch (err) {
+          expect(err).toBeInstanceOf(EnvValidationError);
+          return (err as EnvValidationError).message;
+        }
+        throw new Error("expected validateApiEnv to throw");
+      };
+
+      it("accepts a secret at the minimum length", () => {
+        const secret = "a".repeat(JWT_SECRET_MIN_LENGTH);
+        expect(validateApiEnv(withJwtSecret(secret)).JWT_SECRET).toBe(secret);
+      });
+
+      it("fails with a clear message when JWT_SECRET is missing", () => {
+        const message = messageFor(withJwtSecret(undefined));
+        expect(message).toContain("JWT_SECRET");
+        expect(message).toContain("required");
+      });
+
+      it("fails when JWT_SECRET is empty", () => {
+        expect(messageFor(withJwtSecret(""))).toContain("JWT_SECRET");
+      });
+
+      it("fails when JWT_SECRET is shorter than the minimum", () => {
+        const message = messageFor(
+          withJwtSecret("a".repeat(JWT_SECRET_MIN_LENGTH - 1)),
+        );
+        expect(message).toContain("JWT_SECRET");
+        expect(message).toContain(
+          `at least ${JWT_SECRET_MIN_LENGTH} characters`,
+        );
+      });
+
+      it("fails when JWT_SECRET is the old public placeholder", () => {
+        // The placeholder is exactly 32 characters, so the length check alone
+        // would not catch it.
+        expect(JWT_SECRET_PLACEHOLDER.length).toBeGreaterThanOrEqual(
+          JWT_SECRET_MIN_LENGTH,
+        );
+        const message = messageFor(withJwtSecret(JWT_SECRET_PLACEHOLDER));
+        expect(message).toContain("JWT_SECRET");
+        expect(message).toContain("placeholder");
+      });
     });
 
     it("fails when STELLAR_ADMIN_PUBLIC_KEY is malformed", () => {

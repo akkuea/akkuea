@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { TEST_JWT_SECRET as JWT_SECRET } from '../../test/helpers/jwt';
 /**
  * Manual verification script for the whitelist hardening changes.
  * Exercises POST /pilot/whitelist/request with rate limiting, resubmission,
@@ -37,8 +38,6 @@ const TEST_CLIENT_HEADER = 'x-ratelimit-test-client';
  * itself unless NODE_ENV is "test", so no deployment can reach this path.
  */
 setClientAddressResolverForTesting((context) => context.request.headers.get(TEST_CLIENT_HEADER));
-
-const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-default-key-for-dev';
 
 // Setup a minimal app for testing routes
 import { internalOperationsRoutes } from '../routes/internalOperations';

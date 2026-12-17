@@ -476,6 +476,34 @@ export const pilotUuidSchema = (name: string) =>
     undefined,
   );
 
+/**
+ * Minimum length for `JWT_SECRET`. 32 characters is the floor for an HMAC-SHA256
+ * signing key to carry meaningful entropy when it is generated randomly.
+ */
+export const JWT_SECRET_MIN_LENGTH = 32;
+
+/**
+ * The development fallback that used to be committed in the API source. It is
+ * public, so any deployment that signs sessions with it lets anyone mint a
+ * valid token. It is rejected explicitly, whatever its length.
+ */
+export const JWT_SECRET_PLACEHOLDER = "super-secret-default-key-for-dev";
+
+/**
+ * `JWT_SECRET`: the key that signs and verifies every API session token.
+ * Required; no default exists anywhere.
+ */
+export const jwtSecretSchema = z
+  .string({ error: "JWT_SECRET is required" })
+  .min(1, "JWT_SECRET is required")
+  .refine((value) => value !== JWT_SECRET_PLACEHOLDER, {
+    message:
+      "JWT_SECRET must not be the public placeholder committed in the repository; generate a random value (for example `openssl rand -hex 32`)",
+  })
+  .refine((value) => value.length >= JWT_SECRET_MIN_LENGTH, {
+    message: `JWT_SECRET must be at least ${JWT_SECRET_MIN_LENGTH} characters long; generate one with \`openssl rand -hex 32\``,
+  });
+
 export const apiEnvSchema = z.object({
   DATABASE_URL: z
     .string({ error: "DATABASE_URL is required" })
@@ -493,6 +521,7 @@ export const apiEnvSchema = z.object({
   WEBHOOK_SECRET: z
     .string({ error: "WEBHOOK_SECRET is required" })
     .min(1, "WEBHOOK_SECRET is required"),
+  JWT_SECRET: jwtSecretSchema,
   OPERATIONS_BACKEND_CREDENTIAL: z
     .string({ error: "OPERATIONS_BACKEND_CREDENTIAL is required" })
     .min(1, "OPERATIONS_BACKEND_CREDENTIAL is required"),

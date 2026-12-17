@@ -4,7 +4,7 @@
 
 This document lists every environment variable required to run the Akkuea platform. All variables come directly from the `.env.example` file. Any variable not listed here does not exist in the codebase and should not be referenced.
 
-> **Note on previous documentation:** `docs/api/overview.md` referenced `JWT_SECRET`, `KYC_PROVIDER_API_KEY`, `API_HOST`, and `API_PORT`. None of these exist in `.env.example` or the codebase. Ignore them.
+> **Note on previous documentation:** `docs/api/overview.md` referenced `KYC_PROVIDER_API_KEY`, `API_HOST`, and `API_PORT`. None of these exist in `.env.example` or the codebase. Ignore them. (`JWT_SECRET` does exist and is required; see [Internal Security](#internal-security).)
 
 ---
 
@@ -68,6 +68,7 @@ A configured list is used as-is in every environment; the development defaults a
 | Variable                                   | Example Value                   | Required                          | Description                                                                                                                                                                               |
 | ------------------------------------------ | ------------------------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `WEBHOOK_SECRET`                           | `your_webhook_secret_here`      | Yes                               | Secret used to sign and verify incoming webhook payloads. Must be a random string of at least 32 characters                                                                               |
+| `JWT_SECRET` | `generate-with-openssl-rand-hex-32-at-least-32-chars` | Yes | Key that signs and verifies every API session JWT. There is no default: the API refuses to start if it is unset, shorter than 32 characters, or the old public placeholder (`super-secret-default-key-for-dev`). Anyone who knows it can mint a valid session for any wallet, so use a different random value per environment. Generate with: `openssl rand -hex 32` |
 | `WEBHOOK_TIMESTAMP_TOLERANCE_MS`           | `300000`                        | No (default: `300000`, 5 minutes) | Maximum age or future offset accepted for a signed webhook timestamp. The boundary is inclusive. When a payload includes `timestamp`, it must parse as a date and fall within this window |
 | `OPERATIONS_BACKEND_CREDENTIAL`            | `generate-a-long-random-secret` | Yes                               | Shared secret between the API server and the Next.js operations dashboard proxy. Both sides must have the same value. Generate with: `openssl rand -hex 32`                               |
 | `OPERATIONS_ALLOWED_WALLETS`               | `GXXX...,GYYY...`               | Yes (production)                  | Comma-separated list of Stellar public keys permitted to call admin operations endpoints. Acts as a server-side allowlist                                                                 |

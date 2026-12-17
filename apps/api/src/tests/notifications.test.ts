@@ -4,8 +4,8 @@ import { errorHandler } from '../middleware/errorHandler';
 import { notificationRoutes } from '../routes/notifications';
 import { NotificationService } from '../services/NotificationService';
 import jwt from 'jsonwebtoken';
+import { TEST_JWT_SECRET as JWT_SECRET } from '../../test/helpers/jwt';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-default-key-for-dev';
 const TEST_USER_ID = '00000000-0000-0000-0000-000000000001';
 const TEST_WALLET = 'GCVCMAB2RFWXYUOURL7XY3MW6LZUK6FQ5T6E7UFRHH4Y6OL43WER4QYF';
 

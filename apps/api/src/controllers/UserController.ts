@@ -41,35 +41,6 @@ export class UserController {
   }
 
   /**
-   * Create new user
-   */
-  static async create(ctx: { body: unknown }): Promise<Response> {
-    const validationResult = CreateUserDto.safeParse(ctx.body);
-
-    if (!validationResult.success) {
-      throw new ApiError(400, 'VALIDATION_ERROR', 'Invalid user data', {
-        errors: validationResult.error.format(),
-      });
-    }
-
-    const { walletAddress, email, displayName } = validationResult.data;
-
-    // Check for existing wallet
-    const exists = await userRepository.walletExists(walletAddress);
-    if (exists) {
-      throw new ApiError(409, 'WALLET_EXISTS', 'User with this wallet address already exists');
-    }
-
-    const user = await userRepository.createUser({
-      walletAddress,
-      email,
-      displayName,
-    });
-
-    return this.jsonResponse(user, 201);
-  }
-
-  /**
    * Get current user profile (authenticated)
    */
   static async getProfile(ctx: AuthContext): Promise<Response> {

@@ -6,15 +6,6 @@ import {
 } from '@akkuea/shared';
 
 /**
- * Create user request schema
- */
-export const CreateUserDto = z.object({
-  walletAddress: stellarAddressSchema,
-  email: z.email().optional(),
-  displayName: z.string().min(2).max(50).optional(),
-});
-
-/**
  * Update user request schema
  */
 export const UpdateUserDto = z.object({

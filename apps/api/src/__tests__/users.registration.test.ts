@@ -21,16 +21,4 @@ describe('user registration routes', () => {
 
     expect(response.status).toBe(404);
   });
-
-  it('does not allow unauthenticated account creation through POST /users/auth', async () => {
-    const response = await app.handle(
-      new Request('http://localhost/users/auth', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body,
-      }),
-    );
-
-    expect(response.status).toBe(404);
-  });
 });

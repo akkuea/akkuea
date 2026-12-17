@@ -12,24 +12,48 @@ import {
   LayoutDashboard,
   Store,
   Landmark,
+  Rocket,
+  UserCheck,
 } from "lucide-react";
 import { useTheme } from "@/context/ThemeContext";
 import { cn } from "@/lib/utils";
 import { BrandLogo } from "@/components/layout/BrandLogo";
 import { WalletStatusWidget } from "@/components/layout/WalletStatusWidget";
 import { LanguageSelector } from "@/components/layout/LanguageSelector";
+import { useGameWallet } from "@/components/auth/hooks";
+
+function resolveAllyAddress(): string | null {
+  try {
+    const addr = process.env.NEXT_PUBLIC_PILOT_ALLY_ADDRESS?.trim();
+    return addr || null;
+  } catch {
+    return null;
+  }
+}
 
 export function Navbar() {
   const pathname = usePathname();
   useTheme();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const t = useTranslations("Navbar");
+  const { wallet, isConnected } = useGameWallet();
+
+  const allyAddress = resolveAllyAddress();
+  const isAlly =
+    isConnected &&
+    allyAddress !== null &&
+    wallet.address.toLowerCase() === allyAddress.toLowerCase();
 
   const navigation = [
     { name: t("dashboard"), href: "/dashboard", icon: LayoutDashboard },
     { name: t("marketplace"), href: "/marketplace", icon: Store },
     { name: t("tokenize"), href: "/tokenize", icon: Building2 },
     { name: t("lending"), href: "/lending", icon: Landmark },
+    { name: t("pilotInvestor"), href: "/pilot/investor", icon: Rocket },
+    { name: t("pilotOnboarding"), href: "/pilot/onboarding", icon: Rocket },
+    ...(isAlly
+      ? [{ name: t("pilotAlly"), href: "/pilot/ally", icon: UserCheck }]
+      : []),
   ];
 
   return (

@@ -1,6 +1,6 @@
 "use client";
 
-import Link from "next/link";
+import { Link } from "@/i18n/routing";
 import { motion } from "framer-motion";
 import {
   Github,
@@ -9,33 +9,8 @@ import {
   Mail,
   ArrowUpRight,
 } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { BrandLogo } from "@/components/layout/BrandLogo";
-
-const footerLinks = {
-  product: [
-    { name: "Marketplace", href: "/marketplace" },
-    { name: "Tokenize", href: "/tokenize" },
-    { name: "Lending", href: "/lending" },
-    { name: "Dashboard", href: "/dashboard" },
-  ],
-  resources: [
-    { name: "Documentation", href: "#" },
-    { name: "API Reference", href: "#" },
-    { name: "Whitepaper", href: "#" },
-    { name: "Blog", href: "#" },
-  ],
-  company: [
-    { name: "About", href: "#" },
-    { name: "Careers", href: "#" },
-    { name: "Press", href: "#" },
-    { name: "Contact", href: "#" },
-  ],
-  legal: [
-    { name: "Privacy", href: "#" },
-    { name: "Terms", href: "#" },
-    { name: "Cookies", href: "#" },
-  ],
-};
 
 const socialLinks = [
   { name: "Twitter", icon: Twitter, href: "#" },
@@ -65,6 +40,44 @@ const itemVariants = {
 };
 
 export function Footer() {
+  const t = useTranslations("Footer");
+
+  const footerLinks = {
+    product: [
+      { name: t("product.marketplace"), href: "/marketplace" },
+      { name: t("product.tokenize"), href: "/tokenize" },
+      { name: t("product.lending"), href: "/lending" },
+      { name: t("product.dashboard"), href: "/dashboard" },
+    ],
+    resources: [
+      { name: t("resources.documentation"), href: "#" },
+      { name: t("resources.apiReference"), href: "#" },
+      { name: t("resources.whitepaper"), href: "#" },
+      { name: t("resources.blog"), href: "#" },
+    ],
+    company: [
+      { name: t("company.about"), href: "#" },
+      { name: t("company.careers"), href: "#" },
+      { name: t("company.press"), href: "#" },
+      { name: t("company.contact"), href: "#" },
+    ],
+    legal: [
+      { name: t("legal.privacy"), href: "#" },
+      { name: t("legal.terms"), href: "#" },
+      { name: t("legal.cookies"), href: "#" },
+    ],
+    pilotOperations: [
+      {
+        name: t("pilotOperations.whitelistReview"),
+        href: "/pilot/review/whitelist",
+      },
+      {
+        name: t("pilotOperations.evidenceReview"),
+        href: "/pilot/review/evidence",
+      },
+    ],
+  };
+
   return (
     <footer className="bg-black border-t border-[#262626]">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 lg:py-16">
@@ -79,8 +92,8 @@ export function Footer() {
           <motion.div variants={itemVariants} className="col-span-2">
             <BrandLogo className="mb-4" />
             <p className="text-xs text-neutral-500 mb-6 max-w-xs leading-relaxed">
-              Democratizing real estate investment through blockchain
-              technology. Fractional ownership for everyone.
+              Democratizing real estate investment through blockchain technology.
+              Fractional ownership for everyone.
             </p>
             <div className="flex items-center gap-2">
               {socialLinks.map((social) => (
@@ -96,10 +109,10 @@ export function Footer() {
             </div>
           </motion.div>
 
-          {/* Links */}
+          {/* Product */}
           <motion.div variants={itemVariants}>
             <h3 className="text-[10px] font-mono text-neutral-600 uppercase tracking-wider mb-4">
-              Product
+              {t("product.heading")}
             </h3>
             <ul className="space-y-2.5">
               {footerLinks.product.map((link) => (
@@ -116,9 +129,10 @@ export function Footer() {
             </ul>
           </motion.div>
 
+          {/* Resources */}
           <motion.div variants={itemVariants}>
             <h3 className="text-[10px] font-mono text-neutral-600 uppercase tracking-wider mb-4">
-              Resources
+              {t("resources.heading")}
             </h3>
             <ul className="space-y-2.5">
               {footerLinks.resources.map((link) => (
@@ -135,9 +149,10 @@ export function Footer() {
             </ul>
           </motion.div>
 
+          {/* Company */}
           <motion.div variants={itemVariants}>
             <h3 className="text-[10px] font-mono text-neutral-600 uppercase tracking-wider mb-4">
-              Company
+              {t("company.heading")}
             </h3>
             <ul className="space-y-2.5">
               {footerLinks.company.map((link) => (
@@ -154,12 +169,33 @@ export function Footer() {
             </ul>
           </motion.div>
 
+          {/* Legal */}
           <motion.div variants={itemVariants}>
             <h3 className="text-[10px] font-mono text-neutral-600 uppercase tracking-wider mb-4">
-              Legal
+              {t("legal.heading")}
             </h3>
             <ul className="space-y-2.5">
               {footerLinks.legal.map((link) => (
+                <li key={link.name}>
+                  <Link
+                    href={link.href}
+                    className="group flex items-center gap-1 text-xs text-neutral-400 hover:text-white transition-colors cursor-pointer"
+                  >
+                    {link.name}
+                    <ArrowUpRight className="w-3 h-3 opacity-0 group-hover:opacity-100 transition-opacity" />
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </motion.div>
+
+          {/* Pilot operations */}
+          <motion.div variants={itemVariants}>
+            <h3 className="text-[10px] font-mono text-neutral-600 uppercase tracking-wider mb-4">
+              {t("pilotOperations.heading")}
+            </h3>
+            <ul className="space-y-2.5">
+              {footerLinks.pilotOperations.map((link) => (
                 <li key={link.name}>
                   <Link
                     href={link.href}

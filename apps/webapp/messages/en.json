@@ -162,7 +162,44 @@
     "tokenize": "Tokenize",
     "lending": "Lending",
     "map": "Map",
-    "connect": "Connect"
+    "connect": "Connect",
+    "pilotInvestor": "Pilot",
+    "pilotOnboarding": "Join Pilot",
+    "pilotAlly": "Ally"
+  },
+  "Footer": {
+    "product": {
+      "heading": "Product",
+      "marketplace": "Marketplace",
+      "tokenize": "Tokenize",
+      "lending": "Lending",
+      "dashboard": "Dashboard"
+    },
+    "resources": {
+      "heading": "Resources",
+      "documentation": "Documentation",
+      "apiReference": "API Reference",
+      "whitepaper": "Whitepaper",
+      "blog": "Blog"
+    },
+    "company": {
+      "heading": "Company",
+      "about": "About",
+      "careers": "Careers",
+      "press": "Press",
+      "contact": "Contact"
+    },
+    "legal": {
+      "heading": "Legal",
+      "privacy": "Privacy",
+      "terms": "Terms",
+      "cookies": "Cookies"
+    },
+    "pilotOperations": {
+      "heading": "Pilot operations",
+      "whitelistReview": "Whitelist review",
+      "evidenceReview": "Evidence review"
+    }
   },
   "Treasury": {
     "title": "Treasury",

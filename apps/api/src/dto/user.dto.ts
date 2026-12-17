@@ -1,9 +1,5 @@
 import { z } from 'zod';
-import {
-  kycStatusSchema,
-  kycTierSchema,
-  isoDateSchema,
-} from '@akkuea/shared';
+import { kycStatusSchema, kycTierSchema, isoDateSchema } from '@akkuea/shared';
 
 /**
  * Update user request schema

@@ -12,6 +12,7 @@ import {
   type NewBorrowPosition,
 } from '../db/schema';
 import type { DbTransaction } from '../db/types';
+import { ApiError } from '../errors/ApiError';
 import { BaseRepository } from './BaseRepository';
 
 export interface LendingPoolFilter {
@@ -106,6 +107,13 @@ export class LendingRepository extends BaseRepository<
           amount,
           shares,
         } satisfies NewDepositPosition)
+        .onConflictDoUpdate({
+          target: [depositPositions.poolId, depositPositions.depositorId],
+          set: {
+            amount: sql`${depositPositions.amount}::numeric + ${amount}::numeric`,
+            shares: sql`${depositPositions.shares}::numeric + ${shares}::numeric`,
+          },
+        })
         .returning();
 
       const position = results[0]!;
@@ -123,40 +131,78 @@ export class LendingRepository extends BaseRepository<
     });
   }
 
+  /**
+   * Withdraws `amount` from the user's single deposit position in `poolId`.
+   * Locks both the deposit position row and the pool row (`FOR UPDATE`),
+   * validates position balance and pool liquidity in exact SQL `numeric`
+   * arithmetic, and updates the position and pool totals by the exact same
+   * amount. Withdrawing the exact balance leaves the position row at
+   * `0.0000000` so concurrent full-balance withdrawals serialize on the row
+   * lock and deterministically return 400 `INSUFFICIENT_BALANCE`.
+   */
   async withdraw(
     poolId: string,
     depositorId: string,
     amount: string,
   ): Promise<DepositPosition | undefined> {
     return await db.transaction(async (tx: DbTransaction) => {
-      const [existing] = await tx
-        .select()
+      const positionRows = await tx
+        .select({
+          position: depositPositions,
+          insufficientBalance: sql<boolean>`${depositPositions.amount}::numeric < ${amount}::numeric`,
+        })
         .from(depositPositions)
         .where(
           and(eq(depositPositions.poolId, poolId), eq(depositPositions.depositorId, depositorId)),
         )
+        .for('update')
         .limit(1);
 
-      if (!existing) return undefined;
+      const row = positionRows[0];
+      if (!row) return undefined;
 
-      const newAmount = parseFloat(existing.amount) - parseFloat(amount);
-      const newShares = parseFloat(existing.shares) - parseFloat(amount);
+      if (row.insufficientBalance) {
+        throw new ApiError(
+          400,
+          'INSUFFICIENT_BALANCE',
+          'Withdrawal amount exceeds deposited balance',
+        );
+      }
+
+      const poolRows = await tx
+        .select({
+          id: lendingPools.id,
+          insufficientLiquidity: sql<boolean>`${lendingPools.availableLiquidity}::numeric < ${amount}::numeric`,
+        })
+        .from(lendingPools)
+        .where(eq(lendingPools.id, poolId))
+        .for('update')
+        .limit(1);
+
+      const poolRow = poolRows[0];
+      if (!poolRow) {
+        throw new ApiError(404, 'NOT_FOUND', `Active pool with id ${poolId} not found`);
+      }
+
+      if (poolRow.insufficientLiquidity) {
+        throw new ApiError(400, 'INSUFFICIENT_LIQUIDITY', 'Insufficient liquidity in pool');
+      }
 
       const [updated] = await tx
         .update(depositPositions)
         .set({
-          amount: Math.max(0, newAmount).toFixed(7),
-          shares: Math.max(0, newShares).toFixed(7),
+          amount: sql`${depositPositions.amount}::numeric - ${amount}::numeric`,
+          shares: sql`GREATEST(${depositPositions.shares}::numeric - ${amount}::numeric, 0)`,
         })
-        .where(eq(depositPositions.id, existing.id))
+        .where(eq(depositPositions.id, row.position.id))
         .returning();
 
       await tx
         .update(lendingPools)
         .set({
-          totalDeposits: sql`GREATEST(${lendingPools.totalDeposits}::numeric - ${amount}::numeric, 0)`,
-          availableLiquidity: sql`GREATEST(${lendingPools.availableLiquidity}::numeric - ${amount}::numeric, 0)`,
-          utilizationRate: sql`CASE WHEN GREATEST(${lendingPools.totalDeposits}::numeric - ${amount}::numeric, 0) = 0 THEN 0 ELSE (${lendingPools.totalBorrows}::numeric / GREATEST(${lendingPools.totalDeposits}::numeric - ${amount}::numeric, 0)) * 100 END`,
+          totalDeposits: sql`${lendingPools.totalDeposits}::numeric - ${amount}::numeric`,
+          availableLiquidity: sql`${lendingPools.availableLiquidity}::numeric - ${amount}::numeric`,
+          utilizationRate: sql`CASE WHEN (${lendingPools.totalDeposits}::numeric - ${amount}::numeric) = 0 THEN 0 ELSE (${lendingPools.totalBorrows}::numeric / (${lendingPools.totalDeposits}::numeric - ${amount}::numeric)) * 100 END`,
         })
         .where(eq(lendingPools.id, poolId));
 

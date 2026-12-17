@@ -130,4 +130,17 @@ describe("transactionQueryParamsSchema", () => {
       expect(result.data.limit).toBe(20);
     }
   });
+
+  it("coerces limit arriving as a query-string value", () => {
+    const result = transactionQueryParamsSchema.safeParse({ limit: "20" });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.data.limit).toBe(20);
+    }
+  });
+
+  it("rejects a limit above the maximum", () => {
+    const result = transactionQueryParamsSchema.safeParse({ limit: "101" });
+    expect(result.success).toBe(false);
+  });
 });

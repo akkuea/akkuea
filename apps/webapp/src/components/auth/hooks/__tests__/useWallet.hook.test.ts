@@ -16,6 +16,7 @@ import type {
 } from "@/services/wallet";
 import { Keypair } from "@stellar/stellar-sdk";
 import { propertyApi } from "@/services/api/properties";
+import { lendingApi } from "@/services/api/lending";
 import {
   AUTH_TOKEN_ADDRESS_KEY,
   AUTH_TOKEN_KEY,
@@ -767,6 +768,188 @@ describe("useWallet - API sign-in flow", () => {
         "Bearer jwt-token-1",
         "Bearer jwt-token-2",
       ]);
+    } finally {
+      getSpy.mockRestore();
+    }
+  });
+
+  it("does not prompt sign-in on public GET requests after a 401", async () => {
+    const address = Keypair.random().publicKey();
+    let signCalls = 0;
+    const provider = makeMessageSigningProvider(address, {
+      signMessage: async () => {
+        signCalls += 1;
+        return `sep53-sig-${signCalls}`;
+      },
+    });
+
+    const getSpy = spyOn(walletRegistry, "get").mockImplementation(
+      (id: string) => (id === provider.id ? provider : undefined),
+    );
+
+    globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/auth/challenge")) {
+        return new Response(
+          JSON.stringify({
+            nonce: "nonce-1",
+            message: "Akkuea sign-in: nonce-1",
+            expiresAt: Date.now() + 300_000,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/auth/session")) {
+        return new Response(
+          JSON.stringify({
+            token: "jwt-token-1",
+            user: { id: "user-1", walletAddress: address, displayName: null },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/buy-shares/prepare")) {
+        return new Response(JSON.stringify({ error: "UNAUTHORIZED" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/properties")) {
+        return new Response(
+          JSON.stringify({
+            data: [],
+            pagination: { page: 1, limit: 10, total: 0, totalPages: 0 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/lending/pools")) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    try {
+      const { result } = renderHook(() => useWallet());
+      await act(async () => {
+        await result.current.connectWith(provider.id);
+      });
+      expect(signCalls).toBe(1);
+
+      // Trigger a 401 on a protected request.
+      await act(async () => {
+        await expect(
+          propertyApi.prepareBuyShares("prop-1", address, 1),
+        ).rejects.toThrow();
+      });
+
+      expect(localStorage.getItem(AUTH_TOKEN_KEY)).toBeNull();
+      expect(useAuthenticationStore.getState().apiAuthStatus).toBe(
+        "sign_in_required",
+      );
+
+      // Public reads must succeed without prompting the wallet.
+      const properties = await propertyApi.getAll();
+      const pools = await lendingApi.getPools();
+
+      expect(properties.data).toEqual([]);
+      expect(pools).toEqual([]);
+      expect(signCalls).toBe(1);
+    } finally {
+      getSpy.mockRestore();
+    }
+  });
+
+  it("does not re-prompt on public requests after the user rejects a re-auth prompt", async () => {
+    const address = Keypair.random().publicKey();
+    let signCalls = 0;
+    const provider = makeMessageSigningProvider(address, {
+      signMessage: async () => {
+        signCalls += 1;
+        if (signCalls === 1) return "sep53-sig-initial";
+        throw new Error("User rejected the request");
+      },
+    });
+
+    const getSpy = spyOn(walletRegistry, "get").mockImplementation(
+      (id: string) => (id === provider.id ? provider : undefined),
+    );
+
+    globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/auth/challenge")) {
+        return new Response(
+          JSON.stringify({
+            nonce: `nonce-${signCalls + 1}`,
+            message: `Akkuea sign-in: nonce-${signCalls + 1}`,
+            expiresAt: Date.now() + 300_000,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/auth/session")) {
+        return new Response(
+          JSON.stringify({
+            token: "jwt-token-initial",
+            user: { id: "user-1", walletAddress: address, displayName: null },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/buy-shares/prepare")) {
+        return new Response(JSON.stringify({ error: "UNAUTHORIZED" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/properties")) {
+        return new Response(
+          JSON.stringify({
+            data: [],
+            pagination: { page: 1, limit: 10, total: 0, totalPages: 0 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    try {
+      const { result } = renderHook(() => useWallet());
+      await act(async () => {
+        await result.current.connectWith(provider.id);
+      });
+      expect(signCalls).toBe(1);
+
+      // 401 clears the token and arms re-auth for protected calls.
+      await act(async () => {
+        await expect(
+          propertyApi.prepareBuyShares("prop-1", address, 1),
+        ).rejects.toThrow();
+      });
+
+      // Next protected call prompts sign-in; user declines.
+      await act(async () => {
+        await expect(
+          propertyApi.prepareBuyShares("prop-1", address, 1),
+        ).rejects.toThrow("Sign-in is required to continue.");
+      });
+      expect(signCalls).toBe(2);
+      expect(useAuthenticationStore.getState().isConnected).toBe(true);
+      expect(useAuthenticationStore.getState().apiAuthStatus).toBe(
+        "sign_in_required",
+      );
+
+      // Following public GET must not prompt again and must resolve cleanly.
+      const properties = await propertyApi.getAll();
+      expect(properties.data).toEqual([]);
+      expect(signCalls).toBe(2);
+      expect(useAuthenticationStore.getState().apiAuthStatus).toBe(
+        "sign_in_required",
+      );
     } finally {
       getSpy.mockRestore();
     }

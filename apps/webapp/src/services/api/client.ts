@@ -18,7 +18,7 @@ interface ApiClientConfig {
   baseUrl: string;
   defaultHeaders?: Record<string, string>;
   getAuthToken?: () => string | null;
-  beforeRequest?: (path: string) => Promise<void>;
+  beforeRequest?: (path: string, config: RequestConfig) => Promise<void>;
   onUnauthorized?: () => void;
 }
 
@@ -148,7 +148,7 @@ export function createApiClient(config: ApiClientConfig) {
     } = config;
 
     if (beforeRequest) {
-      await beforeRequest(path);
+      await beforeRequest(path, config);
     }
 
     const url = `${baseUrl}${path}`;
@@ -338,8 +338,8 @@ export const apiClient = createApiClient({
     }
     return null;
   },
-  beforeRequest: async (path: string) => {
-    if (path.startsWith("/auth/")) return;
+  beforeRequest: async (path: string, config: RequestConfig) => {
+    if (!config.requiresAuth || path.startsWith("/auth/")) return;
     if (!authBridge) return;
     const authenticated = await authBridge.promptReauthIfNeeded();
     if (!authenticated) {

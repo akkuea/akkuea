@@ -101,10 +101,14 @@ export function WhitelistOnboardingForm() {
     setIsLoading(true);
     setError(null);
     try {
-      await apiClient.post("/pilot/whitelist/request", {
-        ...formData,
-        walletAddress: address,
-      });
+      await apiClient.post(
+        "/pilot/whitelist/request",
+        {
+          ...formData,
+          walletAddress: address,
+        },
+        { requiresAuth: true },
+      );
       setRequestStatus("pending");
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : t("submitFailed"));

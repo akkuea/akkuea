@@ -62,6 +62,34 @@ export interface PreparePurchaseSharesParams {
   paymentToken: string;
 }
 
+export interface CreateLendingPoolParams {
+  contractId: string;
+  adminPublicKey: string;
+  adminSecret: string;
+  /** Database pool UUID, used as the contract's pool_id. */
+  poolId: string;
+  name: string;
+  asset: string;
+  /** Token contract the pool lends (a C... contract id). */
+  assetAddress: string;
+  /** Risk parameters already scaled to the contract's PRECISION. */
+  collateralFactor: bigint;
+  liquidationThreshold: bigint;
+  liquidationPenalty: bigint;
+  closeFactor: bigint;
+  reserveFactor: number;
+}
+
+export interface SubmittedPoolCreation {
+  txHash: string;
+  /**
+   * Soroban RPC's verdict on the transaction. `unknown` means the wait ended
+   * before the transaction was included, so create_pool may still land and the
+   * caller must not report a failure.
+   */
+  status: 'success' | 'failed' | 'unknown';
+}
+
 /** The `SharePurchase` event the contract emits on a successful purchase. */
 export interface SharePurchaseEvent {
   propertyId: string;
@@ -311,6 +339,81 @@ export class StellarService {
         this.describeError(error, 'Failed to list the property for sale on-chain'),
       );
     }
+  }
+
+  /**
+   * Creates a lending pool on chain with an admin-signed `create_pool`. The
+   * generated client cannot be used for this call because its create_pool has
+   * no close_factor argument, so the call is built with explicit ScVals.
+   *
+   * A create_pool that the contract accepted is not lost to a timeout: the
+   * transaction is submitted, then polled on Soroban RPC, so an unknown result
+   * is reported as unconfirmed instead of a failure.
+   */
+  async createLendingPool(params: CreateLendingPoolParams): Promise<SubmittedPoolCreation> {
+    this.assertValidContractId(params.contractId);
+    this.assertValidAddress(params.adminPublicKey);
+    this.assertValidContractId(params.assetAddress);
+
+    const rpc = this.getSorobanRpcServer();
+    const source = await rpc.getAccount(params.adminPublicKey);
+    const contract = new Contract(params.contractId);
+
+    const transaction = new TransactionBuilder(source, {
+      fee: '100',
+      networkPassphrase: this.networkPassphrase,
+    })
+      .addOperation(
+        toOperation(
+          contract.call(
+            'create_pool',
+            nativeToScVal(params.adminPublicKey, { type: 'address' }),
+            nativeToScVal(params.poolId, { type: 'string' }),
+            nativeToScVal(params.name, { type: 'string' }),
+            nativeToScVal(params.asset, { type: 'string' }),
+            nativeToScVal(params.assetAddress, { type: 'address' }),
+            nativeToScVal(params.collateralFactor, { type: 'i128' }),
+            nativeToScVal(params.liquidationThreshold, { type: 'i128' }),
+            nativeToScVal(params.liquidationPenalty, { type: 'i128' }),
+            nativeToScVal(params.closeFactor, { type: 'i128' }),
+            nativeToScVal(params.reserveFactor, { type: 'u32' }),
+          ),
+        ),
+      )
+      .setTimeout(30)
+      .build();
+
+    const prepared = await rpc.prepareTransaction(transaction);
+    prepared.sign(Keypair.fromSecret(params.adminSecret));
+
+    const sent = await rpc.sendTransaction(prepared);
+    if (sent.status === SorobanRpc.Api.SendTransactionStatus.ERROR) {
+      throw ApiError.badRequest('Soroban rejected the create_pool transaction');
+    }
+
+    return { txHash: sent.hash, status: await this.pollPoolCreation(sent.hash, rpc) };
+  }
+
+  /**
+   * Polls Soroban RPC for the verdict on a submitted create_pool. Returns
+   * `unknown` when the wait ends before the transaction is included, so the
+   * caller can avoid reporting a failure for a call that may still land.
+   */
+  private async pollPoolCreation(
+    hash: string,
+    rpc: InstanceType<typeof SorobanRpc.Server>,
+  ): Promise<'success' | 'failed' | 'unknown'> {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const result = await rpc.getTransaction(hash);
+      if (result.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
+        return 'success';
+      }
+      if (result.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
+        return 'failed';
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    return 'unknown';
   }
 
   /**
@@ -864,18 +967,9 @@ export class StellarService {
           amount: this.asBigInt(args[2]),
           paymentToken: this.asAddress(args[3]),
         });
-      case 'create_pool':
-        return lendingClient.createPool({
-          admin: this.asAddress(args[0]),
-          poolId: this.asString(args[1]),
-          name: this.asString(args[2]),
-          asset: this.asString(args[3]),
-          assetAddress: this.asAddress(args[4]),
-          collateralFactor: this.asBigInt(args[5]),
-          liquidationThreshold: this.asBigInt(args[6]),
-          liquidationPenalty: this.asBigInt(args[7]),
-          reserveFactor: this.asNumber(args[8]),
-        });
+      // create_pool is not routed through the generated client: its
+      // createPool has no close_factor argument, so it is built with explicit
+      // ScVals in createLendingPool.
       case 'deposit':
         return lendingClient.deposit({
           actor: this.asAddress(args[0]),

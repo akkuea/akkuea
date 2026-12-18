@@ -80,6 +80,20 @@ pub struct PoolUpdated {
     pub new_value: i128,
 }
 
+/// Emitted when a pool interest rate model is updated
+#[contractevent]
+pub struct InterestRateModelUpdated {
+    pub pool_id: String,
+    pub old_base_rate: i128,
+    pub old_slope1: i128,
+    pub old_slope2: i128,
+    pub old_optimal_utilization: i128,
+    pub new_base_rate: i128,
+    pub new_slope1: i128,
+    pub new_slope2: i128,
+    pub new_optimal_utilization: i128,
+}
+
 /// Emitted when pool is paused/unpaused
 #[contractevent]
 pub struct PoolPauseToggled {
@@ -239,6 +253,27 @@ impl LendingEvents {
             parameter,
             old_value,
             new_value,
+        }
+        .publish(env);
+    }
+
+    /// Emitted when a pool interest rate model is updated
+    pub fn interest_rate_model_updated(
+        env: &Env,
+        pool_id: String,
+        old_model: crate::lending::InterestRateModel,
+        new_model: crate::lending::InterestRateModel,
+    ) {
+        InterestRateModelUpdated {
+            pool_id,
+            old_base_rate: old_model.base_rate,
+            old_slope1: old_model.slope1,
+            old_slope2: old_model.slope2,
+            old_optimal_utilization: old_model.optimal_utilization,
+            new_base_rate: new_model.base_rate,
+            new_slope1: new_model.slope1,
+            new_slope2: new_model.slope2,
+            new_optimal_utilization: new_model.optimal_utilization,
         }
         .publish(env);
     }

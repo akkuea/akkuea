@@ -48,8 +48,6 @@ describe("usePortfolio", () => {
 
     getPortfolio.mockResolvedValue({
       properties: [],
-      deposits: [],
-      borrows: [],
     });
     getPools.mockResolvedValue([]);
     getUserDeposits.mockResolvedValue([]);
@@ -92,8 +90,6 @@ describe("usePortfolio", () => {
         propertyId: property.id,
         shares: 1,
       })),
-      deposits: [],
-      borrows: [],
     });
     getPools.mockResolvedValue(pools);
     getById.mockImplementation(async (id: string) => {
@@ -186,8 +182,6 @@ describe("usePortfolio", () => {
     await act(async () => {
       pendingPortfolio.resolve({
         properties: [],
-        deposits: [],
-        borrows: [],
       });
       await pendingPortfolio.promise;
     });

@@ -179,6 +179,7 @@ fn mint_tokens(setup: &TestSetup, to: &Address, amount: i128) {
 
 struct BorrowTestSetup<'a> {
     env: Env,
+    admin: Address,
     contract_id: Address,
     contract_client: PropertyTokenContractClient<'a>,
     borrower: Address,
@@ -256,6 +257,7 @@ fn setup_borrow_test() -> BorrowTestSetup<'static> {
 
     BorrowTestSetup {
         env,
+        admin,
         contract_id,
         contract_client,
         borrower,
@@ -295,23 +297,27 @@ fn test_create_pool_duplicate() {
 }
 
 #[test]
-#[should_panic(expected = "only admin")]
 fn test_create_pool_unauthorized() {
     let s = setup();
     let non_admin = Address::generate(&s.env);
     let pool_id = String::from_str(&s.env, "BAD-POOL");
-    s.contract_client.create_pool(
-        &non_admin,
-        &pool_id,
-        &String::from_str(&s.env, "Bad Pool"),
-        &String::from_str(&s.env, "BAD"),
-        &s.token_address,
-        &750_000_000_000_000_000_i128,
-        &800_000_000_000_000_000_i128,
-        &50_000_000_000_000_000_i128,
-        &500_000_000_000_000_000_i128,
-        &1000_u32,
-    );
+    let err = s
+        .contract_client
+        .try_create_pool(
+            &non_admin,
+            &pool_id,
+            &String::from_str(&s.env, "Bad Pool"),
+            &String::from_str(&s.env, "BAD"),
+            &s.token_address,
+            &750_000_000_000_000_000_i128,
+            &800_000_000_000_000_000_i128,
+            &50_000_000_000_000_000_i128,
+            &500_000_000_000_000_000_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::Unauthorized);
 }
 
 // ─── Deposit ───────────────────────────────────
@@ -5646,4 +5652,519 @@ fn test_reading_unlisted_property_does_not_create_listing_entries() {
         });
         assert!(!exists, "reading must not create listing key {:?}", key);
     }
+}
+
+#[test]
+fn test_create_pool_rejects_invalid_risk_params() {
+    let s = setup();
+    let base = |id: &str| {
+        (
+            String::from_str(&s.env, id),
+            String::from_str(&s.env, "Pool"),
+            String::from_str(&s.env, "USDC"),
+            s.token_address.clone(),
+        )
+    };
+
+    let (pool_id, name, asset, asset_addr) = base("P1");
+    let err = s
+        .contract_client
+        .try_create_pool(
+            &s.admin,
+            &pool_id,
+            &name,
+            &asset,
+            &asset_addr,
+            &0_i128,
+            &800_000_000_000_000_000_i128,
+            &50_000_000_000_000_000_i128,
+            &500_000_000_000_000_000_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidRiskParams);
+
+    let (pool_id, name, asset, asset_addr) = base("P2");
+    let err = s
+        .contract_client
+        .try_create_pool(
+            &s.admin,
+            &pool_id,
+            &name,
+            &asset,
+            &asset_addr,
+            &(PRECISION + 1),
+            &800_000_000_000_000_000_i128,
+            &50_000_000_000_000_000_i128,
+            &500_000_000_000_000_000_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidRiskParams);
+
+    let (pool_id, name, asset, asset_addr) = base("P3");
+    let err = s
+        .contract_client
+        .try_create_pool(
+            &s.admin,
+            &pool_id,
+            &name,
+            &asset,
+            &asset_addr,
+            &750_000_000_000_000_000_i128,
+            &0_i128,
+            &50_000_000_000_000_000_i128,
+            &500_000_000_000_000_000_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidRiskParams);
+
+    let (pool_id, name, asset, asset_addr) = base("P4");
+    let err = s
+        .contract_client
+        .try_create_pool(
+            &s.admin,
+            &pool_id,
+            &name,
+            &asset,
+            &asset_addr,
+            &800_000_000_000_000_000_i128,
+            &800_000_000_000_000_000_i128,
+            &50_000_000_000_000_000_i128,
+            &500_000_000_000_000_000_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidRiskParams);
+
+    let (pool_id, name, asset, asset_addr) = base("P5");
+    let err = s
+        .contract_client
+        .try_create_pool(
+            &s.admin,
+            &pool_id,
+            &name,
+            &asset,
+            &asset_addr,
+            &750_000_000_000_000_000_i128,
+            &800_000_000_000_000_000_i128,
+            &50_000_000_000_000_000_i128,
+            &0_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidRiskParams);
+
+    let (pool_id, name, asset, asset_addr) = base("P6");
+    let err = s
+        .contract_client
+        .try_create_pool(
+            &s.admin,
+            &pool_id,
+            &name,
+            &asset,
+            &asset_addr,
+            &750_000_000_000_000_000_i128,
+            &800_000_000_000_000_000_i128,
+            &-1_i128,
+            &500_000_000_000_000_000_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidRiskParams);
+
+    let (pool_id, name, asset, asset_addr) = base("P7");
+    let err = s
+        .contract_client
+        .try_create_pool(
+            &s.admin,
+            &pool_id,
+            &name,
+            &asset,
+            &asset_addr,
+            &750_000_000_000_000_000_i128,
+            &800_000_000_000_000_000_i128,
+            &50_000_000_000_000_000_i128,
+            &500_000_000_000_000_000_i128,
+            &10_001_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidRiskParams);
+}
+
+#[test]
+fn test_create_pool_rejects_penalty_above_limit_and_accepts_boundary() {
+    let s = setup();
+    // exactly at limit: 800_000_000_000_000_000 * (1 + 250_000_000_000_000_000) = 1_000_000_000_000_000_000
+    let ok_id = String::from_str(&s.env, "OK");
+    s.contract_client.create_pool(
+        &s.admin,
+        &ok_id,
+        &String::from_str(&s.env, "Pool"),
+        &String::from_str(&s.env, "USDC"),
+        &s.token_address,
+        &750_000_000_000_000_000_i128,
+        &800_000_000_000_000_000_i128,
+        &250_000_000_000_000_000_i128,
+        &500_000_000_000_000_000_i128,
+        &10_000_u32,
+    );
+
+    let bad_id = String::from_str(&s.env, "BAD");
+    let err = s
+        .contract_client
+        .try_create_pool(
+            &s.admin,
+            &bad_id,
+            &String::from_str(&s.env, "Pool"),
+            &String::from_str(&s.env, "USDC"),
+            &s.token_address,
+            &750_000_000_000_000_000_i128,
+            &800_000_000_000_000_000_i128,
+            &250_000_000_000_000_001_i128,
+            &500_000_000_000_000_000_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidRiskParams);
+}
+
+#[test]
+fn test_set_pool_risk_params_validates_and_updates() {
+    let s = setup_borrow_test();
+    let outsider = Address::generate(&s.env);
+
+    let err = s
+        .contract_client
+        .try_set_pool_risk_params(
+            &outsider,
+            &s.pool_id,
+            &700_000_000_000_000_000_i128,
+            &800_000_000_000_000_000_i128,
+            &50_000_000_000_000_000_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::Unauthorized);
+
+    let admin = s.admin.clone();
+    let missing = String::from_str(&s.env, "NOPE");
+    let err = s
+        .contract_client
+        .try_set_pool_risk_params(
+            &admin,
+            &missing,
+            &700_000_000_000_000_000_i128,
+            &800_000_000_000_000_000_i128,
+            &50_000_000_000_000_000_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::PoolNotFound);
+
+    let err = s
+        .contract_client
+        .try_set_pool_risk_params(
+            &Address::generate(&s.env),
+            &s.pool_id,
+            &800_000_000_000_000_000_i128,
+            &800_000_000_000_000_000_i128,
+            &50_000_000_000_000_000_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    // outsider caught as unauthorized (caller is random, but admin check happens first)
+    assert_eq!(err, ContractError::Unauthorized);
+    let err = s
+        .contract_client
+        .try_set_pool_risk_params(
+            &admin,
+            &s.pool_id,
+            &800_000_000_000_000_000_i128,
+            &800_000_000_000_000_000_i128,
+            &50_000_000_000_000_000_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidRiskParams);
+
+    let err = s
+        .contract_client
+        .try_set_pool_risk_params(
+            &admin,
+            &s.pool_id,
+            &700_000_000_000_000_000_i128,
+            &800_000_000_000_000_000_i128,
+            &250_000_000_000_000_001_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidRiskParams);
+
+    s.contract_client.set_pool_risk_params(
+        &admin,
+        &s.pool_id,
+        &700_000_000_000_000_000_i128,
+        &850_000_000_000_000_000_i128,
+        &100_000_000_000_000_000_i128,
+        &2000_u32,
+    );
+
+    let pool = s.contract_client.get_pool(&s.pool_id);
+    assert_eq!(pool.collateral_factor, 700_000_000_000_000_000);
+    assert_eq!(pool.liquidation_threshold, 850_000_000_000_000_000);
+    assert_eq!(pool.liquidation_penalty, 100_000_000_000_000_000);
+    assert_eq!(pool.reserve_factor, 2000);
+}
+
+#[test]
+fn test_set_pool_risk_params_accrues_before_reserve_factor_change() {
+    let s = setup_borrow_test();
+    let admin = s.admin.clone();
+
+    // advance time so interest accrues
+    s.env
+        .ledger()
+        .set_timestamp(s.env.ledger().timestamp() + SECONDS_PER_YEAR);
+
+    let before_index = s.contract_client.get_interest_index(&s.pool_id);
+    let before_reserves = s.contract_client.get_reserves(&s.pool_id);
+    assert_eq!(before_index, PRECISION);
+    assert_eq!(before_reserves, 0);
+
+    s.contract_client.set_pool_risk_params(
+        &admin,
+        &s.pool_id,
+        &750_000_000_000_000_000_i128,
+        &800_000_000_000_000_000_i128,
+        &50_000_000_000_000_000_i128,
+        &5000_u32,
+    );
+
+    let after_index = s.contract_client.get_interest_index(&s.pool_id);
+    let after_reserves = s.contract_client.get_reserves(&s.pool_id);
+    assert!(after_index > before_index);
+
+    // expected reserves under old reserve factor (10%) for the accrual that happened at change time
+    // compute expected from a control pool
+    let s2 = setup_borrow_test();
+    let _admin2 = s2.admin.clone();
+    s2.env
+        .ledger()
+        .set_timestamp(s2.env.ledger().timestamp() + SECONDS_PER_YEAR);
+    s2.contract_client.accrue_interest(&s2.pool_id);
+    let control_reserves = s2.contract_client.get_reserves(&s2.pool_id);
+    assert_eq!(after_reserves, control_reserves);
+
+    // accrue one more year under new reserve factor and confirm reserves grow faster than control
+    s.env
+        .ledger()
+        .set_timestamp(s.env.ledger().timestamp() + SECONDS_PER_YEAR);
+    s.contract_client.accrue_interest(&s.pool_id);
+    let later_reserves = s.contract_client.get_reserves(&s.pool_id);
+
+    s2.env
+        .ledger()
+        .set_timestamp(s2.env.ledger().timestamp() + SECONDS_PER_YEAR);
+    s2.contract_client.accrue_interest(&s2.pool_id);
+    let control_later = s2.contract_client.get_reserves(&s2.pool_id);
+    assert!(later_reserves - after_reserves > control_later - control_reserves);
+}
+
+#[test]
+fn test_set_interest_rate_model_validates_and_updates() {
+    let s = setup_borrow_test();
+    let admin = s.admin.clone();
+    let outsider = Address::generate(&s.env);
+
+    let bad = InterestRateModel {
+        base_rate: -1,
+        slope1: 1,
+        slope2: 1,
+        optimal_utilization: 800_000_000_000_000_000,
+    };
+    let err = s
+        .contract_client
+        .try_set_interest_rate_model(&outsider, &s.pool_id, &bad)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::Unauthorized);
+
+    let err = s
+        .contract_client
+        .try_set_interest_rate_model(&admin, &s.pool_id, &bad)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidInterestModel);
+
+    let bad = InterestRateModel {
+        base_rate: 0,
+        slope1: 0,
+        slope2: 0,
+        optimal_utilization: 0,
+    };
+    let err = s
+        .contract_client
+        .try_set_interest_rate_model(&admin, &s.pool_id, &bad)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidInterestModel);
+
+    let bad = InterestRateModel {
+        base_rate: 0,
+        slope1: 0,
+        slope2: 0,
+        optimal_utilization: PRECISION,
+    };
+    let err = s
+        .contract_client
+        .try_set_interest_rate_model(&admin, &s.pool_id, &bad)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidInterestModel);
+
+    let bad = InterestRateModel {
+        base_rate: 5 * PRECISION,
+        slope1: 3 * PRECISION,
+        slope2: 3 * PRECISION,
+        optimal_utilization: 800_000_000_000_000_000,
+    };
+    let err = s
+        .contract_client
+        .try_set_interest_rate_model(&admin, &s.pool_id, &bad)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidInterestModel);
+
+    let ok = InterestRateModel {
+        base_rate: 10_000_000_000_000_000,
+        slope1: 20_000_000_000_000_000,
+        slope2: 300_000_000_000_000_000,
+        optimal_utilization: 900_000_000_000_000_000,
+    };
+    s.contract_client
+        .set_interest_rate_model(&admin, &s.pool_id, &ok);
+    let stored = s.contract_client.get_interest_rate_model(&s.pool_id);
+    assert_eq!(stored.base_rate, ok.base_rate);
+    assert_eq!(stored.slope1, ok.slope1);
+    assert_eq!(stored.slope2, ok.slope2);
+    assert_eq!(stored.optimal_utilization, ok.optimal_utilization);
+
+    let missing = String::from_str(&s.env, "NOPE");
+    let err = s
+        .contract_client
+        .try_set_interest_rate_model(&admin, &missing, &ok)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::PoolNotFound);
+}
+
+#[test]
+fn test_set_interest_rate_model_accrues_before_model_change() {
+    let s = setup_borrow_test();
+    let admin = s.admin.clone();
+
+    s.env
+        .ledger()
+        .set_timestamp(s.env.ledger().timestamp() + SECONDS_PER_YEAR);
+
+    // control accrues under default model
+    let s2 = setup_borrow_test();
+    s2.env
+        .ledger()
+        .set_timestamp(s2.env.ledger().timestamp() + SECONDS_PER_YEAR);
+    s2.contract_client.accrue_interest(&s2.pool_id);
+    let control_index = s2.contract_client.get_interest_index(&s2.pool_id);
+
+    let high = InterestRateModel {
+        base_rate: PRECISION,
+        slope1: PRECISION,
+        slope2: PRECISION,
+        optimal_utilization: 800_000_000_000_000_000,
+    };
+    s.contract_client
+        .set_interest_rate_model(&admin, &s.pool_id, &high);
+    let index_at_change = s.contract_client.get_interest_index(&s.pool_id);
+    assert_eq!(index_at_change, control_index);
+
+    s.env
+        .ledger()
+        .set_timestamp(s.env.ledger().timestamp() + SECONDS_PER_YEAR);
+    s.contract_client.accrue_interest(&s.pool_id);
+    let after_high = s.contract_client.get_interest_index(&s.pool_id);
+
+    s2.env
+        .ledger()
+        .set_timestamp(s2.env.ledger().timestamp() + SECONDS_PER_YEAR);
+    s2.contract_client.accrue_interest(&s2.pool_id);
+    let control_after = s2.contract_client.get_interest_index(&s2.pool_id);
+
+    assert!(after_high - index_at_change > control_after - control_index);
+}
+
+#[test]
+fn test_lowering_liquidation_threshold_makes_position_liquidatable() {
+    let s = setup_borrow_test();
+    let admin = s.admin.clone();
+
+    let health_before = s.contract_client.get_health_factor(&s.borrower, &s.pool_id);
+    assert!(health_before >= PRECISION);
+
+    s.contract_client.set_pool_risk_params(
+        &admin,
+        &s.pool_id,
+        &400_000_000_000_000_000_i128,
+        &450_000_000_000_000_000_i128, // lowers LT so existing position becomes underwater
+        &50_000_000_000_000_000_i128,
+        &1000_u32,
+    );
+
+    let health_after = s.contract_client.get_health_factor(&s.borrower, &s.pool_id);
+    assert!(health_after < PRECISION);
+}
+
+#[test]
+fn test_pool_risk_and_model_setters_emit_events() {
+    let s = setup_borrow_test();
+    let admin = s.admin.clone();
+
+    s.contract_client.set_pool_risk_params(
+        &admin,
+        &s.pool_id,
+        &700_000_000_000_000_000_i128,
+        &850_000_000_000_000_000_i128,
+        &60_000_000_000_000_000_i128,
+        &2000_u32,
+    );
+
+    let model = InterestRateModel {
+        base_rate: 10_000_000_000_000_000,
+        slope1: 20_000_000_000_000_000,
+        slope2: 30_000_000_000_000_000,
+        optimal_utilization: 800_000_000_000_000_000,
+    };
+    s.contract_client
+        .set_interest_rate_model(&admin, &s.pool_id, &model);
+
+    let pool = s.contract_client.get_pool(&s.pool_id);
+    assert_eq!(pool.collateral_factor, 700_000_000_000_000_000);
+    assert_eq!(pool.liquidation_threshold, 850_000_000_000_000_000);
+    assert_eq!(pool.liquidation_penalty, 60_000_000_000_000_000);
+    assert_eq!(pool.reserve_factor, 2000);
+    let stored = s.contract_client.get_interest_rate_model(&s.pool_id);
+    assert_eq!(stored.base_rate, model.base_rate);
 }

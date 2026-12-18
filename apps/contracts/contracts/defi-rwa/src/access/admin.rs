@@ -50,6 +50,12 @@ pub enum ContractError {
     InvestorNotApproved = 32,
     /// A liquidation would repay no debt or seize no collateral
     LiquidationAmountZero = 33,
+    /// Pool risk parameter is out of bounds
+    InvalidRiskParams = 34,
+    /// Interest rate model parameter is out of bounds
+    InvalidInterestModel = 35,
+    /// Lending pool does not exist
+    PoolNotFound = 36,
 }
 
 pub struct AdminControl;

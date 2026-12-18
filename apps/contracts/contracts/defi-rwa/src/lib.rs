@@ -113,6 +113,76 @@ fn require_admin(env: &Env, caller: &Address) {
     }
 }
 
+fn require_lending_admin(env: &Env, caller: &Address) -> Result<(), ContractError> {
+    caller.require_auth();
+    let admin = get_lending_admin(env);
+    if *caller != admin {
+        return Err(ContractError::Unauthorized);
+    }
+    Ok(())
+}
+
+fn validate_risk_params(
+    collateral_factor: i128,
+    liquidation_threshold: i128,
+    liquidation_penalty: i128,
+    close_factor: i128,
+    reserve_factor: u32,
+) -> Result<(), ContractError> {
+    if collateral_factor <= 0
+        || collateral_factor > PRECISION
+        || liquidation_threshold <= 0
+        || liquidation_threshold > PRECISION
+        || close_factor <= 0
+        || close_factor > PRECISION
+    {
+        return Err(ContractError::InvalidRiskParams);
+    }
+    if collateral_factor >= liquidation_threshold {
+        return Err(ContractError::InvalidRiskParams);
+    }
+    if liquidation_penalty < 0 {
+        return Err(ContractError::InvalidRiskParams);
+    }
+    let penalty_factor = PRECISION
+        .checked_add(liquidation_penalty)
+        .ok_or(ContractError::BalanceOverflow)?;
+    let max_backed_scaled = liquidation_threshold
+        .checked_mul(penalty_factor)
+        .ok_or(ContractError::BalanceOverflow)?;
+    let precision_scaled = PRECISION
+        .checked_mul(PRECISION)
+        .ok_or(ContractError::BalanceOverflow)?;
+    if max_backed_scaled > precision_scaled {
+        return Err(ContractError::InvalidRiskParams);
+    }
+    if reserve_factor > 10_000 {
+        return Err(ContractError::InvalidRiskParams);
+    }
+    Ok(())
+}
+
+fn validate_interest_rate_model(model: &InterestRateModel) -> Result<(), ContractError> {
+    if model.base_rate < 0 || model.slope1 < 0 || model.slope2 < 0 {
+        return Err(ContractError::InvalidInterestModel);
+    }
+    if model.optimal_utilization <= 0 || model.optimal_utilization >= PRECISION {
+        return Err(ContractError::InvalidInterestModel);
+    }
+    let max_rate = model
+        .base_rate
+        .checked_add(model.slope1)
+        .and_then(|value| value.checked_add(model.slope2))
+        .ok_or(ContractError::BalanceOverflow)?;
+    let max_allowed = PRECISION
+        .checked_mul(10)
+        .ok_or(ContractError::BalanceOverflow)?;
+    if max_rate > max_allowed {
+        return Err(ContractError::InvalidInterestModel);
+    }
+    Ok(())
+}
+
 /// Accrue interest for a pool – updates the global interest index, reserves,
 /// and last-accrual timestamp. Safe to call multiple times in the same ledger.
 fn accrue_interest_internal(env: &Env, pool_id: &String) -> Result<(), ContractError> {
@@ -550,15 +620,19 @@ impl PropertyTokenContract {
         liquidation_penalty: i128,
         close_factor: i128,
         reserve_factor: u32,
-    ) {
-        require_admin(&env, &admin);
-        PauseControl::require_not_paused(&env).unwrap_or_else(|e| panic_with_error!(&env, e));
+    ) -> Result<(), ContractError> {
+        require_lending_admin(&env, &admin)?;
+        PauseControl::require_not_paused(&env)?;
         if PoolStorage::exists(&env, &pool_id) {
             panic!("pool already exists");
         }
-        if reserve_factor > 10_000 {
-            panic!("reserve factor cannot exceed 10000 basis points");
-        }
+        validate_risk_params(
+            collateral_factor,
+            liquidation_threshold,
+            liquidation_penalty,
+            close_factor,
+            reserve_factor,
+        )?;
         let asset_decimals = token::Client::new(&env, &asset_address).decimals();
 
         let pool = LendingPool {
@@ -590,6 +664,7 @@ impl PropertyTokenContract {
         PoolStorage::set_reserves(&env, &pool_id, 0);
 
         lending_events::emit_pool_created(&env, &admin, &pool_id);
+        Ok(())
     }
 
     // ─── Lending Operations ─────────────────────
@@ -1235,6 +1310,108 @@ impl PropertyTokenContract {
     /// Return the debt below which a liquidation may close the whole position.
     pub fn get_min_position_debt(env: Env, pool_id: String) -> i128 {
         PoolStorage::get_min_position_debt(&env, &pool_id)
+    }
+
+    /// Update risk parameters for an existing pool.
+    ///
+    /// Accrues interest with the old reserve factor before applying changes.
+    pub fn set_pool_risk_params(
+        env: Env,
+        caller: Address,
+        pool_id: String,
+        collateral_factor: i128,
+        liquidation_threshold: i128,
+        liquidation_penalty: i128,
+        reserve_factor: u32,
+    ) -> Result<(), ContractError> {
+        require_lending_admin(&env, &caller)?;
+        let mut pool = PoolStorage::get(&env, &pool_id).ok_or(ContractError::PoolNotFound)?;
+        validate_risk_params(
+            collateral_factor,
+            liquidation_threshold,
+            liquidation_penalty,
+            pool.close_factor,
+            reserve_factor,
+        )?;
+
+        accrue_interest_internal(&env, &pool_id)?;
+
+        let old_collateral_factor = pool.collateral_factor;
+        let old_liquidation_threshold = pool.liquidation_threshold;
+        let old_liquidation_penalty = pool.liquidation_penalty;
+        let old_reserve_factor = pool.reserve_factor;
+
+        pool.collateral_factor = collateral_factor;
+        pool.liquidation_threshold = liquidation_threshold;
+        pool.liquidation_penalty = liquidation_penalty;
+        pool.reserve_factor = reserve_factor;
+        PoolStorage::set(&env, &pool);
+
+        if old_collateral_factor != collateral_factor {
+            LendingEvents::pool_updated(
+                &env,
+                pool_id.clone(),
+                String::from_str(&env, "collateral_factor"),
+                old_collateral_factor,
+                collateral_factor,
+            );
+        }
+        if old_liquidation_threshold != liquidation_threshold {
+            LendingEvents::pool_updated(
+                &env,
+                pool_id.clone(),
+                String::from_str(&env, "liquidation_threshold"),
+                old_liquidation_threshold,
+                liquidation_threshold,
+            );
+        }
+        if old_liquidation_penalty != liquidation_penalty {
+            LendingEvents::pool_updated(
+                &env,
+                pool_id.clone(),
+                String::from_str(&env, "liquidation_penalty"),
+                old_liquidation_penalty,
+                liquidation_penalty,
+            );
+        }
+        if old_reserve_factor != reserve_factor {
+            LendingEvents::pool_updated(
+                &env,
+                pool_id,
+                String::from_str(&env, "reserve_factor"),
+                old_reserve_factor as i128,
+                reserve_factor as i128,
+            );
+        }
+        Ok(())
+    }
+
+    /// Update the interest rate model for an existing pool.
+    ///
+    /// Accrues interest with the old model before applying changes.
+    pub fn set_interest_rate_model(
+        env: Env,
+        caller: Address,
+        pool_id: String,
+        model: InterestRateModel,
+    ) -> Result<(), ContractError> {
+        require_lending_admin(&env, &caller)?;
+        if !PoolStorage::exists(&env, &pool_id) {
+            return Err(ContractError::PoolNotFound);
+        }
+        validate_interest_rate_model(&model)?;
+
+        accrue_interest_internal(&env, &pool_id)?;
+        let old_model = InterestStorage::get_model(&env, &pool_id);
+        InterestStorage::set_model(&env, &pool_id, &model);
+        LendingEvents::interest_rate_model_updated(&env, pool_id, old_model, model);
+        Ok(())
+    }
+
+    /// Return the interest rate model for a pool.
+    pub fn get_interest_rate_model(env: Env, pool_id: String) -> InterestRateModel {
+        PoolStorage::get(&env, &pool_id).expect("pool not found");
+        InterestStorage::get_model(&env, &pool_id)
     }
 
     pub fn accrue_interest(env: Env, pool_id: String) -> Result<(), ContractError> {

@@ -50,6 +50,26 @@ pub struct Repay {
     pub collateral_released: i128,
 }
 
+/// Emitted when a borrower adds collateral to an existing position
+#[contractevent]
+pub struct CollateralAdded {
+    pub pool_id: String,
+    pub borrower: Address,
+    pub amount: i128,
+    /// The position's collateral after the top-up
+    pub collateral_amount: i128,
+}
+
+/// Emitted when a borrower withdraws excess collateral
+#[contractevent]
+pub struct CollateralWithdrawn {
+    pub pool_id: String,
+    pub borrower: Address,
+    pub amount: i128,
+    /// The position's collateral after the withdrawal
+    pub collateral_amount: i128,
+}
+
 /// Emitted when a position is liquidated
 #[contractevent]
 pub struct Liquidation {
@@ -183,6 +203,40 @@ impl LendingEvents {
             amount,
             remaining_debt,
             collateral_released,
+        }
+        .publish(env);
+    }
+
+    /// Emitted when collateral is added to a position
+    pub fn collateral_added(
+        env: &Env,
+        pool_id: String,
+        borrower: Address,
+        amount: i128,
+        collateral_amount: i128,
+    ) {
+        CollateralAdded {
+            pool_id,
+            borrower,
+            amount,
+            collateral_amount,
+        }
+        .publish(env);
+    }
+
+    /// Emitted when collateral is withdrawn from a position
+    pub fn collateral_withdrawn(
+        env: &Env,
+        pool_id: String,
+        borrower: Address,
+        amount: i128,
+        collateral_amount: i128,
+    ) {
+        CollateralWithdrawn {
+            pool_id,
+            borrower,
+            amount,
+            collateral_amount,
         }
         .publish(env);
     }

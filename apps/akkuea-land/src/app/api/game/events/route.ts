@@ -1,18 +1,10 @@
-import {
-  getLatestLedger,
-  pollGameEvents,
-  type PollPosition,
-} from "@/lib/soroban-poller";
-import { appendEvents } from "@/lib/event-store";
+import { gameEventHub } from "@/lib/event-hub";
 import type { GameEvent } from "@akkuea/shared";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const POLL_INTERVAL_MS = 5_000;
 const HEARTBEAT_INTERVAL_MS = 30_000;
-const MAX_BACKOFF_MS = 60_000;
-const BASE_BACKOFF_MS = 1_000;
 
 function sseData(event: GameEvent): string {
   return `data: ${JSON.stringify(event)}\n\n`;
@@ -22,57 +14,71 @@ function sseComment(msg: string): string {
   return `: ${msg}\n\n`;
 }
 
-export async function GET(): Promise<Response> {
-  let position: PollPosition;
+/**
+ * Server-Sent Events stream of game events.
+ *
+ * The route does no polling. It subscribes to the process-wide hub (one Soroban
+ * RPC loop shared by every open stream), writes its own heartbeats, and
+ * unsubscribes when the stream ends.
+ */
+export async function GET(req: Request): Promise<Response> {
+  const encoder = new TextEncoder();
+  let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let unsubscribe: (() => void) | undefined;
+  let closed = false;
+
+  const heartbeat = setInterval(
+    () => enqueue(sseComment("heartbeat")),
+    HEARTBEAT_INTERVAL_MS,
+  );
+
+  function close(): void {
+    if (closed) return;
+    closed = true;
+    clearInterval(heartbeat);
+    unsubscribe?.();
+  }
+
+  function enqueue(chunk: string): void {
+    if (closed || !controller) return;
+    try {
+      controller.enqueue(encoder.encode(chunk));
+    } catch {
+      // The client is gone; stop receiving events for it.
+      close();
+    }
+  }
+
+  // Build the stream before subscribing. The hub polls as soon as it starts, so
+  // it can deliver events before `subscribe` has even returned; the controller
+  // must already exist by then or this stream would drop them.
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c;
+    },
+    cancel() {
+      close();
+    },
+  });
+
   try {
-    position = { startLedger: await getLatestLedger() };
+    unsubscribe = await gameEventHub.subscribe((events) => {
+      for (const event of events) enqueue(sseData(event));
+    });
   } catch {
+    close();
     return new Response("RPC unavailable", { status: 503 });
   }
 
-  const encoder = new TextEncoder();
-  let closed = false;
+  // The client may have disconnected while the hub was starting.
+  if (closed || req.signal.aborted) {
+    close();
+    unsubscribe();
+    return new Response(null, { status: 499 });
+  }
+  req.signal.addEventListener("abort", close, { once: true });
 
-  const stream = new ReadableStream({
-    async start(controller) {
-      let backoff = BASE_BACKOFF_MS;
-      let lastHeartbeat = Date.now();
-
-      const enqueue = (chunk: string) => {
-        if (!closed) controller.enqueue(encoder.encode(chunk));
-      };
-
-      enqueue(sseComment("connected"));
-
-      while (!closed) {
-        if (Date.now() - lastHeartbeat >= HEARTBEAT_INTERVAL_MS) {
-          enqueue(sseComment("heartbeat"));
-          lastHeartbeat = Date.now();
-        }
-
-        try {
-          const { events, cursor } = await pollGameEvents(position);
-          position = { cursor };
-          backoff = BASE_BACKOFF_MS;
-
-          if (events.length > 0) {
-            appendEvents(events);
-            for (const event of events) {
-              enqueue(sseData(event));
-            }
-          }
-
-          await sleep(POLL_INTERVAL_MS);
-        } catch {
-          await sleep(backoff);
-          backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);
-        }
-      }
-    },
-    cancel() {
-      closed = true;
-    },
-  });
+  enqueue(sseComment("connected"));
 
   return new Response(stream, {
     headers: {
@@ -82,8 +88,4 @@ export async function GET(): Promise<Response> {
       "X-Accel-Buffering": "no",
     },
   });
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }

@@ -11,6 +11,7 @@ import { authRoutes } from './routes/auth';
 import { adminRoutes } from './routes/admin';
 import { ledgerRoutes } from './routes/ledger';
 import { treasuryRoutes } from './routes/treasury';
+import { transactionRoutes } from './routes/transactions';
 import { errorHandler } from './middleware/errorHandler';
 import { requestLogger } from './middleware';
 import { createCorsPlugin, readCorsAllowedOrigins } from './middleware/cors';
@@ -34,6 +35,7 @@ const app = new Elysia()
   .use(notificationDlqRoutes)
   .use(adminRoutes)
   .use(ledgerRoutes)
-  .use(treasuryRoutes);
+  .use(treasuryRoutes)
+  .use(transactionRoutes);
 
 export default app;

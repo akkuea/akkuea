@@ -67,6 +67,9 @@ mod budget_check;
 #[cfg(test)]
 mod lending_accounting_tests;
 
+#[cfg(test)]
+mod collateral_management_tests;
+
 // ───────────────────────────────────────────────
 // Helper functions
 // ───────────────────────────────────────────────
@@ -234,6 +237,30 @@ fn value_position(
         pool_decimals,
         debt_value: Valuation::value_at_price(pool_price, pool_decimals, debt, Rounding::Up)?,
     })
+}
+
+/// The highest debt value a position may carry against its collateral value:
+/// collateral value times the pool's collateral factor. Shared by `borrow` and
+/// `withdraw_collateral` so both apply the same limit.
+fn max_borrow_value(
+    pool: &LendingPool,
+    valuation: &PositionValuation,
+) -> Result<i128, ContractError> {
+    Valuation::mul_div(
+        valuation.collateral_value,
+        pool.collateral_factor,
+        PRECISION,
+        Rounding::Down,
+    )
+}
+
+/// The lowest health factor `borrow` accepts for a position (1.5). Shared by
+/// `borrow` and `withdraw_collateral`.
+fn min_health_factor() -> Result<i128, ContractError> {
+    15_i128
+        .checked_mul(PRECISION)
+        .and_then(|value| value.checked_div(10))
+        .ok_or(ContractError::BalanceOverflow)
 }
 
 /// Write off debt that no collateral backs any more.
@@ -776,12 +803,7 @@ impl PropertyTokenContract {
         )?;
 
         // Enforce max borrow based on collateral factor (LTV), in value terms
-        let max_borrow_value = Valuation::mul_div(
-            valuation.collateral_value,
-            pool.collateral_factor,
-            PRECISION,
-            Rounding::Down,
-        )?;
+        let max_borrow_value = max_borrow_value(&pool, &valuation)?;
         if valuation.debt_value > max_borrow_value {
             panic!("Borrow exceeds collateral factor limit");
         }
@@ -791,11 +813,7 @@ impl PropertyTokenContract {
             valuation.debt_value,
             pool.liquidation_threshold,
         )?;
-        let min_health_factor = 15_i128
-            .checked_mul(PRECISION)
-            .and_then(|value| value.checked_div(10))
-            .ok_or(ContractError::BalanceOverflow)?;
-        if health_factor < min_health_factor {
+        if health_factor < min_health_factor()? {
             panic!("Health factor too low");
         }
 
@@ -1099,6 +1117,14 @@ impl PropertyTokenContract {
         })
     }
 
+    /// Repay part or all of a borrow position's debt.
+    ///
+    /// A partial repayment lowers the debt and keeps the whole collateral in the
+    /// position, so the health factor improves; `collateral_released` is `0` in
+    /// the return value and in the repay event. Repaying the full debt (or more,
+    /// which is clamped to the debt) closes the position and returns all of its
+    /// collateral. Use `add_collateral` and `withdraw_collateral` to move
+    /// collateral without changing the debt.
     pub fn repay(
         env: Env,
         borrower: Address,
@@ -1131,12 +1157,15 @@ impl PropertyTokenContract {
         let pool_token = token::Client::new(&env, &pool.asset_address);
         pool_token.transfer(&borrower, &env.current_contract_address(), &repaid_amount);
 
-        let collateral_token = token::Client::new(&env, &position.collateral_asset);
-        collateral_token.transfer(
-            &env.current_contract_address(),
-            &borrower,
-            &collateral_released,
-        );
+        // A partial repayment releases no collateral, so there is nothing to send.
+        if collateral_released > 0 {
+            let collateral_token = token::Client::new(&env, &position.collateral_asset);
+            collateral_token.transfer(
+                &env.current_contract_address(),
+                &borrower,
+                &collateral_released,
+            );
+        }
 
         let current_index = InterestStorage::get_interest_index(&env, &pool_id);
         let result_position = match &updated_position {
@@ -1180,6 +1209,138 @@ impl PropertyTokenContract {
         );
 
         Ok(result_position)
+    }
+
+    /// Add collateral to an existing borrow position without borrowing more.
+    ///
+    /// This only lowers the position's risk, so, like `repay`, it is deliberately
+    /// not gated by the global or the per-pool pause, and it needs no oracle
+    /// price. The collateral is the position's own `collateral_asset`.
+    ///
+    /// Follows checks-effects-interactions: the position is written before the
+    /// token transfer.
+    ///
+    /// # Errors
+    /// * `InvalidAmount` when `amount <= 0`.
+    /// * `PositionNotFound` when `borrower` has no position in the pool.
+    /// * `BalanceOverflow` when the new collateral amount overflows.
+    pub fn add_collateral(
+        env: Env,
+        borrower: Address,
+        pool_id: String,
+        amount: i128,
+    ) -> Result<BorrowPosition, ContractError> {
+        borrower.require_auth();
+        if amount <= 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+
+        let mut position = PositionStorage::get_borrow(&env, &borrower, &pool_id)
+            .ok_or(ContractError::PositionNotFound)?;
+        position.collateral_amount = position
+            .collateral_amount
+            .checked_add(amount)
+            .ok_or(ContractError::BalanceOverflow)?;
+
+        // Effects before interactions.
+        PositionStorage::set_borrow(&env, &position);
+
+        let collateral_token = token::Client::new(&env, &position.collateral_asset);
+        collateral_token.transfer(&borrower, env.current_contract_address(), &amount);
+
+        LendingEvents::collateral_added(
+            &env,
+            pool_id,
+            borrower,
+            amount,
+            position.collateral_amount,
+        );
+        Ok(position)
+    }
+
+    /// Withdraw collateral a borrow position does not need.
+    ///
+    /// Blocked by the global and the per-pool pause, and by an inactive pool,
+    /// like `borrow`. Interest accrues first. The position left after the
+    /// withdrawal must pass the same two checks `borrow` applies: debt value at
+    /// or below collateral value times the collateral factor, and a health
+    /// factor of at least the minimum `borrow` enforces. The position is valued
+    /// through `value_position`, so a stale, missing or guarded-out price
+    /// rejects the call. Withdrawing all collateral while debt remains always
+    /// fails.
+    ///
+    /// Follows checks-effects-interactions: the position is written before the
+    /// token transfer.
+    ///
+    /// # Errors
+    /// * `ContractPaused` when the contract or the pool is paused.
+    /// * `InvalidAmount` when `amount <= 0`.
+    /// * `PositionNotFound` when `borrower` has no position in the pool.
+    /// * `InsufficientCollateral` when `amount` exceeds the position's collateral.
+    /// * `CollateralFactorExceeded` / `HealthFactorTooLow` when the remaining
+    ///   collateral would not back the debt.
+    /// * The oracle errors (`StalePrice`, `PriceNotAvailable`, ...) from pricing.
+    pub fn withdraw_collateral(
+        env: Env,
+        borrower: Address,
+        pool_id: String,
+        amount: i128,
+    ) -> Result<BorrowPosition, ContractError> {
+        borrower.require_auth();
+        PauseControl::require_not_paused(&env)?;
+        if amount <= 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+        let pool = PoolStorage::get(&env, &pool_id).expect("Pool not found");
+        if !pool.is_active {
+            panic!("Pool is not active");
+        }
+        PoolStorage::require_not_paused(&env, &pool_id)?;
+
+        accrue_interest_internal(&env, &pool_id)?;
+
+        let mut position = PositionStorage::get_borrow(&env, &borrower, &pool_id)
+            .ok_or(ContractError::PositionNotFound)?;
+        if amount > position.collateral_amount {
+            return Err(ContractError::InsufficientCollateral);
+        }
+        let remaining_collateral = position
+            .collateral_amount
+            .checked_sub(amount)
+            .ok_or(ContractError::BalanceOverflow)?;
+        let debt = PositionStorage::calculate_current_debt(&env, &position)?;
+        if debt > 0 && remaining_collateral == 0 {
+            return Err(ContractError::CollateralFactorExceeded);
+        }
+
+        let valuation = value_position(
+            &env,
+            &pool,
+            &position.collateral_asset,
+            remaining_collateral,
+            debt,
+        )?;
+        if valuation.debt_value > max_borrow_value(&pool, &valuation)? {
+            return Err(ContractError::CollateralFactorExceeded);
+        }
+        let health_factor = PositionStorage::calculate_health_factor(
+            valuation.collateral_value,
+            valuation.debt_value,
+            pool.liquidation_threshold,
+        )?;
+        if health_factor < min_health_factor()? {
+            return Err(ContractError::HealthFactorTooLow);
+        }
+
+        // Effects before interactions.
+        position.collateral_amount = remaining_collateral;
+        PositionStorage::set_borrow(&env, &position);
+
+        let collateral_token = token::Client::new(&env, &position.collateral_asset);
+        collateral_token.transfer(&env.current_contract_address(), &borrower, &amount);
+
+        LendingEvents::collateral_withdrawn(&env, pool_id, borrower, amount, remaining_collateral);
+        Ok(position)
     }
 
     /// Configure the close factor for a pool - max % of debt liquidatable per tx.

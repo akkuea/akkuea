@@ -57,6 +57,9 @@ impl GameLandToken {
         if amount < 0 {
             panic_with_error!(&env, TokenError::NegativeAmount);
         }
+        if amount > 0 && expiration_ledger < env.ledger().sequence() {
+            panic_with_error!(&env, TokenError::InvalidExpiration);
+        }
         set_allowance(&env, &from, &spender, amount, expiration_ledger);
         events::emit_approval(&env, from, spender, amount);
     }
@@ -262,14 +265,21 @@ impl GameLandToken {
             panic_with_error!(env, TokenError::InsufficientBalance);
         }
 
-        let to_balance = get_balance(env, &to);
+        // Self-transfer is a no-op on balances (matching the Stellar Asset
+        // Contract): auth and allowance consumption have already happened.
+        if from == to {
+            return;
+        }
+
         let new_from_balance = from_balance
             .checked_sub(amount)
             .unwrap_or_else(|| panic_with_error!(env, TokenError::Overflow));
+        set_balance(env, &from, new_from_balance);
+
+        let to_balance = get_balance(env, &to);
         let new_to_balance = to_balance
             .checked_add(amount)
             .unwrap_or_else(|| panic_with_error!(env, TokenError::Overflow));
-        set_balance(env, &from, new_from_balance);
         set_balance(env, &to, new_to_balance);
         events::emit_transfer(env, from, to, amount);
     }
@@ -702,5 +712,179 @@ mod tests {
         // approve(0) is not a no-op: it revokes the allowance.
         client.approve(&user, &spender, &0, &expiration);
         assert_eq!(client.allowance(&user, &spender), 0);
+    }
+
+    #[test]
+    fn test_self_transfer_leaves_balance_unchanged() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (_treasury, _engine, user, client) = setup_test(&env);
+
+        client.faucet(&user);
+        let start = client.balance(&user);
+
+        client.transfer(&user, &user, &start);
+
+        assert_eq!(client.balance(&user), start);
+    }
+
+    #[test]
+    fn test_self_transfer_from_leaves_balance_unchanged_and_spends_allowance() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (_treasury, _engine, user, client) = setup_test(&env);
+
+        client.faucet(&user);
+        let spender = Address::generate(&env);
+        let expiration = env.ledger().sequence() + 100;
+        client.approve(&user, &spender, &500, &expiration);
+
+        let start = client.balance(&user);
+        client.transfer_from(&spender, &user, &user, &200);
+
+        assert_eq!(client.balance(&user), start);
+        assert_eq!(client.allowance(&user, &spender), 300);
+    }
+
+    #[test]
+    fn test_self_transfer_above_balance_fails() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (_treasury, _engine, user, client) = setup_test(&env);
+
+        client.faucet(&user);
+        let start = client.balance(&user);
+
+        let res = client.try_transfer(&user, &user, &(start + 1));
+
+        assert_eq!(
+            res,
+            Err(Ok(Error::from_contract_error(
+                TokenError::InsufficientBalance as u32
+            )))
+        );
+        assert_eq!(client.balance(&user), start);
+    }
+
+    #[test]
+    fn test_approve_past_expiration_fails() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (_treasury, _engine, user, client) = setup_test(&env);
+
+        let spender = Address::generate(&env);
+        let current_ledger = 10u32;
+        env.ledger().with_mut(|ledger| {
+            ledger.sequence_number = current_ledger;
+        });
+        let past = current_ledger - 1;
+
+        let res = client.try_approve(&user, &spender, &500, &past);
+
+        assert_eq!(
+            res,
+            Err(Ok(Error::from_contract_error(
+                TokenError::InvalidExpiration as u32
+            )))
+        );
+        assert_eq!(client.allowance(&user, &spender), 0);
+    }
+
+    #[test]
+    fn test_approve_zero_with_past_expiration_revokes() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (_treasury, _engine, user, client) = setup_test(&env);
+
+        let spender = Address::generate(&env);
+        let current_ledger = env.ledger().sequence();
+        let expiration = current_ledger + 100;
+        client.approve(&user, &spender, &500, &expiration);
+        assert_eq!(client.allowance(&user, &spender), 500);
+
+        let past = current_ledger.saturating_sub(1);
+        client.approve(&user, &spender, &0, &past);
+
+        assert_eq!(client.allowance(&user, &spender), 0);
+    }
+}
+
+#[cfg(test)]
+mod proptest_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use soroban_sdk::testutils::Address as _;
+
+    #[derive(Debug, Clone)]
+    enum Op {
+        Faucet(usize),
+        Mint(usize, i128),
+        Transfer(usize, usize, i128),
+        TransferFrom(usize, usize, usize, i128),
+        Burn(usize, i128),
+    }
+
+    fn op_strategy() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            (0usize..3).prop_map(Op::Faucet),
+            (0usize..3, 0i128..1_000).prop_map(|(a, amt)| Op::Mint(a, amt)),
+            (0usize..3, 0usize..3, 0i128..1_000).prop_map(|(a, b, amt)| Op::Transfer(a, b, amt)),
+            (0usize..3, 0usize..3, 0usize..3, 0i128..1_000)
+                .prop_map(|(s, a, b, amt)| Op::TransferFrom(s, a, b, amt)),
+            (0usize..3, 0i128..1_000).prop_map(|(a, amt)| Op::Burn(a, amt)),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        #[test]
+        fn supply_is_conserved(ops in prop::collection::vec(op_strategy(), 1..40)) {
+            let env = Env::default();
+            env.mock_all_auths();
+            let treasury = Address::generate(&env);
+            let engine = Address::generate(&env);
+            let contract_id = env.register(GameLandToken, (&treasury, &engine, &true));
+            let client = GameLandTokenClient::new(&env, &contract_id);
+
+            let addrs = [
+                Address::generate(&env),
+                Address::generate(&env),
+                Address::generate(&env),
+            ];
+
+            let mut minted: i128 = 0;
+            let mut burned: i128 = 0;
+
+            for op in ops {
+                match op {
+                    Op::Faucet(a) => {
+                        if client.try_faucet(&addrs[a]).is_ok() {
+                            minted += 1000 * 10_000_000;
+                        }
+                    }
+                    Op::Mint(a, amt) => {
+                        if client.try_mint(&treasury, &addrs[a], &amt).is_ok() {
+                            minted += amt;
+                        }
+                    }
+                    Op::Transfer(a, b, amt) => {
+                        let _ = client.try_transfer(&addrs[a], &addrs[b], &amt);
+                    }
+                    Op::TransferFrom(s, a, b, amt) => {
+                        let expiration = env.ledger().sequence() + 1000;
+                        let _ = client.try_approve(&addrs[a], &addrs[s], &amt, &expiration);
+                        let _ = client.try_transfer_from(&addrs[s], &addrs[a], &addrs[b], &amt);
+                    }
+                    Op::Burn(a, amt) => {
+                        if client.try_burn(&addrs[a], &amt).is_ok() {
+                            burned += amt;
+                        }
+                    }
+                }
+
+                let total: i128 = addrs.iter().map(|a| client.balance(a)).sum();
+                prop_assert_eq!(total, minted - burned);
+            }
+        }
     }
 }

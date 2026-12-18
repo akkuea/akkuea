@@ -1,5 +1,10 @@
 import type { User, Transaction, KycDocument } from "@akkuea/shared";
 import { apiClient } from "./client";
+import {
+  kycApi,
+  type KycDocumentType,
+  type UploadKycDocumentResponse,
+} from "./kyc";
 
 /**
  * Connect wallet payload
@@ -97,6 +102,16 @@ export const userApi = {
       { requiresAuth: true },
     );
     return response.data;
+  },
+
+  /**
+   * Upload a KYC document
+   */
+  async uploadDocument(
+    file: File,
+    documentType: KycDocumentType,
+  ): Promise<UploadKycDocumentResponse> {
+    return kycApi.uploadDocument(file, documentType);
   },
 
   /**

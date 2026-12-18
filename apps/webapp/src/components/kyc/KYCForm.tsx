@@ -6,13 +6,16 @@ import StepOne from "./StepOne";
 import StepTwo from "./StepTwo";
 import StepThree from "./StepThree";
 import StepFour from "./StepFour";
-import { FormProvider, useForm, useWatch } from "react-hook-form";
+import { FormProvider, useForm } from "react-hook-form";
 import { KycFormData, kycSchema } from "@/schemas/kyc.schema";
 import { zodResolver } from "@hookform/resolvers/zod";
+import { kycApi } from "@/services/api";
+
+const FORM_STORAGE_KEY = "kyc_form";
 
 export default function KYCForm() {
-  const FORM_STORAGE_KEY = "kyc_form";
   const [currentStep, setCurrentStep] = useState<number>(() => {
+    if (typeof localStorage === "undefined") return 1;
     try {
       const saved = localStorage.getItem(FORM_STORAGE_KEY);
       if (saved) {
@@ -20,7 +23,11 @@ export default function KYCForm() {
         if (typeof parsed.currentStep === "number") return parsed.currentStep;
       }
     } catch {
-      localStorage.removeItem(FORM_STORAGE_KEY);
+      try {
+        localStorage.removeItem(FORM_STORAGE_KEY);
+      } catch {
+        // ignore storage errors
+      }
     }
     return 1;
   });
@@ -33,34 +40,17 @@ export default function KYCForm() {
     mode: "onBlur",
   });
 
-  const { handleSubmit, control, reset, trigger, getValues } = methods;
-  const formValues = useWatch({ control });
+  const { handleSubmit, reset, trigger, getValues } = methods;
 
-  // restore saved form values on mount
+  // Persist only the current step number. Personal fields are never stored in
+  // the browser, so no personal data is left behind on failure or abandonment.
   useEffect(() => {
-    const saved = localStorage.getItem(FORM_STORAGE_KEY);
-    if (!saved) return;
     try {
-      const parsed = JSON.parse(saved);
-      if (parsed.formValues) {
-        reset(parsed.formValues);
-      }
+      localStorage.setItem(FORM_STORAGE_KEY, JSON.stringify({ currentStep }));
     } catch {
-      localStorage.removeItem(FORM_STORAGE_KEY);
+      // ignore storage errors
     }
-  }, [reset]);
-
-  // Auto-save form changes
-  useEffect(() => {
-    if (formValues) {
-      const payload = {
-        formValues,
-        currentStep,
-      };
-
-      localStorage.setItem(FORM_STORAGE_KEY, JSON.stringify(payload));
-    }
-  }, [formValues, currentStep]);
+  }, [currentStep]);
 
   // Function to go to to the next page
   const handleNext = async () => {
@@ -110,33 +100,22 @@ export default function KYCForm() {
   };
 
   const onSubmit = async (data: KycFormData) => {
+    const nationalId = data.nationalId?.[0];
+    const selfie = data.selfie?.[0];
+
+    if (!nationalId || !selfie) {
+      setStepError(
+        "Please upload both National ID and Selfie before submitting",
+      );
+      return;
+    }
+
     try {
       setIsSubmitting(true);
+      setStepError(null);
 
-      //send to API
-      const formData = new FormData();
-
-      // Append text fields
-      formData.append("fullName", data.fullName);
-      formData.append("email", data.email);
-      formData.append("date_of_birth", data.date_of_birth);
-      formData.append("nationality", data.nationality);
-      formData.append("phone_number", data.phone_number);
-      formData.append("residential_address", data.residential_address);
-
-      // Append files
-      if (data.nationalId?.[0]) {
-        formData.append("nationalId", data.nationalId[0]);
-      }
-
-      if (data.selfie?.[0]) {
-        formData.append("selfie", data.selfie[0]);
-      }
-
-      await fetch("/api/kyc", {
-        method: "POST",
-        body: formData,
-      });
+      await kycApi.uploadDocument(nationalId, "national_id");
+      await kycApi.uploadDocument(selfie, "other");
 
       localStorage.removeItem(FORM_STORAGE_KEY);
 
@@ -145,7 +124,11 @@ export default function KYCForm() {
       setIsSubmitted(true);
     } catch (error) {
       console.error("Submission failed", error);
-      setStepError("Something went wrong. Please try again.");
+      const message =
+        error instanceof Error && error.message.trim()
+          ? error.message
+          : "Something went wrong. Please try again.";
+      setStepError(message);
     } finally {
       setIsSubmitting(false);
     }

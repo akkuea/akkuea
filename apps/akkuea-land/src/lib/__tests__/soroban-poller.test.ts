@@ -11,6 +11,10 @@
  *     through a ledger does not skip that ledger's remaining events
  *     (regression: the next poll used to start at maxLedger + 1).
  *
+ *  5. Takes each event's id from the RPC event id, so the same on-chain event
+ *     keeps one id whatever its position in a page (regression: the id used to
+ *     embed the page index, so one event got different ids in different pages).
+ *
  * rpc.Server is stubbed on its prototype, so no network calls are made and the
  * real SDK stays available to other test files.
  */
@@ -33,6 +37,8 @@ const CONTRACT_ID = StrKey.encodeContract(Buffer.alloc(32, 1));
 const TX_HASH = "ab".repeat(32);
 const CLOSED_AT = "2026-10-16T12:00:00Z";
 const PAGE_LIMIT = 100;
+/** The default RPC event id `makeRawEvent` gives every event. */
+const RAW_EVENT_ID = "0000004294967296-0000000001";
 
 const symbol = (value: string) => xdr.ScVal.scvSymbol(value);
 const text = (value: string) => xdr.ScVal.scvString(value);
@@ -45,7 +51,7 @@ function makeRawEvent(
   overrides: Partial<rpc.Api.EventResponse> = {},
 ): rpc.Api.EventResponse {
   return {
-    id: "0000004294967296-0000000001",
+    id: RAW_EVENT_ID,
     type: "contract",
     ledger: 1000,
     ledgerClosedAt: CLOSED_AT,
@@ -94,7 +100,7 @@ describe("pollGameEvents - event parsing", () => {
     ledger: 1000,
     timestamp: CLOSED_AT,
     contractId: CONTRACT_ID,
-    id: `1000-${TX_HASH}-0`,
+    id: RAW_EVENT_ID,
   };
 
   const cases: Array<[string, xdr.ScVal[], Record<string, string>]> = [
@@ -163,7 +169,7 @@ describe("pollGameEvents - event parsing", () => {
     expect(events[0]).toMatchObject({
       type: "RentCollected",
       tileId: "prop-0-1",
-      id: `1000-${TX_HASH}-4`,
+      id: RAW_EVENT_ID,
     });
   });
 
@@ -186,6 +192,69 @@ describe("pollGameEvents - event parsing", () => {
     const { events } = await pollGameEvents({ startLedger: 1000 });
 
     expect(events[0]).toMatchObject({ price: "18446744073709551739" });
+  });
+});
+
+// ── Event ids ────────────────────────────────────────────────────────────────
+
+describe("pollGameEvents - event ids", () => {
+  const rentTopic = (n: number) => [
+    symbol("RentCollected"),
+    text(`prop-${n}`),
+    address(PLAYER),
+    i128(1),
+  ];
+
+  it("uses the RPC event id as the game event id", async () => {
+    getEventsSpy.mockResolvedValue(
+      makeResponse(
+        [makeRawEvent(rentTopic(1), { id: "0000004294967296-0000000007" })],
+        "cursor-1",
+      ),
+    );
+
+    const { events } = await pollGameEvents({ startLedger: 1000 });
+
+    expect(events[0].id).toBe("0000004294967296-0000000007");
+  });
+
+  it("gives the same raw event the same id at different positions in a page", async () => {
+    const target = makeRawEvent(rentTopic(5), {
+      id: "0000004294967296-0000000009",
+    });
+    const filler = (n: number) =>
+      makeRawEvent(rentTopic(n), {
+        id: `0000004294967296-${String(n).padStart(10, "0")}`,
+      });
+
+    // The same raw event first at the front of a page, then behind two others
+    // (a different page boundary, as happens when polls start at different places).
+    getEventsSpy.mockResolvedValueOnce(makeResponse([target], "cursor-1"));
+    getEventsSpy.mockResolvedValueOnce(
+      makeResponse([filler(1), filler(2), target], "cursor-2"),
+    );
+
+    const first = await pollGameEvents({ startLedger: 1000 });
+    const second = await pollGameEvents({ startLedger: 1000 });
+
+    expect(first.events[0].id).toBe("0000004294967296-0000000009");
+    expect(second.events[2].id).toBe(first.events[0].id);
+  });
+
+  it("gives different events different ids", async () => {
+    getEventsSpy.mockResolvedValue(
+      makeResponse(
+        [
+          makeRawEvent(rentTopic(1), { id: "0000004294967296-0000000001" }),
+          makeRawEvent(rentTopic(2), { id: "0000004294967296-0000000002" }),
+        ],
+        "cursor-1",
+      ),
+    );
+
+    const { events } = await pollGameEvents({ startLedger: 1000 });
+
+    expect(new Set(events.map((e) => e.id)).size).toBe(2);
   });
 });
 

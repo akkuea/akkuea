@@ -773,8 +773,11 @@ mod tests {
         let (_treasury, _engine, user, client) = setup_test(&env);
 
         let spender = Address::generate(&env);
-        let current_ledger = env.ledger().sequence();
-        let past = current_ledger.saturating_sub(1);
+        let current_ledger = 10u32;
+        env.ledger().with_mut(|ledger| {
+            ledger.sequence_number = current_ledger;
+        });
+        let past = current_ledger - 1;
 
         let res = client.try_approve(&user, &spender, &500, &past);
 
@@ -825,8 +828,7 @@ mod proptest_tests {
         prop_oneof![
             (0usize..3).prop_map(Op::Faucet),
             (0usize..3, 0i128..1_000).prop_map(|(a, amt)| Op::Mint(a, amt)),
-            (0usize..3, 0usize..3, 0i128..1_000)
-                .prop_map(|(a, b, amt)| Op::Transfer(a, b, amt)),
+            (0usize..3, 0usize..3, 0i128..1_000).prop_map(|(a, b, amt)| Op::Transfer(a, b, amt)),
             (0usize..3, 0usize..3, 0usize..3, 0i128..1_000)
                 .prop_map(|(s, a, b, amt)| Op::TransferFrom(s, a, b, amt)),
             (0usize..3, 0i128..1_000).prop_map(|(a, amt)| Op::Burn(a, amt)),

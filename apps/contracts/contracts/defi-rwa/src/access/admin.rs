@@ -60,6 +60,12 @@ pub enum ContractError {
     CollateralFactorExceeded = 37,
     /// The position would end below the minimum health factor `borrow` enforces
     HealthFactorTooLow = 38,
+    /// Oracle deviation configuration is out of the allowed range
+    InvalidOracleDeviationConfig = 39,
+    /// Oracle price history is missing, too short, or does not contain the latest record
+    InsufficientPriceHistory = 40,
+    /// Latest oracle price deviates too far from the recent price reference
+    PriceDeviation = 41,
 }
 
 pub struct AdminControl;

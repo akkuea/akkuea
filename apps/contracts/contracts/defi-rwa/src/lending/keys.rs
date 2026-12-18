@@ -93,6 +93,14 @@ pub enum LendingKey {
     /// Storage: Instance
     OracleMinPrice,
 
+    /// Maximum allowed deviation from the reference price, in basis points (0 = disabled)
+    /// Storage: Instance
+    OracleMaxDeviationBps,
+
+    /// Number of earlier fresh records used to build the reference price
+    /// Storage: Instance
+    OracleDeviationRecords,
+
     /// Last validated oracle price snapshot (price + timestamp) for an asset
     /// Storage: Persistent
     LastOraclePrice(Address),

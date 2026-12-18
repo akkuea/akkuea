@@ -97,7 +97,7 @@ mock.module("@/components/layout/LanguageSelector", () => ({
 }));
 
 // ---------------------------------------------------------------------------
-// useGameWallet: controlled mock — override per test.
+// useGameWallet: controlled mock, override per test.
 // ---------------------------------------------------------------------------
 const mockUseGameWallet = mock(() => ({
   isConnected: false,

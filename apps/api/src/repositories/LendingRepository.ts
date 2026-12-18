@@ -1,4 +1,4 @@
-import { eq, and, sql, type SQL } from 'drizzle-orm';
+import { eq, and, sql, getTableColumns, type SQL } from 'drizzle-orm';
 import { db } from '../db';
 import {
   lendingPools,
@@ -32,6 +32,11 @@ export interface PaginatedResult<T> {
     total: number;
     totalPages: number;
   };
+}
+
+export interface BorrowPositionWithPool extends BorrowPosition {
+  poolAssetAddress: string;
+  liquidationThreshold: string;
 }
 
 export class LendingRepository extends BaseRepository<
@@ -314,8 +319,15 @@ export class LendingRepository extends BaseRepository<
     return db.select().from(borrowPositions).where(eq(borrowPositions.poolId, poolId));
   }
 
-  async getAllBorrowPositions(): Promise<BorrowPosition[]> {
-    return db.select().from(borrowPositions);
+  async getAllBorrowPositions(): Promise<BorrowPositionWithPool[]> {
+    return db
+      .select({
+        ...getTableColumns(borrowPositions),
+        poolAssetAddress: lendingPools.assetAddress,
+        liquidationThreshold: lendingPools.liquidationThreshold,
+      })
+      .from(borrowPositions)
+      .innerJoin(lendingPools, eq(borrowPositions.poolId, lendingPools.id));
   }
 
   private buildFilterConditions(filter: LendingPoolFilter): SQL[] {

@@ -64,15 +64,11 @@ export const userApi = {
   /**
    * Get user's portfolio
    */
-  async getPortfolio(address: string): Promise<{
-    properties: Array<{ propertyId: string; shares: number }>;
-    deposits: Array<{ poolId: string; amount: number }>;
-    borrows: Array<{ poolId: string; amount: number }>;
-  }> {
+  async getPortfolio(
+    address: string,
+  ): Promise<{ properties: Array<{ propertyId: string; shares: number }> }> {
     const response = await apiClient.get<{
       properties: Array<{ propertyId: string; shares: number }>;
-      deposits: Array<{ poolId: string; amount: number }>;
-      borrows: Array<{ poolId: string; amount: number }>;
     }>(`/users/${address}/portfolio`);
     return response.data;
   },

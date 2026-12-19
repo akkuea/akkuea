@@ -42,14 +42,25 @@ pub trait InvestorRegistry {
 
 const INVESTOR_REGISTRY: soroban_sdk::Symbol = symbol_short!("invreg");
 
+/// The configured investor registry, or fail closed.
+///
+/// Share issuance, sale and transfer entry points must never run without a
+/// registry: an unconfigured contract would otherwise skip every investor
+/// check and let shares reach anyone.
+fn require_investor_registry(env: &Env) -> Address {
+    PropertyTokenContract::get_investor_registry(env.clone())
+        .unwrap_or_else(|| panic_with_error!(env, ContractError::InvestorRegistryNotSet))
+}
+
 fn require_approved_investor(env: &Env, recipient: &Address) {
-    if let Some(registry) = PropertyTokenContract::get_investor_registry(env.clone()) {
-        if !matches!(
-            InvestorRegistryClient::new(env, &registry).try_is_approved(recipient),
-            Ok(Ok(true))
-        ) {
-            panic_with_error!(env, ContractError::InvestorNotApproved);
-        }
+    let registry = require_investor_registry(env);
+    // Anything other than an explicit approval fails closed, including a
+    // registry that traps or returns an error from `is_approved`.
+    if !matches!(
+        InvestorRegistryClient::new(env, &registry).try_is_approved(recipient),
+        Ok(Ok(true))
+    ) {
+        panic_with_error!(env, ContractError::InvestorNotApproved);
     }
 }
 
@@ -460,6 +471,8 @@ impl PropertyTokenContract {
     ) {
         admin.require_auth();
         AdminControl::require_admin(&env, &admin).unwrap_or_else(|e| panic_with_error!(&env, e));
+        // A sale must never open before investor checks can run.
+        require_investor_registry(&env);
 
         if price_per_share <= 0 {
             panic!("Price per share must be positive");

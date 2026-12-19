@@ -67,6 +67,36 @@ impl MockOracleContract {
     }
 }
 
+/// Investor registry that approves every address, for tests that exercise
+/// share issuance, sales or transfers without testing investor checks.
+#[contract]
+pub struct ApproveAllRegistry;
+
+#[contractimpl]
+impl ApproveAllRegistry {
+    pub fn is_approved(_env: Env, _address: Address) -> bool {
+        true
+    }
+}
+
+/// Investor registry whose `is_approved` always traps.
+#[contract]
+pub struct TrappingRegistry;
+
+#[contractimpl]
+impl TrappingRegistry {
+    pub fn is_approved(_env: Env, _address: Address) -> bool {
+        panic!("registry unavailable")
+    }
+}
+
+/// Configure an approve-all investor registry so share entry points that
+/// fail closed without one can run in tests unrelated to investor checks.
+fn install_approve_all_registry(env: &Env, client: &PropertyTokenContractClient, admin: &Address) {
+    let registry = env.register(ApproveAllRegistry, ());
+    client.set_investor_registry(admin, &registry);
+}
+
 /// Give a pool asset an oracle price of 1.0, so debt keeps the value of its
 /// token amount in tests that do not exercise pool asset pricing.
 fn price_pool_asset(env: &Env, oracle_id: &Address, asset: &Address) {
@@ -1861,6 +1891,17 @@ fn test_repay_nonexistent_position() {
 // =========================================================================
 
 fn setup_purchase_test() -> (Address, Env, Address, Address, Address, u64) {
+    let (contract_id, env, owner, buyer, payment_token, property_id) =
+        setup_purchase_test_without_registry();
+    let client = PropertyTokenContractClient::new(&env, &contract_id);
+    let admin = env.as_contract(&contract_id, || AdminControl::get_admin(&env).unwrap());
+    install_approve_all_registry(&env, &client, &admin);
+    (contract_id, env, owner, buyer, payment_token, property_id)
+}
+
+/// Purchase setup with no investor registry configured, for tests of the
+/// fail-closed behaviour when the registry step was skipped.
+fn setup_purchase_test_without_registry() -> (Address, Env, Address, Address, Address, u64) {
     let env = Env::default();
     // Mock all auths for testing
     env.mock_all_auths();
@@ -2174,6 +2215,7 @@ fn setup_token_test<'a>() -> (Env, PropertyTokenContractClient<'a>, Address) {
         env.storage().instance().set(&RoleKey::Admin, &admin);
         RoleStorage::grant_role(&env, &admin, &Role::Admin);
     });
+    install_approve_all_registry(&env, &client, &admin);
 
     (env, client, admin)
 }
@@ -5149,6 +5191,7 @@ fn test_property_listing_metadata_uses_persistent_storage_and_refreshes_ttl() {
         RoleStorage::grant_role(&s.env, &s.admin, &Role::Admin);
     });
 
+    install_approve_all_registry(&s.env, &s.contract_client, &s.admin);
     s.contract_client.list_property(
         &s.admin,
         &property_id,
@@ -5214,6 +5257,7 @@ fn test_admin_listing_persists_sale_parameters() {
         RoleStorage::grant_role(&s.env, &s.admin, &Role::Admin);
     });
 
+    install_approve_all_registry(&s.env, &s.contract_client, &s.admin);
     s.contract_client.list_property(
         &s.admin,
         &property_id,
@@ -5257,6 +5301,7 @@ fn test_non_admin_cannot_list_property() {
         RoleStorage::grant_role(&s.env, &s.admin, &Role::Admin);
     });
 
+    install_approve_all_registry(&s.env, &s.contract_client, &s.admin);
     let result = s.contract_client.try_list_property(
         &non_admin,
         &property_id,
@@ -5279,7 +5324,7 @@ fn investor_registry_gates_share_receipts_and_allows_exit() {
     use pilot_whitelist::{PilotWhitelist, PilotWhitelistClient};
     use soroban_sdk::{testutils::Events as _, IntoVal};
 
-    let (id, env, owner, buyer, payment, property) = setup_purchase_test();
+    let (id, env, owner, buyer, payment, property) = setup_purchase_test_without_registry();
     let client = PropertyTokenContractClient::new(&env, &id);
     let admin = env.as_contract(&id, || AdminControl::get_admin(&env).unwrap());
     let recipient = Address::generate(&env);
@@ -5348,6 +5393,87 @@ fn investor_registry_gates_share_receipts_and_allows_exit() {
         client.try_transfer_shares(&recipient, &buyer, &property, &1),
         denied
     );
+}
+
+#[test]
+fn share_entry_points_fail_closed_without_investor_registry() {
+    let (id, env, owner, buyer, payment, property) = setup_purchase_test_without_registry();
+    let client = PropertyTokenContractClient::new(&env, &id);
+    let admin = env.as_contract(&id, || AdminControl::get_admin(&env).unwrap());
+    let recipient = Address::generate(&env);
+    let spender = Address::generate(&env);
+    assert_eq!(client.get_investor_registry(), None);
+    let not_set = Err(Ok(Error::from_contract_error(
+        ContractError::InvestorRegistryNotSet as u32,
+    )));
+
+    // Seed a balance directly so the transfer paths have shares to move;
+    // minting them through the entry point is itself gated below.
+    env.as_contract(&id, || {
+        storage::shares::increase_balance(&env, property, &buyer, 10).unwrap();
+        storage::shares::set_total_shares(&env, property, 10);
+    });
+    client.approve(&buyer, &spender, &property, &5);
+
+    assert_eq!(
+        client.try_mint_shares(&admin, &property, &recipient, &1),
+        not_set
+    );
+    assert_eq!(
+        client.try_transfer_shares(&buyer, &recipient, &property, &1),
+        not_set
+    );
+    assert_eq!(
+        client.try_transfer_from(&spender, &buyer, &recipient, &property, &1),
+        not_set
+    );
+    let token = TokenClient::new(&env, &payment);
+    let before = (token.balance(&buyer), token.balance(&owner));
+    assert_eq!(
+        client.try_purchase_shares(&buyer, &property, &5, &payment),
+        not_set
+    );
+    assert_eq!((token.balance(&buyer), token.balance(&owner)), before);
+    assert_eq!(
+        client.try_list_property(&admin, &99, &owner, &1_000_000, &10, &payment),
+        not_set
+    );
+    assert!(
+        env.as_contract(&id, || !storage::property::PropertyMetadata::exists(
+            &env, 99
+        )),
+        "rejected listing must not persist property metadata"
+    );
+    assert_eq!(client.get_balance(&property, &recipient), 0);
+    assert_eq!(client.get_balance(&property, &buyer), 10);
+
+    // Burning stays available without a registry so holders can always exit.
+    client.burn_shares(&buyer, &property, &4);
+    assert_eq!(client.get_balance(&property, &buyer), 6);
+}
+
+#[test]
+fn trapping_investor_registry_fails_closed() {
+    let (id, env, _owner, buyer, payment, property) = setup_purchase_test_without_registry();
+    let client = PropertyTokenContractClient::new(&env, &id);
+    let admin = env.as_contract(&id, || AdminControl::get_admin(&env).unwrap());
+    let recipient = Address::generate(&env);
+    let registry = env.register(TrappingRegistry, ());
+    client.set_investor_registry(&admin, &registry);
+
+    let denied = Err(Ok(Error::from_contract_error(
+        ContractError::InvestorNotApproved as u32,
+    )));
+    assert_eq!(
+        client.try_purchase_shares(&buyer, &property, &5, &payment),
+        denied
+    );
+    assert_eq!(
+        client.try_mint_shares(&admin, &property, &recipient, &1),
+        denied
+    );
+    assert_eq!(client.get_balance(&property, &buyer), 0);
+    assert_eq!(client.get_balance(&property, &recipient), 0);
 }
 
 #[test]
@@ -5465,6 +5591,7 @@ fn setup_listed_property(property_id: u64) -> TestSetup<'static> {
         RoleStorage::grant_role(&s.env, &s.admin, &Role::Admin);
     });
 
+    install_approve_all_registry(&s.env, &s.contract_client, &s.admin);
     s.contract_client.list_property(
         &s.admin,
         &property_id,

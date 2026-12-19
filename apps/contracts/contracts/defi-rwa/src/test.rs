@@ -312,6 +312,7 @@ fn setup_borrow_test() -> BorrowTestSetup<'static> {
         InterestStorage::set_model(&env, &pool_id, &model);
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -1298,6 +1299,7 @@ fn test_borrow_with_sufficient_collateral() {
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
         // Set oracle address
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -1425,6 +1427,7 @@ fn test_borrow_with_insufficient_collateral() {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -2913,6 +2916,7 @@ fn test_borrow_with_stale_oracle() {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -2994,6 +2998,7 @@ fn test_borrow_with_zero_oracle_price() {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -3733,6 +3738,7 @@ fn setup_liquidation_env() -> (
         InterestStorage::set_model(&env, &pool_id, &model);
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -3978,6 +3984,7 @@ fn test_liquidate_healthy_position_rejected() {
         InterestStorage::set_model(&env, &pool_id, &model);
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -4849,6 +4856,7 @@ fn test_borrow_exceeds_collateral_factor_limit() {
         InterestStorage::set_model(&env, &pool_id, &model);
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -5032,6 +5040,7 @@ fn test_borrow_overflow_returns_typed_error() {
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
         // Set oracle address
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_addr).unwrap();
         let oracle_id = env.register(MockOracleContract, ());
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);

@@ -476,6 +476,9 @@ fn budget_check_borrow() {
         &1000_u32,
     );
 
+    s.client
+        .allow_pool_collateral(&s.admin, &pool_id, &collateral_address);
+
     // Deploy mock oracle and set prices
     let oracle_address = s.env.register(MockOracleContract, ());
     let oracle_client = MockOracleContractClient::new(&s.env, &oracle_address);
@@ -612,6 +615,9 @@ fn budget_check_repay() {
         &500_000_000_000_000_000_i128,
         &1000_u32,
     );
+
+    s.client
+        .allow_pool_collateral(&s.admin, &pool_id, &collateral_address);
 
     // Deploy mock oracle
     let oracle_address = s.env.register(MockOracleContract, ());

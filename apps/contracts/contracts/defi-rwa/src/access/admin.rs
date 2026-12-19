@@ -66,6 +66,12 @@ pub enum ContractError {
     InsufficientPriceHistory = 40,
     /// Latest oracle price deviates too far from the recent price reference
     PriceDeviation = 41,
+    /// The collateral asset is not on this pool's allowlist
+    CollateralNotAllowed = 42,
+    /// The pool's collateral allowlist has reached its maximum size
+    CollateralAllowlistFull = 43,
+    /// The requested lending pool does not exist
+    PoolNotFound = 44,
 }
 
 pub struct AdminControl;

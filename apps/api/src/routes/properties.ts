@@ -25,6 +25,19 @@ const propertyQuerySchema = paginationQuerySchema.extend({
   owner: z.string().length(56).optional(),
 });
 
+// `properties.total_value` and `properties.price_per_share` are decimal(20, 2):
+// at most 18 digits before the decimal point and 2 after it.
+const decimalAmountSchema = (field: string) =>
+  z
+    .string()
+    .regex(
+      /^\d{1,18}(\.\d{1,2})?$/,
+      `${field} must have at most 18 digits before the decimal point and at most 2 decimal places`,
+    );
+
+// `properties.total_shares` is a Postgres integer.
+const MAX_TOTAL_SHARES = 2_147_483_647;
+
 // Create property body schema
 const createPropertySchema = z.object({
   name: z.string().min(1).max(255),
@@ -36,9 +49,13 @@ const createPropertySchema = z.object({
     country: z.string().min(1),
     postalCode: z.string().optional(),
   }),
-  totalValue: z.string().regex(/^\d+(\.\d{1,2})?$/),
-  totalShares: z.number().int().positive(),
-  pricePerShare: z.string().regex(/^\d+(\.\d{1,2})?$/),
+  totalValue: decimalAmountSchema('totalValue'),
+  totalShares: z
+    .number()
+    .int()
+    .positive()
+    .max(MAX_TOTAL_SHARES, `totalShares must be at most ${MAX_TOTAL_SHARES}`),
+  pricePerShare: decimalAmountSchema('pricePerShare'),
   images: z.array(z.url()).min(1),
 });
 

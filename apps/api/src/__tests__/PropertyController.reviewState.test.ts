@@ -85,7 +85,11 @@ describe('PropertyController owner-edit review state', () => {
         return { ...property, ...data } as Property;
       };
 
-      await PropertyController.updateProperty('p-1', { pricePerShare: '1200.00' }, OWNER_WALLET);
+      await PropertyController.updateProperty(
+        'p-1',
+        { pricePerShare: '1200.00', totalValue: '120000.00' },
+        OWNER_WALLET,
+      );
 
       expect(updatedWith).toMatchObject({
         pricePerShare: '1200.00',
@@ -160,7 +164,11 @@ describe('PropertyController owner-edit review state', () => {
       propertyRepository.hasShareHolders = async () => false;
       propertyRepository.update = async (_id, data) => ({ ...property, ...data }) as Property;
 
-      await PropertyController.updateProperty('p-1', { pricePerShare: '1200.00' }, OWNER_WALLET);
+      await PropertyController.updateProperty(
+        'p-1',
+        { pricePerShare: '1200.00', totalValue: '120000.00' },
+        OWNER_WALLET,
+      );
 
       expect(auditCalls).toHaveLength(1);
       expect(auditCalls[0]).toMatchObject({
@@ -181,7 +189,11 @@ describe('PropertyController owner-edit review state', () => {
       propertyRepository.hasShareHolders = async () => false;
       propertyRepository.update = async (_id, data) => ({ ...property, ...data }) as Property;
 
-      await PropertyController.updateProperty('p-1', { pricePerShare: '1200.00' }, OWNER_WALLET);
+      await PropertyController.updateProperty(
+        'p-1',
+        { pricePerShare: '1200.00', totalValue: '120000.00' },
+        OWNER_WALLET,
+      );
 
       expect(auditCalls).toHaveLength(0);
     });

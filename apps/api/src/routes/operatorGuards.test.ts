@@ -46,6 +46,7 @@ mock.module('../controllers/TreasuryController', () => ({
 }));
 
 const lendingLiquidateMock = mock(async () => new Response(JSON.stringify({ success: true })));
+const lendingLinkContractPoolMock = mock(async () => new Response(JSON.stringify({ data: {} })));
 
 mock.module('../controllers/LendingController', () => ({
   LendingController: {
@@ -60,6 +61,7 @@ mock.module('../controllers/LendingController', () => ({
     borrow: mock(async () => new Response(JSON.stringify({ data: {} }))),
     repay: mock(async () => new Response(JSON.stringify({ data: {} }))),
     liquidate: lendingLiquidateMock,
+    linkContractPool: lendingLinkContractPoolMock,
   },
 }));
 
@@ -81,6 +83,7 @@ function allControllerMocks() {
     treasuryDepositMock,
     treasuryWithdrawMock,
     lendingLiquidateMock,
+    lendingLinkContractPoolMock,
   ];
 }
 
@@ -91,6 +94,8 @@ beforeEach(() => {
 const reviewBody = JSON.stringify({ action: 'approve', actorWallet: 'G'.repeat(56) });
 const whitelistReviewBody = JSON.stringify({ action: 'approve' });
 const treasuryMovementBody = JSON.stringify({ venue: 'defindex-blend', amount: 100 });
+const contractPoolBody = JSON.stringify({ contractPoolId: VALID_UUID });
+const liquidationConfirmBody = JSON.stringify({ txHash: 'a'.repeat(64) });
 
 type GuardedRoute = {
   name: string;
@@ -165,6 +170,15 @@ const guardedRoutes: GuardedRoute[] = [
     validKey: 'test-ops-secret',
     controllerMock: treasuryWithdrawMock,
   },
+  {
+    name: 'PUT /lending/pools/:id/contract-pool',
+    path: `/lending/pools/${VALID_UUID}/contract-pool`,
+    method: 'PUT',
+    body: contractPoolBody,
+    headerName: 'x-internal-api-key',
+    validKey: 'test-ops-secret',
+    controllerMock: lendingLinkContractPoolMock,
+  },
 ];
 
 describe('Operator, treasury and liquidator guards actually apply', () => {
@@ -224,7 +238,11 @@ describe('Operator, treasury and liquidator guards actually apply', () => {
 
     it('returns 403, not 500, when no key is sent', async () => {
       const response = await testApp.handle(
-        new Request(`http://localhost${path}`, { method: 'POST' }),
+        new Request(`http://localhost${path}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: liquidationConfirmBody,
+        }),
       );
 
       expect(response.status).toBe(403);
@@ -235,7 +253,8 @@ describe('Operator, treasury and liquidator guards actually apply', () => {
       const response = await testApp.handle(
         new Request(`http://localhost${path}`, {
           method: 'POST',
-          headers: { 'x-api-key': 'wrong-key' },
+          headers: { 'Content-Type': 'application/json', 'x-api-key': 'wrong-key' },
+          body: liquidationConfirmBody,
         }),
       );
 
@@ -247,7 +266,8 @@ describe('Operator, treasury and liquidator guards actually apply', () => {
       const response = await testApp.handle(
         new Request(`http://localhost${path}`, {
           method: 'POST',
-          headers: { 'x-api-key': 'test-liquidator-secret' },
+          headers: { 'Content-Type': 'application/json', 'x-api-key': 'test-liquidator-secret' },
+          body: liquidationConfirmBody,
         }),
       );
 

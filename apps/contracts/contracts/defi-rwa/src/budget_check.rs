@@ -240,6 +240,19 @@ fn assert_budget(env: &Env, label: &str, max_cpu: u64, max_mem: u64) {
     );
 }
 
+/// Configure a pilot-whitelist registry approving `approved`, so share
+/// entry points that fail closed without a registry can be measured.
+fn install_registry_approving(s: &BudgetSetup, approved: &[&Address]) {
+    use pilot_whitelist::{PilotWhitelist, PilotWhitelistClient};
+
+    let registry = s.env.register(PilotWhitelist, (&s.admin,));
+    let whitelist = PilotWhitelistClient::new(&s.env, &registry);
+    for address in approved {
+        whitelist.approve(&s.admin, address);
+    }
+    s.client.set_investor_registry(&s.admin, &registry);
+}
+
 // ───────────────────────────────────────────────
 // Budget tests
 // ───────────────────────────────────────────────
@@ -275,6 +288,7 @@ fn budget_check_purchase_shares_with_registry() {
 fn budget_check_mint_shares() {
     let s = budget_setup();
     let recipient = Address::generate(&s.env);
+    install_registry_approving(&s, &[&recipient]);
 
     s.env.cost_estimate().budget().reset_unlimited();
     let res = s
@@ -294,6 +308,7 @@ fn budget_check_transfer_shares() {
     let s = budget_setup();
     let alice = Address::generate(&s.env);
     let bob = Address::generate(&s.env);
+    install_registry_approving(&s, &[&alice, &bob]);
 
     // Mint first so there is something to transfer
     s.client.mint_shares(&s.admin, &1_u64, &alice, &500_u64);

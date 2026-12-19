@@ -43,6 +43,21 @@ export function purchaseTotalToTokenUnits(pricePerShare: string, shares: number)
 }
 
 /**
+ * Largest value `transactions.amount` (precision 20, scale 7) can store,
+ * expressed in 7-decimal payment token units. Twenty total digits with seven
+ * after the decimal point leave at most 13 integer digits.
+ */
+export const MAX_TRANSACTION_AMOUNT_UNITS = 10n ** 20n - 1n;
+
+/**
+ * True when an amount in 7-decimal payment token units fits in
+ * `transactions.amount` without a numeric overflow.
+ */
+export function fitsTransactionAmount(units: bigint): boolean {
+  return units >= 0n && units <= MAX_TRANSACTION_AMOUNT_UNITS;
+}
+
+/**
  * Formats payment token units (7 decimals) back into a decimal string for the
  * `transactions.amount` column (precision 20, scale 7).
  *

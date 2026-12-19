@@ -408,7 +408,8 @@ export class LendingController {
       throw new ApiError(
         400,
         'NOT_LIQUIDATABLE',
-        'Position health factor is above the liquidation threshold',
+        readiness.reason ??
+          'Position is not liquidatable. A health factor at or below the liquidation threshold is required.',
       );
     }
 

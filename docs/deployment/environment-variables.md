@@ -149,6 +149,19 @@ The API resolves the pilot contract IDs from the committed deployment artifacts 
 | `STELLAR_RPC_URL`            | `https://soroban-testnet.stellar.org` | Yes      | Soroban RPC endpoint for contract invocations. Use `https://soroban.stellar.org` for mainnet                                                                             |
 | `STELLAR_NETWORK_PASSPHRASE` | `Test SDF Network ; September 2015`   | Yes      | Network identifier embedded in every transaction signature. **Wrong passphrase = invalid transactions.** Mainnet value: `Public Global Stellar Network ; September 2015` |
 
+### Lending Risk Oracle
+
+Lending risk assessments read SEP-40 prices directly from Soroban RPC and use
+the maximum price age configured on the DeFi RWA contract. The feed address
+must match the oracle configured on that contract. If it is unset, a price is
+missing, or the price is stale, the affected position is reported as `unpriced`
+and cannot be liquidated through the API.
+
+| Variable                           | Example Value                         | Required                         | Description                                                                                               |
+| ---------------------------------- | ------------------------------------- | -------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `STELLAR_SEP40_ORACLE_CONTRACT_ID` | `CXXX...` (56 chars, starts with `C`) | For priced assessments           | SEP-40 feed contract configured for the DeFi RWA lending contract. No fallback price is used when unset. |
+| `DEFI_RWA_CONTRACT_ID`             | `CXXX...` (56 chars, starts with `C`) | No (deployment artifact default) | Lending contract used to read its configured maximum oracle age and minimum price.                       |
+
 ### Stellar / Soroban - Admin Identity
 
 > **SECURITY WARNING - `STELLAR_ADMIN_SECRET`**

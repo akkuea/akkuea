@@ -1,4 +1,4 @@
-import { eq, and, sql, type SQL } from 'drizzle-orm';
+import { eq, and, sql, getTableColumns, type SQL } from 'drizzle-orm';
 import { db } from '../db';
 import {
   lendingPools,
@@ -13,6 +13,7 @@ import {
 } from '../db/schema';
 import type { DbTransaction } from '../db/types';
 import { BaseRepository } from './BaseRepository';
+import { computeRepayment } from '../utils/repayment';
 
 export interface LendingPoolFilter {
   asset?: string;
@@ -32,6 +33,11 @@ export interface PaginatedResult<T> {
     total: number;
     totalPages: number;
   };
+}
+
+export interface BorrowPositionWithPool extends BorrowPosition {
+  poolAssetAddress: string;
+  liquidationThreshold: string;
 }
 
 export class LendingRepository extends BaseRepository<
@@ -211,19 +217,20 @@ export class LendingRepository extends BaseRepository<
 
       if (!existing) return undefined;
 
-      const requestedRepayment = parseFloat(amount);
-      const principal = parseFloat(existing.principal);
-      const accruedInterest = parseFloat(existing.accruedInterest);
-      const collateralAmount = parseFloat(existing.collateralAmount);
-      const totalDebt = principal + accruedInterest;
-      const repaidAmount = Math.min(requestedRepayment, totalDebt);
-      const interestRepaid = Math.min(repaidAmount, accruedInterest);
-      const principalRepaid = repaidAmount - interestRepaid;
-      const remainingInterest = Math.max(0, accruedInterest - interestRepaid);
-      const remainingPrincipal = Math.max(0, principal - principalRepaid);
-      const remainingDebt = remainingPrincipal + remainingInterest;
-      const collateralReleased =
-        totalDebt === 0 ? 0 : (collateralAmount * repaidAmount) / totalDebt;
+      const {
+        principalRepaid,
+        remainingPrincipal,
+        remainingInterest,
+        remainingDebt,
+        remainingCollateral,
+      } = computeRepayment(
+        {
+          principal: parseFloat(existing.principal),
+          accruedInterest: parseFloat(existing.accruedInterest),
+          collateralAmount: parseFloat(existing.collateralAmount),
+        },
+        parseFloat(amount),
+      );
 
       let updated: BorrowPosition;
       if (remainingDebt === 0) {
@@ -240,7 +247,7 @@ export class LendingRepository extends BaseRepository<
           .set({
             principal: remainingPrincipal.toFixed(7),
             accruedInterest: remainingInterest.toFixed(7),
-            collateralAmount: Math.max(0, collateralAmount - collateralReleased).toFixed(7),
+            collateralAmount: remainingCollateral.toFixed(7),
           })
           .where(eq(borrowPositions.id, existing.id))
           .returning();
@@ -314,8 +321,15 @@ export class LendingRepository extends BaseRepository<
     return db.select().from(borrowPositions).where(eq(borrowPositions.poolId, poolId));
   }
 
-  async getAllBorrowPositions(): Promise<BorrowPosition[]> {
-    return db.select().from(borrowPositions);
+  async getAllBorrowPositions(): Promise<BorrowPositionWithPool[]> {
+    return db
+      .select({
+        ...getTableColumns(borrowPositions),
+        poolAssetAddress: lendingPools.assetAddress,
+        liquidationThreshold: lendingPools.liquidationThreshold,
+      })
+      .from(borrowPositions)
+      .innerJoin(lendingPools, eq(borrowPositions.poolId, lendingPools.id));
   }
 
   private buildFilterConditions(filter: LendingPoolFilter): SQL[] {

@@ -229,6 +229,7 @@ fn setup_borrow_test() -> BorrowTestSetup<'static> {
         InterestStorage::set_model(&env, &pool_id, &model);
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -1215,6 +1216,7 @@ fn test_borrow_with_sufficient_collateral() {
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
         // Set oracle address
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -1342,6 +1344,7 @@ fn test_borrow_with_insufficient_collateral() {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -1725,37 +1728,54 @@ fn test_borrow_with_zero_index() {
 }
 
 #[test]
-fn test_repay_partial_releases_pro_rata_collateral() {
+fn test_repay_partial_keeps_collateral_and_raises_health_factor() {
     let s = setup_borrow_test();
     let usdc_token = TokenClient::new(&s.env, &s.usdc_address);
     let xlm_token = TokenClient::new(&s.env, &s.xlm_address);
+    // The test moves time forward a year; keep the oracle price usable so the
+    // health factor can be read before and after.
+    let admin = s
+        .env
+        .as_contract(&s.contract_id, || AdminControl::get_admin(&s.env).unwrap());
+    s.contract_client
+        .set_oracle_config(&admin, &u64::MAX, &0_i128);
 
     let mut ledger = s.env.ledger().get();
     ledger.timestamp += SECONDS_PER_YEAR;
     s.env.ledger().set(ledger);
     s.contract_client.accrue_interest(&s.pool_id);
 
-    let debt_before = s
+    let position_before = s
         .contract_client
         .get_borrow_position(&s.borrower, &s.pool_id);
     let current_debt = s.env.as_contract(&s.contract_id, || {
-        PositionStorage::calculate_current_debt(&s.env, &debt_before).unwrap()
+        PositionStorage::calculate_current_debt(&s.env, &position_before).unwrap()
     });
+    let health_before = s.contract_client.get_health_factor(&s.borrower, &s.pool_id);
+    let borrower_xlm_before = xlm_token.balance(&s.borrower);
+    let contract_xlm_before = xlm_token.balance(&s.contract_id);
     let repay_amount = current_debt / 2;
-    let expected_collateral_release = (debt_before.collateral_amount * repay_amount) / current_debt;
 
     let repaid_position = s
         .contract_client
         .repay(&s.borrower, &s.pool_id, &repay_amount);
 
+    // The debt falls and the whole collateral stays in the position.
     assert_eq!(repaid_position.principal, current_debt - repay_amount);
     assert_eq!(
         repaid_position.collateral_amount,
-        debt_before.collateral_amount - expected_collateral_release
+        position_before.collateral_amount
     );
+    assert_eq!(xlm_token.balance(&s.borrower), borrower_xlm_before);
+    assert_eq!(xlm_token.balance(&s.contract_id), contract_xlm_before);
 
-    let borrower_xlm_balance = xlm_token.balance(&s.borrower);
-    assert_eq!(borrower_xlm_balance, expected_collateral_release);
+    // Repaying half the debt against unchanged collateral strictly improves the
+    // position. Pro rata release used to leave the health factor where it was.
+    let health_after = s.contract_client.get_health_factor(&s.borrower, &s.pool_id);
+    assert!(
+        health_after > health_before,
+        "partial repayment must raise the health factor ({health_before} -> {health_after})"
+    );
 
     let borrower_usdc_balance = usdc_token.balance(&s.borrower);
     assert_eq!(borrower_usdc_balance, 3_000_000_000 - repay_amount);
@@ -2813,6 +2833,7 @@ fn test_borrow_with_stale_oracle() {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -2894,6 +2915,7 @@ fn test_borrow_with_zero_oracle_price() {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -3633,6 +3655,7 @@ fn setup_liquidation_env() -> (
         InterestStorage::set_model(&env, &pool_id, &model);
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -3878,6 +3901,7 @@ fn test_liquidate_healthy_position_rejected() {
         InterestStorage::set_model(&env, &pool_id, &model);
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -4749,6 +4773,7 @@ fn test_borrow_exceeds_collateral_factor_limit() {
         InterestStorage::set_model(&env, &pool_id, &model);
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
@@ -4932,6 +4957,7 @@ fn test_borrow_overflow_returns_typed_error() {
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
         // Set oracle address
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_addr).unwrap();
         let oracle_id = env.register(MockOracleContract, ());
         PriceOracle::set_oracle_address(&env, &oracle_id);
         price_pool_asset(&env, &oracle_id, &pool.asset_address);

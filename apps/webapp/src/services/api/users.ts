@@ -1,5 +1,10 @@
 import type { User, Transaction, KycDocument } from "@akkuea/shared";
 import { apiClient } from "./client";
+import {
+  kycApi,
+  type KycDocumentType,
+  type UploadKycDocumentResponse,
+} from "./kyc";
 
 /**
  * Connect wallet payload
@@ -59,15 +64,11 @@ export const userApi = {
   /**
    * Get user's portfolio
    */
-  async getPortfolio(address: string): Promise<{
-    properties: Array<{ propertyId: string; shares: number }>;
-    deposits: Array<{ poolId: string; amount: number }>;
-    borrows: Array<{ poolId: string; amount: number }>;
-  }> {
+  async getPortfolio(
+    address: string,
+  ): Promise<{ properties: Array<{ propertyId: string; shares: number }> }> {
     const response = await apiClient.get<{
       properties: Array<{ propertyId: string; shares: number }>;
-      deposits: Array<{ poolId: string; amount: number }>;
-      borrows: Array<{ poolId: string; amount: number }>;
     }>(`/users/${address}/portfolio`);
     return response.data;
   },
@@ -97,6 +98,16 @@ export const userApi = {
       { requiresAuth: true },
     );
     return response.data;
+  },
+
+  /**
+   * Upload a KYC document
+   */
+  async uploadDocument(
+    file: File,
+    documentType: KycDocumentType,
+  ): Promise<UploadKycDocumentResponse> {
+    return kycApi.uploadDocument(file, documentType);
   },
 
   /**

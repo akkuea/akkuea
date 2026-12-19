@@ -8,5 +8,5 @@ mod lending;
 mod property;
 
 pub use emergency::EmergencyEvents;
-pub use lending::LendingEvents;
+pub use lending::{CollateralAdded, CollateralWithdrawn, LendingEvents, Repay};
 pub use property::PropertyEvents;

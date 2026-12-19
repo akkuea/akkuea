@@ -162,7 +162,44 @@
     "tokenize": "Tokenizar",
     "lending": "Préstamos",
     "map": "Mapa",
-    "connect": "Conectar"
+    "connect": "Conectar",
+    "pilotInvestor": "Piloto",
+    "pilotOnboarding": "Unirse al piloto",
+    "pilotAlly": "Aliado"
+  },
+  "Footer": {
+    "product": {
+      "heading": "Producto",
+      "marketplace": "Mercado",
+      "tokenize": "Tokenizar",
+      "lending": "Préstamos",
+      "dashboard": "Panel"
+    },
+    "resources": {
+      "heading": "Recursos",
+      "documentation": "Documentación",
+      "apiReference": "Referencia de API",
+      "whitepaper": "Whitepaper",
+      "blog": "Blog"
+    },
+    "company": {
+      "heading": "Empresa",
+      "about": "Acerca de",
+      "careers": "Empleos",
+      "press": "Prensa",
+      "contact": "Contacto"
+    },
+    "legal": {
+      "heading": "Legal",
+      "privacy": "Privacidad",
+      "terms": "Términos",
+      "cookies": "Cookies"
+    },
+    "pilotOperations": {
+      "heading": "Operaciones del piloto",
+      "whitelistReview": "Revisión de lista blanca",
+      "evidenceReview": "Revisión de evidencia"
+    }
   },
   "Treasury": {
     "title": "Tesorería",

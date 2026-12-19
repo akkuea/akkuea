@@ -221,7 +221,9 @@ impl PositionStorage {
     /// Apply a repayment to a borrow position.
     ///
     /// Returns `(updated_position, repaid_amount, remaining_debt, collateral_released)`.
-    /// When the repayment fully closes the debt, `updated_position` is `None`.
+    /// When the repayment fully closes the debt, `updated_position` is `None` and
+    /// `collateral_released` is all of the position's collateral. A partial
+    /// repayment releases none (`collateral_released == 0`).
     pub fn apply_repayment(
         env: &Env,
         position: &BorrowPosition,
@@ -245,14 +247,14 @@ impl PositionStorage {
             .checked_sub(repaid_amount)
             .ok_or(ContractError::BalanceOverflow)?;
 
+        // A partial repayment keeps the whole collateral in the position, so the
+        // debt falls while the collateral stays and the health factor improves.
+        // Releasing collateral pro rata would shrink both together and leave the
+        // health factor where it was. Only a full repayment returns it, all of it.
         let collateral_released = if remaining_debt == 0 {
             position.collateral_amount
         } else {
-            position
-                .collateral_amount
-                .checked_mul(repaid_amount)
-                .and_then(|value| value.checked_div(current_debt))
-                .ok_or(ContractError::BalanceOverflow)?
+            0
         };
 
         if remaining_debt == 0 {

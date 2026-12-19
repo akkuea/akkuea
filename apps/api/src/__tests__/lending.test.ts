@@ -728,6 +728,8 @@ describe.skipIf(!process.env.DATABASE_URL)('Lending Integration Tests (DB requir
     expect(response.status).toBe(200);
     const position = await response.json();
     expect(parseFloat(position.principal)).toBeCloseTo(200);
+    // A partial repayment keeps the whole collateral in the position.
+    expect(parseFloat(position.collateralAmount)).toBe(500);
 
     // Verify pool balance updated
     const poolRes = await app.handle(new Request(`http://localhost/lending/pools/${testPoolId}`));

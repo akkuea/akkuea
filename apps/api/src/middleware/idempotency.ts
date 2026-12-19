@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Elysia, StatusMap } from 'elysia';
 import { and, eq, gt, lt, sql } from 'drizzle-orm';
 import { db } from '../db';
@@ -14,6 +15,26 @@ const MAX_IDEMPOTENCY_KEY_LENGTH = 198;
 /** Marker stored while a request is in-flight (never returned to clients). */
 const PENDING_MARKER = { __idempotency: 'pending' } as const;
 
+/** Bind a key to the method, resolved path, and canonical JSON payload. */
+function requestFingerprint(request: Request, body: unknown): string {
+  const canonicalBody =
+    JSON.stringify(body, (_key, value: unknown) => {
+      if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+        const record = value as Record<string, unknown>;
+        return Object.fromEntries(
+          Object.keys(record)
+            .sort()
+            .map((key) => [key, record[key]]),
+        );
+      }
+      return value;
+    }) ?? '';
+  const bodyHash = createHash('sha256').update(canonicalBody).digest('hex');
+  return createHash('sha256')
+    .update(JSON.stringify([request.method, new URL(request.url).pathname, bodyHash]))
+    .digest('hex');
+}
+
 function isPendingResponse(response: unknown): boolean {
   return (
     typeof response === 'object' &&
@@ -27,11 +48,12 @@ function isPendingResponse(response: unknown): boolean {
  * Uses primary-key uniqueness as the race guard (INSERT ... ON CONFLICT DO NOTHING).
  * Expired rows are reclaimed via a conditional UPDATE.
  */
-async function tryClaimKey(key: string, expiresAt: Date): Promise<boolean> {
+async function tryClaimKey(key: string, expiresAt: Date, requestHash: string): Promise<boolean> {
   const inserted = await db
     .insert(idempotencyKeys)
     .values({
       key,
+      requestHash,
       response: PENDING_MARKER,
       expiresAt,
     })
@@ -45,6 +67,7 @@ async function tryClaimKey(key: string, expiresAt: Date): Promise<boolean> {
   const reclaimed = await db
     .update(idempotencyKeys)
     .set({
+      requestHash,
       response: PENDING_MARKER,
       expiresAt,
       createdAt: new Date(),
@@ -160,10 +183,11 @@ export const idempotency = new Elysia({ name: 'idempotency' })
 
     const idempotencyKey = `${walletAddress}:${rawKey}`;
     const expiresAt = new Date(Date.now() + TTL_MS);
+    const requestHash = requestFingerprint(ctx.request, ctx.body);
 
     let claimed = false;
     try {
-      claimed = await tryClaimKey(idempotencyKey, expiresAt);
+      claimed = await tryClaimKey(idempotencyKey, expiresAt, requestHash);
     } catch (error) {
       console.error('Failed to claim idempotency key', error);
       return {
@@ -188,6 +212,16 @@ export const idempotency = new Elysia({ name: 'idempotency' })
         gt(idempotencyKeys.expiresAt, new Date()),
       ),
     });
+
+    // Legacy rows have no fingerprint and cannot safely prove a matching request.
+    if (existing && existing.requestHash !== requestHash) {
+      return {
+        idempotencyKey,
+        claimedIdempotencyKey: false,
+        servedFromCache: false,
+        idempotencyKeyReused: true as boolean,
+      };
+    }
 
     if (existing && existing.response != null && !isPendingResponse(existing.response)) {
       return {
@@ -216,6 +250,7 @@ export const idempotency = new Elysia({ name: 'idempotency' })
       idempotencyInFlight,
       idempotencyClaimError,
       idempotencyKeyTooLong,
+      idempotencyKeyReused,
     }) => {
       if (idempotencyKeyTooLong) {
         set.status = 400;
@@ -232,6 +267,15 @@ export const idempotency = new Elysia({ name: 'idempotency' })
           success: false,
           error: 'IDEMPOTENCY_ERROR',
           message: 'Failed to process Idempotency-Key.',
+        };
+      }
+
+      if (idempotencyKeyReused) {
+        set.status = 422;
+        return {
+          success: false,
+          error: 'IDEMPOTENCY_KEY_REUSED',
+          message: 'This Idempotency-Key was already used for a different request.',
         };
       }
 

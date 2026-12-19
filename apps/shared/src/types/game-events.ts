@@ -7,7 +7,11 @@ export interface BaseGameEvent {
   timestamp: string;
   /** Contract address that emitted the event. */
   contractId: string;
-  /** Unique event id: `${ledger}-${txHash}-${eventIndex}` */
+  /**
+   * Unique event id: the Soroban RPC event id (for example
+   * `0000004294967296-0000000001`). It names the same on-chain event in every
+   * poll, whatever its position in the page.
+   */
   id: string;
 }
 

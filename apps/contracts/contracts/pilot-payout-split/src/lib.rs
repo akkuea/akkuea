@@ -27,8 +27,9 @@
 #![allow(clippy::too_many_arguments)]
 
 use soroban_sdk::{
-    contract, contractclient, contractimpl, contracttype, panic_with_error, token, Address, Bytes,
-    Env, String, Vec,
+    auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation},
+    contract, contractclient, contractimpl, contracttype, panic_with_error, symbol_short, token,
+    Address, Bytes, Env, IntoVal, String, Vec,
 };
 
 mod errors;
@@ -68,9 +69,11 @@ pub const SWAP_DEADLINE_SECS: u64 = 3600;
 
 /// Maximum number of positive-balance token holders supported by the
 /// distribution execution loop. Zero-balance entries are skipped and not counted.
-/// The instruction budget is heavily consumed by `require_auth` invoked implicitly
-/// during the `usdc.transfer` iteration and the explicit `contract_address.require_auth()`
-/// for EURC swap legs. We cap this to guarantee safe budget headroom.
+/// The instruction budget is heavily consumed by the per-holder `usdc.transfer`
+/// calls (each with its own `require_auth` on this contract) and, for each EURC
+/// swap leg, by the router pair lookup, the `authorize_as_current_contract`
+/// pre-authorization of the router's USDC pull, and the swap itself. We cap
+/// this to guarantee safe budget headroom.
 pub const MAX_HOLDERS: u32 = 10;
 
 #[contractclient(name = "IncomeTokenClient")]
@@ -87,9 +90,14 @@ pub trait Whitelist {
 
 /// Minimal client surface for the Soroswap AMM router (github.com/soroswap/core,
 /// `contracts/router`). Only the single-hop exact-input swap used for settlement
-/// is declared. Verification notes live in docs/strategy/decision-log.md.
+/// and the pair lookup needed to pre-authorize its input pull are declared.
+/// Verification notes live in docs/strategy/decision-log.md.
 #[contractclient(name = "SoroswapRouterClient")]
 pub trait SoroswapRouter {
+    /// Deterministic pair address for `token_a`/`token_b`, as computed by the
+    /// router from its factory (`router_pair_for` in `contracts/router/src/lib.rs`).
+    fn router_pair_for(env: Env, token_a: Address, token_b: Address) -> Address;
+
     fn swap_exact_tokens_for_tokens(
         env: Env,
         amount_in: i128,
@@ -994,6 +1002,13 @@ impl PilotPayoutSplit {
     /// failure is caught through the generated `try_*` client and mapped onto
     /// the project's typed-error pattern instead of panicking.
     ///
+    /// Authorization: the router's `to.require_auth()` is satisfied by invoker
+    /// authorization, because this contract calls the router directly. The
+    /// router's `token.transfer(to, pair, amount_in)` is one call deeper, so
+    /// this contract pre-authorizes exactly that transfer with
+    /// `authorize_as_current_contract`. The pair address comes from the
+    /// router's own `router_pair_for`; a failed lookup rejects only this leg.
+    ///
     /// Returns the EURC delivered, or the rejecting `PayoutError` discriminant.
     fn run_eurc_swap_leg(
         env: &Env,
@@ -1011,16 +1026,36 @@ impl PilotPayoutSplit {
         }
 
         let contract_address = env.current_contract_address();
-        // The venue pulls `path[0]` from this contract (`to`), so this contract
-        // must authorize the input transfer within its own invocation.
-        contract_address.require_auth();
+        let router = SoroswapRouterClient::new(env, swap_router_address);
+
+        // The deployed router transfers `path[0]` from `to` into the pair it
+        // derives with `soroswap_library::pair_for`; `router_pair_for` returns
+        // that same address. Any lookup failure rejects only this leg.
+        let pair = match router.try_router_pair_for(usdc_token_address, eurc_token_address) {
+            Ok(Ok(pair)) => pair,
+            _ => return Err(PayoutError::SwapFailed as u32),
+        };
+
+        // Pre-authorize exactly the router's input pull. A contract cannot
+        // `require_auth` on its own address, and invoker authorization only
+        // covers the router call itself, not the token call the router makes.
+        let mut auth_entries = Vec::new(env);
+        auth_entries.push_back(InvokerContractAuthEntry::Contract(SubContractInvocation {
+            context: ContractContext {
+                contract: usdc_token_address.clone(),
+                fn_name: symbol_short!("transfer"),
+                args: (contract_address.clone(), pair, amount_in).into_val(env),
+            },
+            sub_invocations: Vec::new(env),
+        }));
+        env.authorize_as_current_contract(auth_entries);
+
         let deadline = env.ledger().timestamp().saturating_add(SWAP_DEADLINE_SECS);
 
         let mut path = Vec::new(env);
         path.push_back(usdc_token_address.clone());
         path.push_back(eurc_token_address.clone());
 
-        let router = SoroswapRouterClient::new(env, swap_router_address);
         let attempted = router.try_swap_exact_tokens_for_tokens(
             &amount_in,
             &min_eurc_out,
@@ -1685,8 +1720,25 @@ pub mod tests {
     pub enum MockRouterKey {
         Usdc,
         Eurc,
+        Pair,
         ReserveUsdc,
         ReserveEurc,
+    }
+
+    /// Test double for a Soroswap pair: it custodies the pool's tokens and,
+    /// like `SoroswapPair::swap`, pays the output out of its own balance.
+    #[contract]
+    pub struct MockSoroswapPair;
+
+    #[contractimpl]
+    impl MockSoroswapPair {
+        pub fn swap(env: Env, token_out: Address, amount_out: i128, to: Address) {
+            token::Client::new(&env, &token_out).transfer(
+                &env.current_contract_address(),
+                &to,
+                &amount_out,
+            );
+        }
     }
 
     /// Test double for the deployed Soroswap router, faithful to the audited
@@ -1695,15 +1747,17 @@ pub mod tests {
     /// - deadline expiry check (`>=`),
     /// - constant-product quote with the venue's 997/1000 fee,
     /// - `InsufficientOutputAmount` rejection BEFORE any token moves,
-    /// - input pulled from the `to` address, output delivered to `to`.
+    /// - `to.require_auth()`, then the input pulled from `to` into the pair
+    ///   returned by `router_pair_for`, output delivered by the pair to `to`.
     #[contract]
     pub struct MockSoroswapRouter;
 
     #[contractimpl]
     impl MockSoroswapRouter {
-        pub fn initialize(env: Env, usdc: Address, eurc: Address) {
+        pub fn initialize(env: Env, usdc: Address, eurc: Address, pair: Address) {
             env.storage().instance().set(&MockRouterKey::Usdc, &usdc);
             env.storage().instance().set(&MockRouterKey::Eurc, &eurc);
+            env.storage().instance().set(&MockRouterKey::Pair, &pair);
             env.storage()
                 .instance()
                 .set(&MockRouterKey::ReserveUsdc, &0i128);
@@ -1735,6 +1789,28 @@ pub mod tests {
             (usdc_reserve, eurc_reserve)
         }
 
+        pub fn router_pair_for(env: Env, token_a: Address, token_b: Address) -> Address {
+            let usdc: Address = env
+                .storage()
+                .instance()
+                .get(&MockRouterKey::Usdc)
+                .unwrap_or_else(|| panic_with_error!(&env, MockRouterError::NotInitialized));
+            let eurc: Address = env
+                .storage()
+                .instance()
+                .get(&MockRouterKey::Eurc)
+                .unwrap_or_else(|| panic_with_error!(&env, MockRouterError::NotInitialized));
+            let known =
+                (token_a == usdc && token_b == eurc) || (token_a == eurc && token_b == usdc);
+            if !known {
+                panic_with_error!(&env, MockRouterError::UnsupportedPath);
+            }
+            env.storage()
+                .instance()
+                .get(&MockRouterKey::Pair)
+                .unwrap_or_else(|| panic_with_error!(&env, MockRouterError::NotInitialized))
+        }
+
         pub fn swap_exact_tokens_for_tokens(
             env: Env,
             amount_in: i128,
@@ -1743,6 +1819,9 @@ pub mod tests {
             to: Address,
             deadline: u64,
         ) -> Vec<i128> {
+            // The deployed router requires the recipient's authorization
+            // before it moves the recipient's input tokens.
+            to.require_auth();
             if env.ledger().timestamp() >= deadline {
                 panic_with_error!(&env, MockRouterError::DeadlineExpired);
             }
@@ -1780,9 +1859,11 @@ pub mod tests {
                 panic_with_error!(&env, MockRouterError::InsufficientOutputAmount);
             }
 
-            let self_address = env.current_contract_address();
-            token::Client::new(&env, &usdc).transfer(&to, &self_address, &amount_in);
-            token::Client::new(&env, &eurc).transfer(&self_address, &to, &amount_out);
+            // As in the deployed router: transfer `path[0]` from `to` into the
+            // pair, then have the pair pay the output to `to`.
+            let pair = Self::router_pair_for(env.clone(), usdc.clone(), eurc.clone());
+            token::Client::new(&env, &usdc).transfer(&to, &pair, &amount_in);
+            MockSoroswapPairClient::new(&env, &pair).swap(&eurc, &amount_out, &to);
 
             Self::set_reserves(
                 env.clone(),
@@ -1812,6 +1893,7 @@ pub mod tests {
         pub(crate) eurc_id: Address,
         pub(crate) router: MockSoroswapRouterClient<'static>,
         pub(crate) router_id: Address,
+        pub(crate) pair_id: Address,
     }
 
     pub(crate) fn evidence_hash(env: &Env) -> Bytes {
@@ -1884,9 +1966,10 @@ pub mod tests {
         let eurc_contract = env.register_stellar_asset_contract_v2(eurc_admin);
         let eurc = StellarAssetClient::new(&env, &eurc_contract.address());
 
+        let pair_id = env.register(MockSoroswapPair, ());
         let router_id = env.register(MockSoroswapRouter, ());
         let router = MockSoroswapRouterClient::new(&env, &router_id);
-        router.initialize(&usdc_contract.address(), &eurc_contract.address());
+        router.initialize(&usdc_contract.address(), &eurc_contract.address(), &pair_id);
 
         let payout_id = env.register(
             PilotPayoutSplit,
@@ -1924,12 +2007,13 @@ pub mod tests {
             eurc_id: eurc_contract.address(),
             router,
             router_id,
+            pair_id,
         }
     }
 
     pub(crate) fn fund_pool(s: &Setup, usdc_reserve: i128, eurc_reserve: i128) {
-        s.usdc.mint(&s.router_id, &usdc_reserve);
-        s.eurc.mint(&s.router_id, &eurc_reserve);
+        s.usdc.mint(&s.pair_id, &usdc_reserve);
+        s.eurc.mint(&s.pair_id, &eurc_reserve);
         s.router.set_reserves(&usdc_reserve, &eurc_reserve);
     }
 
@@ -2022,6 +2106,170 @@ pub mod tests {
         let (pool_usdc, pool_eurc) = s.router.reserves();
         assert_eq!(pool_usdc, 104_500);
         assert_eq!(pool_eurc, 95_707);
+    }
+
+    /// Authorize only the operator's and the ally's root invocation of
+    /// `execute_distribution`, with real auth checking instead of
+    /// `mock_all_auths`. Every deeper authorization (the payout contract's own
+    /// transfers, the router's `to.require_auth()` and its USDC pull) must be
+    /// satisfied by the contract itself, as it would be on a real network.
+    fn authorize_only_operator_and_ally(s: &Setup, cycle_id: &String, min_rate: i128) {
+        let args: Vec<soroban_sdk::Val> = (
+            s.operator.clone(),
+            s.ally.clone(),
+            cycle_id.clone(),
+            min_rate,
+        )
+            .into_val(&s.env);
+        s.env.mock_auths(&[
+            MockAuth {
+                address: &s.operator,
+                invoke: &MockAuthInvoke {
+                    contract: &s.payout_id,
+                    fn_name: "execute_distribution",
+                    args: args.clone(),
+                    sub_invokes: &[],
+                },
+            },
+            MockAuth {
+                address: &s.ally,
+                invoke: &MockAuthInvoke {
+                    contract: &s.payout_id,
+                    fn_name: "execute_distribution",
+                    args,
+                    sub_invokes: &[],
+                },
+            },
+        ]);
+    }
+
+    #[test]
+    fn mixed_currency_distribution_settles_under_real_auth() {
+        let s = setup();
+        fund_pool(&s, 100_000, 100_000);
+        let eurc_holder = s.holders.get(4).unwrap();
+        s.payout
+            .set_currency_preference(&eurc_holder, &Currency::Eurc);
+        record_default(&s);
+
+        let cycle_id = cycle(&s.env, "2026-08");
+        authorize_only_operator_and_ally(&s, &cycle_id, TEST_MIN_RATE);
+        let summary = s
+            .payout
+            .try_execute_distribution(&s.operator, &s.ally, &cycle_id, &TEST_MIN_RATE)
+            .expect("distribution must succeed with only operator and ally auth")
+            .expect("returned summary must decode");
+
+        // The EURC leg settled through the router: 4_500 USDC in, 4_293 EURC
+        // out (same pool math as the mock_all_auths mixed-currency test).
+        assert_eq!(summary.swaps_failed, 0);
+        assert_eq!(summary.undistributed_failed_swaps, 0);
+        assert_eq!(summary.eurc_distributed_total, 4_293);
+        assert_eq!(summary.distributed_total, 9_000);
+        assert_eq!(summary.dust, 0);
+        assert!(s.payout.get_swap_failures(&cycle_id).is_empty());
+
+        assert_eq!(eurc_balance(&s, &eurc_holder), 4_293);
+        assert_eq!(s.usdc.balance(&eurc_holder), 0);
+        assert_eq!(s.usdc.balance(&s.holders.get(0).unwrap()), 450);
+        assert_eq!(s.usdc.balance(&s.holders.get(1).unwrap()), 900);
+        assert_eq!(s.usdc.balance(&s.holders.get(2).unwrap()), 1_350);
+        assert_eq!(s.usdc.balance(&s.holders.get(3).unwrap()), 1_800);
+        assert_eq!(s.usdc.balance(&s.fee_recipient), 1_000);
+
+        // The pre-authorized pull moved exactly the share into the pair.
+        assert_eq!(s.usdc.balance(&s.payout_id), 90_000);
+        assert_eq!(s.usdc.balance(&s.pair_id), 104_500);
+        assert_eq!(eurc_balance(&s, &s.pair_id), 95_707);
+        assert_eq!(eurc_balance(&s, &s.payout_id), 0);
+        assert_eq!(s.payout.total_withheld_balance(), 0);
+    }
+
+    #[test]
+    fn rejected_eurc_leg_is_withheld_under_real_auth() {
+        let s = setup();
+        fund_pool(&s, 100_000, 100_000);
+        let eurc_holder = s.holders.get(4).unwrap();
+        s.payout
+            .set_currency_preference(&eurc_holder, &Currency::Eurc);
+        record_default(&s);
+
+        // 0.99 EURC per USDC demands 4_455 EURC out, more than the 4_293 the
+        // pool can deliver: the router rejects the leg on slippage.
+        let strict_rate = 9_900_000i128;
+        let cycle_id = cycle(&s.env, "2026-08");
+        authorize_only_operator_and_ally(&s, &cycle_id, strict_rate);
+        let summary = s
+            .payout
+            .try_execute_distribution(&s.operator, &s.ally, &cycle_id, &strict_rate)
+            .expect("distribution must succeed despite the rejected leg")
+            .expect("returned summary must decode");
+
+        assert_eq!(summary.swaps_failed, 1);
+        assert_eq!(summary.eurc_distributed_total, 0);
+        assert_eq!(summary.undistributed_failed_swaps, 4_500);
+        assert_eq!(summary.distributed_total, 4_500);
+
+        let failures = s.payout.get_swap_failures(&cycle_id);
+        assert_eq!(failures.len(), 1);
+        let failure = failures.get(0).unwrap();
+        assert_eq!(failure.holder, eurc_holder);
+        assert_eq!(failure.amount_usdc, 4_500);
+        assert_eq!(failure.reason_code, PayoutError::SwapFailed as u32);
+
+        // The rejected share is withheld for its holder; nothing reached the pair.
+        assert_eq!(s.payout.get_withheld_balance(&eurc_holder), 4_500);
+        assert_eq!(eurc_balance(&s, &eurc_holder), 0);
+        assert_eq!(s.usdc.balance(&eurc_holder), 0);
+        assert_eq!(s.usdc.balance(&s.pair_id), 100_000);
+        assert_eq!(eurc_balance(&s, &s.pair_id), 100_000);
+
+        // Every other holder and the fee recipient are still paid exactly.
+        assert_eq!(s.usdc.balance(&s.holders.get(0).unwrap()), 450);
+        assert_eq!(s.usdc.balance(&s.holders.get(1).unwrap()), 900);
+        assert_eq!(s.usdc.balance(&s.holders.get(2).unwrap()), 1_350);
+        assert_eq!(s.usdc.balance(&s.holders.get(3).unwrap()), 1_800);
+        assert_eq!(s.usdc.balance(&s.fee_recipient), 1_000);
+        assert_eq!(s.usdc.balance(&s.payout_id), 94_500);
+    }
+
+    #[test]
+    fn failed_pair_lookup_is_withheld_under_real_auth() {
+        let s = setup();
+        fund_pool(&s, 100_000, 100_000);
+        let eurc_holder = s.holders.get(4).unwrap();
+        s.payout
+            .set_currency_preference(&eurc_holder, &Currency::Eurc);
+        record_default(&s);
+
+        // Make the router's pair lookup fail. The leg must be rejected before
+        // any authorization or token movement, without reverting the cycle.
+        s.env.as_contract(&s.router_id, || {
+            s.env.storage().instance().remove(&MockRouterKey::Pair);
+        });
+
+        let cycle_id = cycle(&s.env, "2026-08");
+        authorize_only_operator_and_ally(&s, &cycle_id, TEST_MIN_RATE);
+        let summary = s
+            .payout
+            .try_execute_distribution(&s.operator, &s.ally, &cycle_id, &TEST_MIN_RATE)
+            .expect("distribution must succeed despite the failed lookup")
+            .expect("returned summary must decode");
+
+        assert_eq!(summary.swaps_failed, 1);
+        assert_eq!(summary.undistributed_failed_swaps, 4_500);
+        assert_eq!(summary.distributed_total, 4_500);
+        let failures = s.payout.get_swap_failures(&cycle_id);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(
+            failures.get(0).unwrap().reason_code,
+            PayoutError::SwapFailed as u32
+        );
+        assert_eq!(s.payout.get_withheld_balance(&eurc_holder), 4_500);
+        assert_eq!(s.usdc.balance(&s.holders.get(0).unwrap()), 450);
+        assert_eq!(s.usdc.balance(&s.holders.get(3).unwrap()), 1_800);
+        assert_eq!(s.usdc.balance(&s.pair_id), 100_000);
+        assert_eq!(s.usdc.balance(&s.payout_id), 94_500);
     }
 
     #[test]

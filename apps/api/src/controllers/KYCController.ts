@@ -1,4 +1,8 @@
 import type { KycDocument } from '@akkuea/shared';
+import { and, eq } from 'drizzle-orm';
+import { db } from '../db';
+import type { DbTransaction } from '../db/types';
+import { kycDocuments, users } from '../db/schema/users';
 import { ApiError } from '../errors/ApiError';
 import { kycRepository } from '../repositories/KYCRepository';
 import { userRepository } from '../repositories/UserRepository';
@@ -189,76 +193,134 @@ export class KYCController {
     actorWallet?: string,
   ): Promise<{ success: boolean }> {
     try {
-      const doc = await kycRepository.findById(documentId);
-      if (!doc) {
-        throw ApiError.notFound('Document not found');
-      }
+      const outcome = await db.transaction(async (tx: DbTransaction) => {
+        const docRows = await tx
+          .select()
+          .from(kycDocuments)
+          .where(eq(kycDocuments.id, documentId))
+          .for('update')
+          .limit(1);
+        const doc = docRows[0];
+        if (!doc) {
+          throw ApiError.notFound('Document not found');
+        }
+        if (doc.status !== 'pending') {
+          throw ApiError.conflict(
+            `Document has already been ${doc.status} and cannot be reviewed again`,
+          );
+        }
 
-      const beforeDoc = {
-        status: doc.status,
-        rejectionReason: doc.rejectionReason,
-        reviewedAt: doc.reviewedAt,
-      };
-      const status = data.verified ? 'approved' : 'rejected';
+        const userRows = await tx
+          .select({ kycStatus: users.kycStatus })
+          .from(users)
+          .where(eq(users.id, doc.userId))
+          .for('update')
+          .limit(1);
+        const userBeforeStatus = userRows[0]?.kycStatus;
 
-      await kycRepository.updateStatus(documentId, status, data.notes);
+        const beforeDoc = {
+          status: doc.status,
+          rejectionReason: doc.rejectionReason,
+          reviewedAt: doc.reviewedAt,
+        };
+        const status: 'approved' | 'rejected' = data.verified ? 'approved' : 'rejected';
+        const reviewedAt = new Date();
+        const rejectionReason = status === 'rejected' ? (data.notes ?? null) : null;
 
-      const allDocs = await kycRepository.findByUserId(doc.userId);
-      const anyRejected = allDocs.some((d) => d.status === 'rejected');
-      const allApproved = allDocs.every((d) => d.status === 'approved');
+        const updatedDocs = await tx
+          .update(kycDocuments)
+          .set({
+            status,
+            rejectionReason,
+            reviewedAt,
+          })
+          .where(and(eq(kycDocuments.id, documentId), eq(kycDocuments.status, 'pending')))
+          .returning();
 
-      const afterDoc = {
-        status,
-        rejectionReason: status === 'rejected' ? (data.notes ?? null) : null,
-        reviewedAt: new Date(),
-      };
+        if (updatedDocs.length === 0) {
+          throw ApiError.conflict('Document has already been reviewed');
+        }
 
-      let userBeforeStatus: string | undefined;
-      let userAfterStatus: string | undefined;
+        const allDocs = await tx
+          .select()
+          .from(kycDocuments)
+          .where(eq(kycDocuments.userId, doc.userId));
+        const anyRejected = allDocs.some((d) => d.status === 'rejected');
+        const allApproved = allDocs.length > 0 && allDocs.every((d) => d.status === 'approved');
 
-      // Initialize notification service
+        let userAfterStatus: 'rejected' | 'approved' | undefined;
+        let notificationType: 'approved' | 'rejected' | null = null;
+
+        if (anyRejected) {
+          userAfterStatus = 'rejected';
+          notificationType = 'rejected';
+          await tx
+            .update(users)
+            .set({
+              kycStatus: 'rejected',
+              updatedAt: new Date(),
+            })
+            .where(eq(users.id, doc.userId));
+        } else if (allApproved) {
+          userAfterStatus = 'approved';
+          notificationType = 'approved';
+          // KYC approval is valid for 1 year from today
+          const expiresAt = new Date();
+          expiresAt.setFullYear(expiresAt.getFullYear() + 1);
+          await tx
+            .update(users)
+            .set({
+              kycStatus: 'approved',
+              kycExpiresAt: expiresAt,
+              kycReminderSentFor: null,
+              updatedAt: new Date(),
+            })
+            .where(eq(users.id, doc.userId));
+        }
+
+        const afterDoc = {
+          status,
+          rejectionReason,
+          reviewedAt,
+        };
+
+        const actor = actorWallet || 'system';
+        const actionName = data.verified ? 'kyc.approve' : 'kyc.reject';
+
+        await auditService.logAction(
+          {
+            actor,
+            action: actionName,
+            entityType: 'kyc_document',
+            entityId: documentId,
+            beforeValue: beforeDoc as unknown as Record<string, unknown>,
+            afterValue: afterDoc as unknown as Record<string, unknown>,
+            metadata: {
+              userId: doc.userId,
+              notes: data.notes ?? null,
+              ...(userBeforeStatus && userAfterStatus
+                ? { userKycStatusBefore: userBeforeStatus, userKycStatusAfter: userAfterStatus }
+                : {}),
+            },
+          },
+          tx,
+        );
+
+        return { userId: doc.userId, notificationType };
+      });
+
+      // Send notifications only after the transaction has committed
       const notificationService = new NotificationService();
-
-      if (anyRejected) {
-        userBeforeStatus = 'pending';
-        userAfterStatus = 'rejected';
-        await kycRepository.updateUserKycStatus(doc.userId, 'rejected');
-        // Send verification rejected notification
+      if (outcome.notificationType === 'rejected') {
         await notificationService.notifyVerificationRejected(
-          doc.userId,
+          outcome.userId,
           data.notes ||
             'Your verification documents were rejected. Please resubmit with correct information.',
           'IN_APP',
         );
-      } else if (allApproved) {
-        userBeforeStatus = 'pending';
-        userAfterStatus = 'approved';
-        // KYC approval is valid for 1 year from today
-        const expiresAt = new Date();
-        expiresAt.setFullYear(expiresAt.getFullYear() + 1);
-        await kycRepository.updateUserKycStatus(doc.userId, 'approved', expiresAt);
-        // Send verification approved notification
-        await notificationService.notifyVerificationApproved(doc.userId, 'IN_APP');
+      } else if (outcome.notificationType === 'approved') {
+        await notificationService.notifyVerificationApproved(outcome.userId, 'IN_APP');
       }
-
-      const actor = actorWallet || 'system';
-      const actionName = data.verified ? 'kyc.approve' : 'kyc.reject';
-
-      await auditService.logAction({
-        actor,
-        action: actionName,
-        entityType: 'kyc_document',
-        entityId: documentId,
-        beforeValue: beforeDoc as unknown as Record<string, unknown>,
-        afterValue: afterDoc as unknown as Record<string, unknown>,
-        metadata: {
-          userId: doc.userId,
-          notes: data.notes || null,
-          ...(userBeforeStatus && userAfterStatus
-            ? { userKycStatusBefore: userBeforeStatus, userKycStatusAfter: userAfterStatus }
-            : {}),
-        },
-      });
 
       return { success: true };
     } catch (e) {

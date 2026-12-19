@@ -1,20 +1,20 @@
 import type { PositionHealth, LiquidationReadiness } from '@akkuea/shared';
-import type { BorrowPosition } from '../db/schema';
 import { RiskMonitoringService } from '../services/RiskMonitoringService';
-import { lendingRepository } from '../repositories/LendingRepository';
+import { lendingRepository, type BorrowPositionWithPool } from '../repositories/LendingRepository';
 import { NotificationService } from '../services/NotificationService';
-import { OracleService } from '../services/OracleService';
+import { RiskMonitoringPriceService } from '../services/RiskMonitoringPriceService';
 import { ApiError } from '../errors/ApiError';
 
 export class RiskMonitoringController {
   private static service = new RiskMonitoringService();
+  private static priceService = new RiskMonitoringPriceService();
   private static notificationService = new NotificationService();
   // Last risk level we notified about, per position. Used to notify only on transitions.
   private static lastNotifiedLevel = new Map<string, string>();
 
   /** Read-only: assesses positions. Sends NO notifications. */
   static async assessAllPositions(): Promise<PositionHealth[]> {
-    let positions: BorrowPosition[];
+    let positions: BorrowPositionWithPool[];
     try {
       positions = await this.getAllBorrowPositions();
     } catch {
@@ -22,8 +22,8 @@ export class RiskMonitoringController {
       return [];
     }
 
-    const collateralPrices = await this.getCollateralPrices(positions);
-    return await this.service.assessPositions(positions, collateralPrices);
+    const assetPrices = await this.getAssetPrices(positions);
+    return await this.service.assessPositions(positions, assetPrices);
   }
 
   /** Used by the monitoring job / POST route. Notifies borrowers only on risk-level transitions. */
@@ -87,25 +87,17 @@ export class RiskMonitoringController {
     return this.service.getCollateralRatioHistory(positionId, startDate, endDate);
   }
 
-  private static async getAllBorrowPositions(): Promise<BorrowPosition[]> {
+  private static async getAllBorrowPositions(): Promise<BorrowPositionWithPool[]> {
     return await lendingRepository.getAllBorrowPositions();
   }
 
-  private static async getCollateralPrices(
-    positions: BorrowPosition[],
-  ): Promise<Map<string, number>> {
-    const prices = new Map<string, number>();
-    const assetAddresses = [...new Set(positions.map((p) => p.collateralAsset))];
-
-    for (const assetAddress of assetAddresses) {
-      try {
-        const valuation = await OracleService.getLatestValuation(assetAddress);
-        prices.set(assetAddress, valuation.price);
-      } catch {
-        prices.set(assetAddress, 1.0); // fallback when no oracle data exists for this asset
-      }
-    }
-
-    return prices;
+  private static async getAssetPrices(
+    positions: BorrowPositionWithPool[],
+  ): Promise<Map<string, { price: bigint } | { reason: string }>> {
+    const assetAddresses = positions.flatMap((position) => [
+      position.collateralAsset,
+      position.poolAssetAddress,
+    ]);
+    return this.priceService.getPrices(assetAddresses);
   }
 }

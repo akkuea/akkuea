@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'bun:test';
 import {
+  MAX_TRANSACTION_AMOUNT_UNITS,
   PAYMENT_TOKEN_DECIMALS,
   PRICE_PER_SHARE_DECIMALS,
+  fitsTransactionAmount,
   formatTokenUnits,
   pricePerShareToTokenUnits,
   purchaseTotalToTokenUnits,
@@ -135,6 +137,28 @@ describe('paymentAmount', () => {
       const [integerPart, fractionalPart] = formatted.split('.');
       expect(fractionalPart).toHaveLength(7);
       expect(integerPart!.length).toBeLessThanOrEqual(13);
+    });
+  });
+
+  describe('fitsTransactionAmount', () => {
+    it('accepts amounts up to the decimal(20, 7) limit in token units', () => {
+      expect(fitsTransactionAmount(0n)).toBe(true);
+      expect(fitsTransactionAmount(MAX_TRANSACTION_AMOUNT_UNITS)).toBe(true);
+      expect(fitsTransactionAmount(MAX_TRANSACTION_AMOUNT_UNITS + 1n)).toBe(false);
+      expect(fitsTransactionAmount(-1n)).toBe(false);
+    });
+
+    it('rejects a listing whose full sale reaches 10^13 USD', () => {
+      // 2,000,000 shares at 5,000,000.00 USD = 10,000,000,000,000.00 USD,
+      // which is 10^20 token units and overflows decimal(20, 7).
+      const total = purchaseTotalToTokenUnits('5000000.00', 2_000_000);
+      expect(total).toBe(10n ** 20n);
+      expect(fitsTransactionAmount(total)).toBe(false);
+    });
+
+    it('accepts the largest purchase below the limit', () => {
+      const total = purchaseTotalToTokenUnits('9999999.99', 1_000_000);
+      expect(fitsTransactionAmount(total)).toBe(true);
     });
   });
 });

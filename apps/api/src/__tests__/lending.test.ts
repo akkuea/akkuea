@@ -373,29 +373,37 @@ describe('Lending Routes', () => {
   });
 });
 
-describe('LendingController.createPool', () => {
+describe('LendingController pool creation and confirmation', () => {
   const original = {
     create: lendingRepository.create,
     update: lendingRepository.update,
+    findById: lendingRepository.findById,
     createLendingPool: stellarService.createLendingPool,
+    getSorobanTransactionOutcome: stellarService.getSorobanTransactionOutcome,
     logAction: auditService.logAction,
     invalidate: cacheService.invalidate,
   };
 
   let createMock: ReturnType<typeof mock>;
   let updateMock: ReturnType<typeof mock>;
+  let findByIdMock: ReturnType<typeof mock>;
   let createPoolMock: ReturnType<typeof mock>;
+  let txOutcomeMock: ReturnType<typeof mock>;
   let logActionMock: ReturnType<typeof mock>;
 
   beforeEach(() => {
     createMock = mock(async (data: Record<string, unknown>) => ({ id: VALID_UUID, ...data }));
     updateMock = mock(async (id: string, data: Record<string, unknown>) => ({ id, ...data }));
+    findByIdMock = mock(async (id: string) => ({ id }));
     createPoolMock = mock(async () => ({ txHash: 'a'.repeat(64), status: 'success' as const }));
+    txOutcomeMock = mock(async () => 'success' as const);
     logActionMock = mock(async () => undefined);
 
     (lendingRepository as any).create = createMock;
     (lendingRepository as any).update = updateMock;
+    (lendingRepository as any).findById = findByIdMock;
     (stellarService as any).createLendingPool = createPoolMock;
+    (stellarService as any).getSorobanTransactionOutcome = txOutcomeMock;
     (auditService as any).logAction = logActionMock;
     (cacheService as any).invalidate = mock(async () => undefined);
   });
@@ -403,7 +411,9 @@ describe('LendingController.createPool', () => {
   afterAll(() => {
     (lendingRepository as any).create = original.create;
     (lendingRepository as any).update = original.update;
+    (lendingRepository as any).findById = original.findById;
     (stellarService as any).createLendingPool = original.createLendingPool;
+    (stellarService as any).getSorobanTransactionOutcome = original.getSorobanTransactionOutcome;
     (auditService as any).logAction = original.logAction;
     (cacheService as any).invalidate = original.invalidate;
   });
@@ -423,7 +433,7 @@ describe('LendingController.createPool', () => {
 
     expect(response.status).toBe(201);
     expect(createMock).toHaveBeenCalledTimes(1);
-    expect(createMock.mock.calls[0][0]).toMatchObject({
+    expect(createMock.mock.calls[0]?.[0]).toMatchObject({
       collateralFactor: '0.75',
       liquidationThreshold: '0.80',
       liquidationPenalty: '0.05',
@@ -431,7 +441,7 @@ describe('LendingController.createPool', () => {
     });
 
     expect(createPoolMock).toHaveBeenCalledTimes(1);
-    expect(createPoolMock.mock.calls[0][0]).toMatchObject({
+    expect(createPoolMock.mock.calls[0]?.[0]).toMatchObject({
       poolId: VALID_UUID,
       assetAddress: TEST_CONTRACT_ID,
       collateralFactor: 750000000000000000n,
@@ -468,11 +478,72 @@ describe('LendingController.createPool', () => {
     expect(logActionMock).not.toHaveBeenCalled();
   });
 
-  it('does not report a failure when the create_pool result is unknown', async () => {
+  it('stores the submitted hash and leaves the row inactive when the create_pool result is unknown', async () => {
     createPoolMock.mockResolvedValueOnce({ txHash: 'c'.repeat(64), status: 'unknown' });
 
     const response = await LendingController.createPool({
       body: validPoolBody,
+      headers: { 'x-operator-wallet': TEST_WALLET },
+    });
+
+    expect(response.status).toBe(202);
+    expect(updateMock).toHaveBeenCalledWith(VALID_UUID, { creationTxHash: 'c'.repeat(64) });
+    expect(logActionMock).not.toHaveBeenCalled();
+  });
+
+  it('activates the row when a pending create_pool is confirmed on chain', async () => {
+    findByIdMock.mockResolvedValueOnce({
+      id: VALID_UUID,
+      isActive: false,
+      creationTxHash: 'c'.repeat(64),
+    });
+    txOutcomeMock.mockResolvedValueOnce('success');
+
+    const response = await LendingController.confirmPoolCreation({
+      params: { id: VALID_UUID },
+      headers: { 'x-operator-wallet': TEST_WALLET },
+    });
+
+    expect(response.status).toBe(200);
+    expect(updateMock).toHaveBeenCalledWith(VALID_UUID, { isActive: true });
+    expect(logActionMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        actor: TEST_WALLET,
+        action: 'lending.pool_create',
+        entityId: VALID_UUID,
+      }),
+    );
+  });
+
+  it('leaves the row inactive when the confirmed transaction failed', async () => {
+    findByIdMock.mockResolvedValueOnce({
+      id: VALID_UUID,
+      isActive: false,
+      creationTxHash: 'd'.repeat(64),
+    });
+    txOutcomeMock.mockResolvedValueOnce('failed');
+
+    await expect(
+      LendingController.confirmPoolCreation({
+        params: { id: VALID_UUID },
+        headers: { 'x-operator-wallet': TEST_WALLET },
+      }),
+    ).rejects.toMatchObject({ statusCode: 502 });
+
+    expect(updateMock).not.toHaveBeenCalled();
+    expect(logActionMock).not.toHaveBeenCalled();
+  });
+
+  it('reports a pending confirmation without activating the row', async () => {
+    findByIdMock.mockResolvedValueOnce({
+      id: VALID_UUID,
+      isActive: false,
+      creationTxHash: 'e'.repeat(64),
+    });
+    txOutcomeMock.mockResolvedValueOnce('pending');
+
+    const response = await LendingController.confirmPoolCreation({
+      params: { id: VALID_UUID },
       headers: { 'x-operator-wallet': TEST_WALLET },
     });
 

@@ -76,7 +76,7 @@ export const CreatePoolDto = z
 
 /** Scales a validated fraction ("0.75") to the contract's PRECISION i128. */
 function toPrecision(fraction: string): bigint {
-  const [whole, decimals = ''] = fraction.split('.');
+  const [whole = '0', decimals = ''] = fraction.split('.');
   return BigInt(whole) * PRECISION + BigInt((decimals + '0'.repeat(18)).slice(0, 18));
 }
 

@@ -387,7 +387,7 @@ export class StellarService {
     prepared.sign(Keypair.fromSecret(params.adminSecret));
 
     const sent = await rpc.sendTransaction(prepared);
-    if (sent.status === SorobanRpc.Api.SendTransactionStatus.ERROR) {
+    if (sent.status === 'ERROR') {
       throw ApiError.badRequest('Soroban rejected the create_pool transaction');
     }
 
@@ -414,6 +414,27 @@ export class StellarService {
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
     return 'unknown';
+  }
+
+  /**
+   * Reads a submitted transaction from Soroban RPC and reports its verdict.
+   * `pending` covers both "not yet included" and "not found" so a caller can
+   * retry rather than treating a slow network as a failure. Used to confirm a
+   * create_pool that was still pending when it was submitted.
+   */
+  async getSorobanTransactionOutcome(txHash: string): Promise<'success' | 'failed' | 'pending'> {
+    if (!/^[0-9a-fA-F]{64}$/.test(txHash)) {
+      throw ApiError.badRequest('Transaction hash must be a 64-character hex string');
+    }
+
+    const response = await this.getSorobanRpcServer().getTransaction(txHash);
+    if (response.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
+      return 'success';
+    }
+    if (response.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
+      return 'failed';
+    }
+    return 'pending';
   }
 
   /**

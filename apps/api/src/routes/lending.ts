@@ -195,6 +195,28 @@ export const lendingRoutes = new Elysia({ prefix: '/lending' })
       ),
   )
 
+  // POST /pools/:id/confirm-creation - Confirm a pending create_pool (operator
+  // only). No idempotency: the point is to re-check Soroban RPC on each call,
+  // so a cached 2xx would defeat it.
+  .group('', (app) =>
+    app
+      .use(internalKeyAuth)
+      .use(validate({ params: poolIdParamSchema }))
+      .post(
+        '/pools/:id/confirm-creation',
+        async (ctx) => LendingController.confirmPoolCreation(ctx),
+        {
+          beforeHandle: [rateLimit()],
+          detail: {
+            summary: 'Confirm a lending pool creation',
+            description:
+              'Check the submitted create_pool transaction on chain and activate the pool (operator access required)',
+            tags: ['Lending'],
+          },
+        },
+      ),
+  )
+
   // POST /pools/:id/deposit - Deposit into pool (auth required)
   .group('', (app) =>
     app

@@ -148,8 +148,12 @@ export class LendingController {
     if (submitted.status === 'unknown') {
       // The transaction may still land. Reporting a failure would release the
       // idempotency key and let a retry submit create_pool a second time, so
-      // the row stays inactive and the submitted hash is returned instead.
-      return this.jsonResponse({ ...pool, creationTxHash: submitted.txHash }, 202);
+      // the row stays inactive with the submitted hash stored. The operator
+      // confirms it later with confirmPoolCreation.
+      const pending = await lendingRepository.update(pool.id, {
+        creationTxHash: submitted.txHash,
+      });
+      return this.jsonResponse(pending, 202);
     }
 
     const activated = await lendingRepository.update(pool.id, {
@@ -167,6 +171,66 @@ export class LendingController {
 
     await cacheService.invalidate(`${POOLS_CACHE_PREFIX}*`);
     return this.jsonResponse(activated, 201);
+  }
+
+  /**
+   * Confirms an on-chain create_pool that was still pending when it was
+   * submitted. Reads the hash stored on the inactive row and activates it once
+   * Soroban RPC reports success, so a create_pool that landed after the submit
+   * poll window is not left inactive forever. Operator only, same guard as
+   * createPool.
+   */
+  static async confirmPoolCreation(ctx: {
+    params: { id: string };
+    headers: Record<string, string | undefined>;
+  }): Promise<Response> {
+    const operatorWallet = ctx.headers['x-operator-wallet'];
+    if (!operatorWallet || !/^G[A-Z2-7]{55}$/.test(operatorWallet)) {
+      throw new ApiError(401, 'UNAUTHORIZED', 'Verified operator identity is required');
+    }
+
+    const { id } = ctx.params;
+    const pool = await lendingRepository.findById(id);
+    if (!pool) {
+      throw new ApiError(404, 'NOT_FOUND', `Pool with id ${id} not found`);
+    }
+    if (pool.isActive) {
+      return this.jsonResponse(pool);
+    }
+
+    const txHash = pool.creationTxHash;
+    if (!txHash) {
+      throw new ApiError(
+        409,
+        'NO_PENDING_TX',
+        `Pool ${id} has no submitted create_pool transaction to confirm`,
+      );
+    }
+
+    const outcome = await stellarService.getSorobanTransactionOutcome(txHash);
+    if (outcome === 'failed') {
+      throw new ApiError(502, 'CHAIN_REJECTED', 'The create_pool transaction failed on chain', {
+        poolId: pool.id,
+        txHash,
+      });
+    }
+    if (outcome !== 'success') {
+      // Not included yet; the caller can confirm again.
+      return this.jsonResponse(pool, 202);
+    }
+
+    const activated = await lendingRepository.update(pool.id, { isActive: true });
+
+    await auditService.logAction({
+      actor: operatorWallet,
+      action: 'lending.pool_create',
+      entityType: 'lending_pool',
+      entityId: pool.id,
+      afterValue: { ...activated, txHash },
+    });
+
+    await cacheService.invalidate(`${POOLS_CACHE_PREFIX}*`);
+    return this.jsonResponse(activated);
   }
 
   /**

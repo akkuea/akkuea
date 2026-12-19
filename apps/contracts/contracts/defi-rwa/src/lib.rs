@@ -17,11 +17,12 @@ mod storage;
 // Public re-exports for consumers and tests
 pub use lending::{
     events::{
-        BadDebtWrittenOffEvent, DepositEvent, PoolCreatedEvent, ReservesWithdrawnEvent,
-        WithdrawEvent,
+        BadDebtWrittenOffEvent, DepositEvent, PoolCollateralAllowlistEvent, PoolCreatedEvent,
+        ReservesWithdrawnEvent, WithdrawEvent,
     },
     lending_bump, BorrowPosition, DepositPosition, InterestRateModel, InterestStorage, LendingKey,
-    LendingPool, OraclePriceSnapshot, PoolStorage, PositionStorage, PRECISION, SECONDS_PER_YEAR,
+    LendingPool, OraclePriceSnapshot, PoolStorage, PositionStorage, MAX_POOL_COLLATERAL_ASSETS,
+    PRECISION, SECONDS_PER_YEAR,
 };
 
 pub use access::*;
@@ -69,6 +70,9 @@ mod lending_accounting_tests;
 
 #[cfg(test)]
 mod collateral_management_tests;
+
+#[cfg(test)]
+mod collateral_allowlist_tests;
 
 // ───────────────────────────────────────────────
 // Helper functions
@@ -775,6 +779,9 @@ impl PropertyTokenContract {
         if amount <= 0 || collateral_amount <= 0 {
             panic!("amount and collateral must be positive");
         }
+        if !PoolStorage::is_collateral_allowed(&env, &pool_id, &collateral_asset) {
+            return Err(ContractError::CollateralNotAllowed);
+        }
         let existing = PositionStorage::get_borrow(&env, &borrower, &pool_id);
         if let Some(existing_position) = &existing {
             if existing_position.collateral_asset != collateral_asset {
@@ -1396,6 +1403,60 @@ impl PropertyTokenContract {
     /// Return the debt below which a liquidation may close the whole position.
     pub fn get_min_position_debt(env: Env, pool_id: String) -> i128 {
         PoolStorage::get_min_position_debt(&env, &pool_id)
+    }
+
+    /// Add `asset` to the collateral allowlist for `pool_id`.
+    ///
+    /// * `caller`  - Must be the contract admin.
+    /// * `pool_id` - The lending pool identifier.
+    /// * `asset`   - Collateral asset address to allow for new borrows.
+    ///
+    /// No-op if `asset` is already listed. Returns `PoolNotFound` when the pool
+    /// does not exist and `CollateralAllowlistFull` when the pool already has
+    /// `MAX_POOL_COLLATERAL_ASSETS` entries.
+    pub fn allow_pool_collateral(
+        env: Env,
+        caller: Address,
+        pool_id: String,
+        asset: Address,
+    ) -> Result<(), ContractError> {
+        require_admin(&env, &caller);
+        if !PoolStorage::exists(&env, &pool_id) {
+            return Err(ContractError::PoolNotFound);
+        }
+        if PoolStorage::allow_collateral(&env, &pool_id, &asset)? {
+            lending_events::emit_pool_collateral_allowlist(&env, &pool_id, &asset, true);
+        }
+        Ok(())
+    }
+
+    /// Remove `asset` from the collateral allowlist for `pool_id`.
+    ///
+    /// * `caller`  - Must be the contract admin.
+    /// * `pool_id` - The lending pool identifier.
+    /// * `asset`   - Collateral asset address to disallow for new borrows.
+    ///
+    /// Existing positions backed by `asset` remain repayable and liquidatable.
+    /// Returns `PoolNotFound` when the pool does not exist.
+    pub fn disallow_pool_collateral(
+        env: Env,
+        caller: Address,
+        pool_id: String,
+        asset: Address,
+    ) -> Result<(), ContractError> {
+        require_admin(&env, &caller);
+        if !PoolStorage::exists(&env, &pool_id) {
+            return Err(ContractError::PoolNotFound);
+        }
+        if PoolStorage::disallow_collateral(&env, &pool_id, &asset) {
+            lending_events::emit_pool_collateral_allowlist(&env, &pool_id, &asset, false);
+        }
+        Ok(())
+    }
+
+    /// Return the collateral assets currently allowed for new borrows on `pool_id`.
+    pub fn get_pool_collateral_allowlist(env: Env, pool_id: String) -> Vec<Address> {
+        PoolStorage::get_collateral_allowlist(&env, &pool_id)
     }
 
     pub fn accrue_interest(env: Env, pool_id: String) -> Result<(), ContractError> {

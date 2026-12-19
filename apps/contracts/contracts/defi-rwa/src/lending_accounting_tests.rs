@@ -96,6 +96,8 @@ fn setup_accounting() -> AccountingSetup<'static> {
         &500_000_000_000_000_000_i128,
         &1000_u32,
     );
+    client.allow_pool_collateral(&admin, &pool_id, &collateral);
+    client.allow_pool_collateral(&admin, &pool_id, &other_collateral);
     client.set_oracle(&oracle, &admin);
     client.set_oracle_config(&admin, &u64::MAX, &0_i128);
 
@@ -366,6 +368,8 @@ fn reserve_withdrawal_cannot_spend_borrower_collateral_in_the_pool_asset() {
     let recipient = Address::generate(&s.env);
     let collateral = 5_000_000_000_i128;
     deposit(&s, &depositor, 1_000_000_000);
+    s.client
+        .allow_pool_collateral(&s.admin, &s.pool_id, &s.asset);
     StellarAssetClient::new(&s.env, &s.asset).mint(&borrower, &collateral);
     s.client.borrow(
         &borrower,
@@ -1078,6 +1082,7 @@ fn liquidation_outcome(pool_decimals: u32, collateral_decimals: u32) -> (i128, i
         &500_000_000_000_000_000_i128,
         &1000_u32,
     );
+    client.allow_pool_collateral(&admin, &pool_id, &collateral);
     client.set_oracle(&oracle, &admin);
     client.set_oracle_config(&admin, &u64::MAX, &0_i128);
     let set = |asset: &Address, price: i128| {

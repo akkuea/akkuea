@@ -223,11 +223,13 @@ fn value_position(
     collateral_asset: &Address,
     collateral_amount: i128,
     debt: i128,
+    purpose: PricePurpose,
 ) -> Result<PositionValuation, ContractError> {
     let pool_decimals = Valuation::pool_asset_decimals(env, &pool.id, &pool.asset_address);
-    let pool_price = PriceOracle::try_get_price(env, &pool.asset_address)?;
+    let pool_price =
+        PriceOracle::try_get_price_for_purpose(env, &pool.asset_address, purpose)?;
     let collateral_decimals = Valuation::collateral_decimals(env, collateral_asset);
-    let collateral_price = PriceOracle::try_get_price(env, collateral_asset)?;
+    let collateral_price = PriceOracle::try_get_price_for_purpose(env, collateral_asset, purpose)?;
     Ok(PositionValuation {
         collateral_price,
         collateral_decimals,
@@ -807,6 +809,7 @@ impl PropertyTokenContract {
             &collateral_asset,
             combined_collateral,
             combined_debt,
+            PricePurpose::RiskIncrease,
         )?;
 
         // Enforce max borrow based on collateral factor (LTV), in value terms
@@ -948,6 +951,7 @@ impl PropertyTokenContract {
             &position.collateral_asset,
             position.collateral_amount,
             current_debt,
+            PricePurpose::Liquidation,
         )?;
         let health_factor = PositionStorage::calculate_health_factor(
             valuation.collateral_value,
@@ -1326,6 +1330,7 @@ impl PropertyTokenContract {
             &position.collateral_asset,
             remaining_collateral,
             debt,
+            PricePurpose::RiskIncrease,
         )?;
         if valuation.debt_value > max_borrow_value(&pool, &valuation)? {
             return Err(ContractError::CollateralFactorExceeded);
@@ -1528,6 +1533,32 @@ impl PropertyTokenContract {
         PriceOracle::set_min_price(&env, min_price);
     }
 
+    /// Configure the oracle price deviation guard.
+    ///
+    /// * `max_deviation_bps` – maximum allowed deviation from the median of
+    ///   recent records, in basis points. `0` disables the check (default).
+    ///   When enabled it must be within `50..=5000`.
+    /// * `records` – number of earlier fresh records the reference median is
+    ///   built from (does not count the latest record). When enabled it must
+    ///   be within `3..=10`.
+    pub fn set_oracle_deviation_config(
+        env: Env,
+        caller: Address,
+        max_deviation_bps: u32,
+        records: u32,
+    ) {
+        caller.require_auth();
+        AdminControl::require_admin(&env, &caller).unwrap_or_else(|e| panic_with_error!(&env, e));
+        PriceOracle::set_deviation_config(&env, max_deviation_bps, records)
+            .unwrap_or_else(|e| panic_with_error!(&env, e));
+    }
+
+    /// Return the current oracle deviation guard configuration:
+    /// `(max_deviation_bps, records)`.
+    pub fn get_oracle_deviation_config(env: Env) -> (u32, u32) {
+        PriceOracle::get_deviation_config(&env)
+    }
+
     // ─── Query Views ────────────────────────────
 
     /// Return the current oracle guardrail parameters: `(max_age, min_price)`.
@@ -1601,6 +1632,7 @@ impl PropertyTokenContract {
             &position.collateral_asset,
             position.collateral_amount,
             current_debt,
+            PricePurpose::Liquidation,
         )?;
 
         PositionStorage::calculate_health_factor(

@@ -60,12 +60,18 @@ pub enum ContractError {
     CollateralFactorExceeded = 37,
     /// The position would end below the minimum health factor `borrow` enforces
     HealthFactorTooLow = 38,
+    /// Oracle deviation configuration is out of the allowed range
+    InvalidOracleDeviationConfig = 39,
+    /// Oracle price history is missing, too short, or does not contain the latest record
+    InsufficientPriceHistory = 40,
+    /// Latest oracle price deviates too far from the recent price reference
+    PriceDeviation = 41,
     /// The collateral asset is not on this pool's allowlist
-    CollateralNotAllowed = 39,
+    CollateralNotAllowed = 42,
     /// The pool's collateral allowlist has reached its maximum size
-    CollateralAllowlistFull = 40,
+    CollateralAllowlistFull = 43,
     /// The requested lending pool does not exist
-    PoolNotFound = 41,
+    PoolNotFound = 44,
 }
 
 pub struct AdminControl;

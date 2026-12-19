@@ -874,7 +874,8 @@ export class StellarService {
           collateralFactor: this.asBigInt(args[5]),
           liquidationThreshold: this.asBigInt(args[6]),
           liquidationPenalty: this.asBigInt(args[7]),
-          reserveFactor: this.asNumber(args[8]),
+          closeFactor: this.asBigInt(args[8]),
+          reserveFactor: this.asNumber(args[9]),
         });
       case 'deposit':
         return lendingClient.deposit({

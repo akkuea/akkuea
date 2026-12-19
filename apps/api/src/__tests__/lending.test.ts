@@ -822,7 +822,7 @@ describe.skipIf(!process.env.DATABASE_URL)('Lending Integration Tests (DB requir
       ]);
 
       const migrationSql = readFileSync(
-        resolve(import.meta.dir, '../../drizzle/migrations/0020_unique_deposit_position.sql'),
+        resolve(import.meta.dir, '../../drizzle/migrations/0021_unique_deposit_position.sql'),
         'utf8',
       );
       for (const statement of migrationSql.split('--> statement-breakpoint')) {

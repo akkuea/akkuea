@@ -49,8 +49,28 @@ export const RepayDto = z.object({
   amount: positiveAmountSchema,
 });
 
+/**
+ * Liquidate (chain-confirmed reconciliation) request schema.
+ * Requires the hash of an already-submitted on-chain `liquidate` transaction.
+ */
+export const LiquidateDto = z.object({
+  txHash: z
+    .string()
+    .regex(/^[0-9a-fA-F]{64}$/, 'txHash must be a 64-character hex string'),
+});
+
+/**
+ * Legacy pool link request schema.
+ * Maps a database pool to an on-chain pool_id that differs from its UUID.
+ */
+export const ContractPoolLinkDto = z.object({
+  contractPoolId: z.string().min(1, 'contractPoolId is required').max(255),
+});
+
 export type CreatePoolInput = z.infer<typeof CreatePoolDto>;
 export type DepositInput = z.infer<typeof DepositDto>;
 export type WithdrawInput = z.infer<typeof WithdrawDto>;
 export type BorrowInput = z.infer<typeof BorrowDto>;
 export type RepayInput = z.infer<typeof RepayDto>;
+export type LiquidateInput = z.infer<typeof LiquidateDto>;
+export type ContractPoolLinkInput = z.infer<typeof ContractPoolLinkDto>;

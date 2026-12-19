@@ -148,6 +148,13 @@
       "when": 1797567534379,
       "tag": "0020_idempotency_request_hash",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1797610850562,
+      "tag": "0021_kyc_document_type_other_and_unique",
+      "breakpoints": true
     }
   ]
 }

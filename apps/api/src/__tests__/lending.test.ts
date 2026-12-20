@@ -48,9 +48,9 @@ describe('Lending DTO Validation', () => {
     });
 
     it('should reject an account address for assetAddress', () => {
-      expect(
-        CreatePoolDto.safeParse({ ...validPoolBody, assetAddress: TEST_WALLET }).success,
-      ).toBe(false);
+      expect(CreatePoolDto.safeParse({ ...validPoolBody, assetAddress: TEST_WALLET }).success).toBe(
+        false,
+      );
     });
 
     it('should reject a collateral factor above 1', () => {
@@ -70,9 +70,9 @@ describe('Lending DTO Validation', () => {
     });
 
     it('should reject a liquidation penalty above the cap', () => {
-      expect(
-        CreatePoolDto.safeParse({ ...validPoolBody, liquidationPenalty: '0.6' }).success,
-      ).toBe(false);
+      expect(CreatePoolDto.safeParse({ ...validPoolBody, liquidationPenalty: '0.6' }).success).toBe(
+        false,
+      );
     });
 
     it('should reject a close factor of 0', () => {

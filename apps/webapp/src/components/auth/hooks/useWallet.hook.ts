@@ -172,6 +172,25 @@ export const useWallet = () => {
 
   useEffect(() => {
     const current = useAuthenticationStore.getState();
+    if (!current.isConnected || current.selectedWalletId !== "stellar-wallets-kit") {
+      return;
+    }
+    const provider = walletRegistry.get("stellar-wallets-kit");
+    if (!(provider instanceof StellarWalletsKitProvider)) return;
+    void provider
+      .restore(current.network === "mainnet" ? Networks.PUBLIC : Networks.TESTNET)
+      .then((restored) => {
+        if (!restored) {
+          useAuthenticationStore.getState().resetSession();
+        }
+      })
+      .catch(() => {
+        useAuthenticationStore.getState().resetSession();
+      });
+  }, []);
+
+  useEffect(() => {
+    const current = useAuthenticationStore.getState();
     if (
       current.selectedWalletId &&
       !walletRegistry.get(current.selectedWalletId)
@@ -316,6 +335,7 @@ export const useWallet = () => {
   useEffect(() => {
     const verifyConnection = async () => {
       if (!isConnected) return;
+      const current = useAuthenticationStore.getState();
 
       // Only the raw kit lacks connection events. A registered provider
       // (privy, smart-account-kit) manages its own session state, so skip it.
@@ -328,16 +348,22 @@ export const useWallet = () => {
 
       const kit = getWalletKit();
       if (!kit) return;
+      if (
+        current.selectedWalletId === "stellar-wallets-kit" &&
+        !(kit instanceof StellarWalletsKitProvider)
+      ) {
+        return;
+      }
 
       try {
         const [{ address: currentAddress }, { networkPassphrase }] =
-          await Promise.all([kit.getAddress(), kit.getNetwork()]);
+          await Promise.all([kit.fetchAddress(), kit.getNetwork()]);
 
         const expectedPassphrase =
           network === "mainnet" ? Networks.PUBLIC : Networks.TESTNET;
 
         if (
-          currentAddress !== address ||
+          currentAddress !== current.address ||
           networkPassphrase !== expectedPassphrase
         ) {
           if (currentAddress !== address) {
@@ -577,6 +603,19 @@ export const useWallet = () => {
     const provider = store.selectedWalletId
       ? walletRegistry.get(store.selectedWalletId)
       : undefined;
+    const current = useAuthenticationStore.getState();
+
+    if (provider instanceof StellarWalletsKitProvider) {
+      const restored = await provider
+        .restore(
+          current.network === "mainnet" ? Networks.PUBLIC : Networks.TESTNET,
+        )
+        .catch(() => false);
+      if (restored) {
+        store.clearReconnectionPrompt();
+        return;
+      }
+    }
 
     if (provider) {
       await connectWith(provider.id);

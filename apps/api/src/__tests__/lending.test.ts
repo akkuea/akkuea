@@ -4,8 +4,11 @@ import { lendingRoutes } from '../routes/lending';
 import { errorHandler } from '../middleware/errorHandler';
 import { CreatePoolDto, DepositDto, WithdrawDto, BorrowDto, RepayDto } from '../dto/lending.dto';
 import jwt from 'jsonwebtoken';
+import { StrKey } from '@stellar/stellar-sdk';
 import { VALID_STELLAR_ADDRESS, VALID_UUID } from '@akkuea/shared';
 const TEST_WALLET = 'GCO5CVUVFNX4KZQMYCALTJ5QSG6USOVLFQ74AQCCX7TGJKBNZ33KC5ZC'; // Unique wallet for lending tests
+const VALID_CONTRACT_ID = StrKey.encodeContract(Buffer.alloc(32));
+const MALFORMED_CONTRACT_ID = VALID_CONTRACT_ID.slice(0, -1) + 'A';
 
 describe('Lending DTO Validation', () => {
   describe('CreatePoolDto', () => {
@@ -69,13 +72,31 @@ describe('Lending DTO Validation', () => {
   });
 
   describe('BorrowDto', () => {
-    it('should accept valid borrow data', () => {
+    it('should accept valid borrow data with a contract ID collateral asset', () => {
+      const result = BorrowDto.safeParse({
+        borrowAmount: '1000',
+        collateralAmount: '1500',
+        collateralAsset: VALID_CONTRACT_ID,
+      });
+      expect(result.success).toBe(true);
+    });
+
+    it('should reject a G account as collateral asset', () => {
       const result = BorrowDto.safeParse({
         borrowAmount: '1000',
         collateralAmount: '1500',
         collateralAsset: VALID_STELLAR_ADDRESS,
       });
-      expect(result.success).toBe(true);
+      expect(result.success).toBe(false);
+    });
+
+    it('should reject a malformed contract ID as collateral asset', () => {
+      const result = BorrowDto.safeParse({
+        borrowAmount: '1000',
+        collateralAmount: '1500',
+        collateralAsset: MALFORMED_CONTRACT_ID,
+      });
+      expect(result.success).toBe(false);
     });
 
     it('should reject missing collateral asset', () => {
@@ -234,11 +255,59 @@ describe('Lending Routes', () => {
           body: JSON.stringify({
             borrowAmount: '1000',
             collateralAmount: '1500',
-            collateralAsset: TEST_WALLET,
+            collateralAsset: VALID_CONTRACT_ID,
           }),
         }),
       );
       expect(response.status).toBe(401);
+    });
+
+    it('should reject a G account as collateral asset with 400', async () => {
+      const validToken = jwt.sign(
+        { id: VALID_UUID, walletAddress: VALID_STELLAR_ADDRESS },
+        process.env.JWT_SECRET || 'super-secret-default-key-for-dev',
+      );
+      const response = await app.handle(
+        new Request(`http://localhost/lending/pools/${VALID_UUID}/borrow`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${validToken}`,
+          },
+          body: JSON.stringify({
+            borrowAmount: '1000',
+            collateralAmount: '1500',
+            collateralAsset: VALID_STELLAR_ADDRESS,
+          }),
+        }),
+      );
+      expect(response.status).toBe(400);
+      const body = await response.json();
+      expect(body.error).toBe('VALIDATION_ERROR');
+    });
+
+    it('should reject a malformed contract ID with 400', async () => {
+      const validToken = jwt.sign(
+        { id: VALID_UUID, walletAddress: VALID_STELLAR_ADDRESS },
+        process.env.JWT_SECRET || 'super-secret-default-key-for-dev',
+      );
+      const response = await app.handle(
+        new Request(`http://localhost/lending/pools/${VALID_UUID}/borrow`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${validToken}`,
+          },
+          body: JSON.stringify({
+            borrowAmount: '1000',
+            collateralAmount: '1500',
+            collateralAsset: MALFORMED_CONTRACT_ID,
+          }),
+        }),
+      );
+      expect(response.status).toBe(400);
+      const body = await response.json();
+      expect(body.error).toBe('VALIDATION_ERROR');
     });
 
     it('should reject invalid body', async () => {
@@ -436,7 +505,7 @@ describe.skipIf(!process.env.DATABASE_URL)('Lending Integration Tests (DB requir
         body: JSON.stringify({
           borrowAmount: '300',
           collateralAmount: '500',
-          collateralAsset: VALID_STELLAR_ADDRESS,
+          collateralAsset: VALID_CONTRACT_ID,
         }),
       }),
     );

@@ -18,9 +18,9 @@ export interface DepositPayload {
  */
 export interface BorrowPayload {
   userAddress: string;
-  collateralAmount: number;
+  collateralAmount: string;
   collateralAsset: string;
-  borrowAmount: number;
+  borrowAmount: string;
 }
 
 export interface WithdrawPayload {
@@ -83,8 +83,8 @@ export const lendingApi = {
     const response = await apiClient.post<BorrowPosition>(
       `/lending/pools/${poolId}/borrow`,
       {
-        borrowAmount: payload.borrowAmount.toString(),
-        collateralAmount: payload.collateralAmount.toString(),
+        borrowAmount: payload.borrowAmount,
+        collateralAmount: payload.collateralAmount,
         collateralAsset: payload.collateralAsset,
       },
       {

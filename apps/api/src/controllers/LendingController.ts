@@ -193,6 +193,14 @@ export class LendingController {
       throw new ApiError(404, 'NOT_FOUND', `Active pool with id ${poolId} not found`);
     }
 
+    if (collateralAsset === pool.assetAddress) {
+      throw new ApiError(
+        400,
+        'VALIDATION_ERROR',
+        'Collateral asset cannot be the pool\'s own asset',
+      );
+    }
+
     if (parseFloat(pool.availableLiquidity) < parseFloat(borrowAmount)) {
       throw new ApiError(400, 'INSUFFICIENT_LIQUIDITY', 'Insufficient liquidity in pool');
     }

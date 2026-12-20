@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import { stellarAddressSchema, positiveAmountSchema } from '@akkuea/shared';
+import {
+  stellarAddressSchema,
+  contractIdSchema,
+  positiveAmountSchema,
+} from '@akkuea/shared';
 
 /**
  * Decimal string that allows zero (for rates/factors)
@@ -39,7 +43,7 @@ export const WithdrawDto = z.object({
 export const BorrowDto = z.object({
   borrowAmount: positiveAmountSchema,
   collateralAmount: positiveAmountSchema,
-  collateralAsset: stellarAddressSchema,
+  collateralAsset: contractIdSchema,
 });
 
 /**

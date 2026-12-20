@@ -13,7 +13,15 @@
 // and axe.run calls must use the same realm or axe rejects the container.
 import { ensureSharedDom } from "@/test/setupJsdom";
 
-import { describe, it, expect, vi, beforeEach, afterEach } from "bun:test";
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  mock,
+  beforeEach,
+  afterEach,
+} from "bun:test";
 
 // ── Shared mock data ─────────────────────────────────────────────────────────
 
@@ -27,7 +35,7 @@ const MOCK_TX_HASH =
 // ── Module mocks - must be declared before importing the module under test ──
 
 // Mock the soroban-tx helpers so no network calls are made
-vi.mock("@/lib/soroban-tx", () => ({
+mock.module("@/lib/soroban-tx", () => ({
   buildBuyFromTreasuryXdr: vi.fn().mockResolvedValue(MOCK_UNSIGNED_XDR),
   buildBuyFromPlayerXdr: vi.fn().mockResolvedValue(MOCK_UNSIGNED_XDR),
   buildImprovePropertyXdr: vi.fn().mockResolvedValue(MOCK_UNSIGNED_XDR),
@@ -47,24 +55,16 @@ vi.mock("@/lib/soroban-tx", () => ({
 }));
 
 // Mock walletKit to return a controllable signTransaction function
-const {
-  mockSignTransaction,
-  mockGetWalletKit,
-  mockInitializeWalletKit,
-  mockResetWalletKit,
-} =
-  // @ts-expect-error Bun provides vi.hoisted at runtime but its bun:test types omit it.
-  vi.hoisted(() => {
-    const sign = vi.fn().mockResolvedValue({ signedTxXdr: MOCK_SIGNED_XDR });
-    return {
-      mockSignTransaction: sign,
-      mockGetWalletKit: vi.fn(() => ({ signTransaction: sign })),
-      mockInitializeWalletKit: vi.fn(),
-      mockResetWalletKit: vi.fn(),
-    };
-  });
+const mockSignTransaction = vi
+  .fn()
+  .mockResolvedValue({ signedTxXdr: MOCK_SIGNED_XDR });
+const mockGetWalletKit = vi.fn(() => ({
+  signTransaction: mockSignTransaction,
+}));
+const mockInitializeWalletKit = vi.fn();
+const mockResetWalletKit = vi.fn();
 
-vi.mock("@/lib/walletKit", () => ({
+mock.module("@/lib/walletKit", () => ({
   getWalletKit: mockGetWalletKit,
   initializeWalletKit: mockInitializeWalletKit,
   resetWalletKit: mockResetWalletKit,

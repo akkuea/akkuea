@@ -39,31 +39,22 @@ const CONNECTED_ADDRESS =
   "GDVIEWER1234567890123456789012345678901234567890123456";
 const MOCK_UNSIGNED_XDR = "AAAA_UNSIGNED_XDR_BASE64==";
 
-const mockBuildFaucetClaimXdr =
-  // @ts-expect-error Bun provides vi.hoisted at runtime but its bun:test types omit it.
-  vi.hoisted(() => vi.fn().mockResolvedValue("AAAA_UNSIGNED_XDR_BASE64=="));
-vi.mock("@/lib/soroban-tx", () => ({
+const mockBuildFaucetClaimXdr = vi.fn().mockResolvedValue(MOCK_UNSIGNED_XDR);
+mock.module("@/lib/soroban-tx", () => ({
   buildFaucetClaimXdr: mockBuildFaucetClaimXdr,
 }));
 
-const { mockSignAndSubmitTx, mockUseGameWallet } =
-  // @ts-expect-error Bun provides vi.hoisted at runtime but its bun:test types omit it.
-  vi.hoisted(() => {
-    const signAndSubmitTx = vi.fn().mockResolvedValue(undefined);
-    return {
-      mockSignAndSubmitTx: signAndSubmitTx,
-      mockUseGameWallet: vi.fn(
-        (): {
-          address: string | null;
-          signAndSubmitTx: typeof signAndSubmitTx;
-        } => ({
-          address: CONNECTED_ADDRESS,
-          signAndSubmitTx,
-        }),
-      ),
-    };
-  });
-vi.mock("@/hooks/useGameWallet", () => ({
+const mockSignAndSubmitTx = vi.fn().mockResolvedValue(undefined);
+const mockUseGameWallet = vi.fn(
+  (): {
+    address: string | null;
+    signAndSubmitTx: typeof mockSignAndSubmitTx;
+  } => ({
+    address: CONNECTED_ADDRESS,
+    signAndSubmitTx: mockSignAndSubmitTx,
+  }),
+);
+mock.module("@/hooks/useGameWallet", () => ({
   useGameWallet: mockUseGameWallet,
 }));
 

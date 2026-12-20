@@ -31,9 +31,7 @@ function parseCollateralAssets(value: string | undefined): CollateralAsset[] {
 export function getCollateralAssets(): CollateralAsset[] {
   return parseCollateralAssets(
     typeof process !== "undefined" && process.env
-      ? (process.env.NEXT_PUBLIC_COLLATERAL_ASSETS as
-          | string
-          | undefined)
+      ? (process.env.NEXT_PUBLIC_COLLATERAL_ASSETS as string | undefined)
       : undefined,
   );
 }

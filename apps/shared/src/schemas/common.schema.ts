@@ -42,7 +42,7 @@ export const contractIdSchema = z
  * A borrowable collateral asset offered through `NEXT_PUBLIC_COLLATERAL_ASSETS`.
  */
 export const collateralAssetSchema = z.object({
-  symbol: z.string().min(1, 'Asset symbol is required').max(20),
+  symbol: z.string().min(1, "Asset symbol is required").max(20),
   contractId: contractIdSchema,
 });
 

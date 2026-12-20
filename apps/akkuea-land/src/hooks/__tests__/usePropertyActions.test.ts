@@ -36,21 +36,33 @@ vi.mock("@/lib/soroban-tx", () => ({
   buildClaimIncomeXdr: vi.fn().mockResolvedValue(MOCK_UNSIGNED_XDR),
   submitSorobanTx: vi.fn().mockResolvedValue(MOCK_TX_HASH),
   waitForSorobanTx: vi.fn().mockResolvedValue("success"),
+  propertyIdToU32: (propertyId: string) => {
+    const match = /^prop-(\d+)-(\d+)$/.exec(propertyId);
+    if (match) return Number(match[1]) * 20 + Number(match[2]);
+    if (/^\d+$/.test(propertyId)) return Number(propertyId);
+    throw new Error(`Invalid property ID: ${propertyId}`);
+  },
   NETWORK_PASSPHRASE: "Test SDF Network ; September 2015",
   TREASURY_ADDRESS: TREASURY,
 }));
 
 // Mock walletKit to return a controllable signTransaction function
-const mockSignTransaction = vi
-  .fn()
-  .mockResolvedValue({ signedTxXdr: MOCK_SIGNED_XDR });
-
-const mockGetWalletKit = vi.fn(() => ({
-  signTransaction: mockSignTransaction,
-}));
-
-const mockInitializeWalletKit = vi.fn();
-const mockResetWalletKit = vi.fn();
+const {
+  mockSignTransaction,
+  mockGetWalletKit,
+  mockInitializeWalletKit,
+  mockResetWalletKit,
+} =
+  // @ts-expect-error Bun provides vi.hoisted at runtime but its bun:test types omit it.
+  vi.hoisted(() => {
+    const sign = vi.fn().mockResolvedValue({ signedTxXdr: MOCK_SIGNED_XDR });
+    return {
+      mockSignTransaction: sign,
+      mockGetWalletKit: vi.fn(() => ({ signTransaction: sign })),
+      mockInitializeWalletKit: vi.fn(),
+      mockResetWalletKit: vi.fn(),
+    };
+  });
 
 vi.mock("@/lib/walletKit", () => ({
   getWalletKit: mockGetWalletKit,

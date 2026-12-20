@@ -1,9 +1,5 @@
 import { z } from 'zod';
-import {
-  stellarAddressSchema,
-  contractIdSchema,
-  positiveAmountSchema,
-} from '@akkuea/shared';
+import { stellarAddressSchema, contractIdSchema, positiveAmountSchema } from '@akkuea/shared';
 
 /**
  * Decimal string that allows zero (for rates/factors)

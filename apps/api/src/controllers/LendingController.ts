@@ -197,7 +197,7 @@ export class LendingController {
       throw new ApiError(
         400,
         'VALIDATION_ERROR',
-        'Collateral asset cannot be the pool\'s own asset',
+        "Collateral asset cannot be the pool's own asset",
       );
     }
 

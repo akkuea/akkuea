@@ -298,7 +298,7 @@ export function PoolActionModal({
       setSubmitted(true);
       const realHash =
         response != null && typeof response === "object"
-          ? (response as { txHash?: string | null }).txHash ?? null
+          ? ((response as { txHash?: string | null }).txHash ?? null)
           : null;
       setTxHash(realHash);
 
@@ -491,21 +491,23 @@ export function PoolActionModal({
                       hint="The token contract used as collateral. The pool's own asset is excluded."
                       disabled={formState.isSubmitting}
                     >
-                    <option value="" selected disabled hidden>
-                      Select a collateral asset
-                    </option>
-                    {collateralAssets.map((asset) => (
-                      <option key={asset.contractId} value={asset.contractId}>
-                        {asset.symbol}
+                      <option value="" selected disabled hidden>
+                        Select a collateral asset
                       </option>
-                    ))}
+                      {collateralAssets.map((asset) => (
+                        <option key={asset.contractId} value={asset.contractId}>
+                          {asset.symbol}
+                        </option>
+                      ))}
                     </FormSelect>
                     <FormInput<LendingActionFormValues>
                       name="collateralAmount"
                       label="Collateral amount"
                       type="number"
                       placeholder="0.00"
-                      leftIcon={<Coins className="w-4 h-4" aria-hidden="true" />}
+                      leftIcon={
+                        <Coins className="w-4 h-4" aria-hidden="true" />
+                      }
                       disabled={formState.isSubmitting}
                       aria-label="Enter collateral amount"
                     />

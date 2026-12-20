@@ -25,9 +25,13 @@ const MOCK_BALANCE = "15000000000"; // e.g. 1 500 LAND in stroops (7 decimals)
 
 // ── Module mocks - must be declared before importing the module under test ──
 
-const mockConnectWalletKit = vi.fn();
-const mockGetWalletKit = vi.fn();
-const mockResetWalletKit = vi.fn();
+const { mockConnectWalletKit, mockGetWalletKit, mockResetWalletKit } =
+  // @ts-expect-error Bun provides vi.hoisted at runtime but its bun:test types omit it.
+  vi.hoisted(() => ({
+    mockConnectWalletKit: vi.fn(),
+    mockGetWalletKit: vi.fn(),
+    mockResetWalletKit: vi.fn(),
+  }));
 
 vi.mock("@/lib/walletKit", () => ({
   connectWalletKit: mockConnectWalletKit,
@@ -35,9 +39,13 @@ vi.mock("@/lib/walletKit", () => ({
   resetWalletKit: mockResetWalletKit,
 }));
 
-const mockFetchLandBalance = vi.fn();
-const mockSubmitSorobanTx = vi.fn();
-const mockWaitForSorobanTx = vi.fn();
+const { mockFetchLandBalance, mockSubmitSorobanTx, mockWaitForSorobanTx } =
+  // @ts-expect-error Bun provides vi.hoisted at runtime but its bun:test types omit it.
+  vi.hoisted(() => ({
+    mockFetchLandBalance: vi.fn(),
+    mockSubmitSorobanTx: vi.fn(),
+    mockWaitForSorobanTx: vi.fn(),
+  }));
 
 vi.mock("@/lib/soroban-tx", () => ({
   fetchLandBalance: mockFetchLandBalance,

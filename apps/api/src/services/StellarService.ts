@@ -314,6 +314,37 @@ export class StellarService {
   }
 
   /**
+   * Read-only check whether a property id is already listed on `defi-rwa`.
+   * `defi-rwa` exposes no property getter, so read the persistent
+   * `StorageKey::Property(id)` contract data entry directly.
+   */
+  async isPropertyListedOnChain(params: {
+    contractId: string;
+    sorobanPropertyId: number;
+  }): Promise<boolean> {
+    this.assertValidContractId(params.contractId);
+
+    try {
+      const ledgerKey = xdr.LedgerKey.contractData(
+        new xdr.LedgerKeyContractData({
+          contract: new Contract(params.contractId).address().toScAddress(),
+          key: xdr.ScVal.scvVec([
+            xdr.ScVal.scvSymbol('Property'),
+            nativeToScVal(BigInt(params.sorobanPropertyId), { type: 'u64' }),
+          ]),
+          durability: xdr.ContractDataDurability.persistent,
+        }),
+      );
+      const response = await this.getSorobanRpcServer().getLedgerEntries(ledgerKey);
+      return response.entries.length > 0;
+    } catch (error) {
+      throw ApiError.internal(
+        this.describeError(error, 'Failed to inspect on-chain property listing state'),
+      );
+    }
+  }
+
+  /**
    * Builds a simulated, unsigned `purchase_shares` transaction with the buyer
    * as its source. The buyer signs it with their wallet and submits it; the API
    * never signs purchases itself.

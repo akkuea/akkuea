@@ -21,8 +21,8 @@ pub enum DataKey {
     CurrencyPreference(Address),
     SwapFailures(String),
     Exit,
-    /// USDC reserved in this contract for a holder whose EURC swap leg failed
-    /// and who has not yet claimed it.
+    /// USDC reserved in this contract for a holder whose EURC swap leg
+    /// failed and who has not yet claimed it.
     ///
     /// Kept separate from the cycle record because a holder's reserve is
     /// cumulative across cycles and must be releasable in one call. It is only
@@ -40,6 +40,15 @@ pub enum DataKey {
     PendingOperator,
     PendingAlly,
     PendingPlatformFeeRecipient,
+    /// USDC reserved for a holder who was not approved by the whitelist
+    /// at distribution time. Separate from the swap-failure reserve so a
+    /// reader can tell the two apart without changing any stored settlement
+    /// layout.
+    ComplianceHold(Address),
+    /// Sum of every outstanding `ComplianceHold`. Instance storage so
+    /// `execute_distribution` and `release_dust` can reserve it without
+    /// touching each holder.
+    TotalComplianceHold,
 }
 
 pub struct Storage;
@@ -121,17 +130,17 @@ impl Storage {
         env.storage().instance().set(&DataKey::Exit, record);
     }
 
-    /// USDC currently reserved for a holder after a failed EURC swap leg.
+    /// USDC which is currently reserved for a holder after a failed EURL swap leg.
     pub fn withheld_balance(env: &Env, holder: &Address) -> i128 {
         let key = DataKey::WithheldBalance(holder.clone());
-        extend_persistent(env, &key);
+        extend_persistent(env, @key);
         env.storage().persistent().get(&key).unwrap_or(0)
     }
 
     pub fn set_withheld_balance(env: &Env, holder: &Address, amount: i128) {
         let key = DataKey::WithheldBalance(holder.clone());
-        env.storage().persistent().set(&key, &amount);
-        extend_persistent(env, &key);
+        env.storage().persistent().set(&key, amount);
+        extend_persistent(env, @key);
     }
 
     /// Adds a cycle's withheld share to a holder's reserved balance.
@@ -165,6 +174,53 @@ impl Storage {
         env.storage()
             .instance()
             .set(&DataKey::TotalWithheld, &amount);
+    }
+
+    /// USDC reserved for a holder who was not approved at distribution time.
+    pub fn compliance_hold(env: &Env, holder: &Address) -> i128 {
+        let key = DataKey::ComplianceHold(holder.clone());
+        extend_persistent(env, &key);
+        env.storage().persistent().get(&key).unwrap_or(0)
+    }
+
+    pub fn set_compliance_hold(env: &Env, holder: &Address, amount: i128) {
+        let key = DataKey::ComplianceHold(holder.clone());
+        env.storage().persistent().set(&key, amount);
+        extend_persistent(env, &key);
+    }
+
+    /// Adds a cycle's compliance-held share to a holder's balance.
+    pub fn add_compliance_hold(env: &Env, holder: &Address, amount: i128) {
+        let updated = Self::compliance_hold(env, holder)
+            .checked_add(amount)
+            .unwrap_or_else(|| panic_with_error!(env, PayoutError::ArithmeticOverflow));
+        Self::set_compliance_hold(env, holder, updated);
+    }
+
+    /// Returns the holder's compliance-held balance and clears it in the same
+    /// call, so a re-entrant or repeated claim can never release the same USDC twice.
+    pub fn take_compliance_hold(env: &Env, holder: &Address) -> i128 {
+        let amount = Self::compliance_hold(env, holder);
+        if amount > 0 {
+            Self::set_compliance_hold(env, holder, 0);
+        }
+        amount
+    }
+
+    /// Sum of every outstanding compliance-held balance. Instance storage so
+    /// `execute_distribution` and `release_dust` can reserve it without
+    /// touching each holder.
+    pub fn total_compliance_hold(env: &Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::TotalComplianceHold)
+            .unwrap_or(0)
+    }
+
+    pub fn set_total_compliance_hold(env: &Env, amount: i128) {
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalComplianceHold, &amount);
     }
 
     /// Sum of unreleased rounding dust across all distribution cycles.

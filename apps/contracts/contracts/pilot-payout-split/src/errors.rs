@@ -47,8 +47,7 @@ pub enum PayoutError {
     /// Number of holders exceeds the maximum supported bound.
     TooManyHolders = 28,
     /// `transfer_admin_accept` was called by an address that does not match
-    /// the pending admin recorded by `transfer_admin_start`, or no transfer
-    /// is pending at all.
+    /// the pending admin recorded by `transfer_admin_start`, or no transfer is pending at all.
     NotPendingAdmin = 29,
     /// `claim_withheld` was invoked with no USDC currently reserved for the
     /// caller. Either the holder never had a failed swap leg, or the withheld
@@ -72,4 +71,8 @@ pub enum PayoutError {
     /// `release_dust` was invoked with an amount greater than the accumulated
     /// unreleased dust, or there is no dust to release.
     InsufficientDust = 36,
+    /// `claim_compliance_hold` was invoked with no USDC presently held for
+    /// the caller under a compliance hold. Either the holder was never held,
+    /// or the held balance was already claimed.
+    NothingHeld = 37,
 }

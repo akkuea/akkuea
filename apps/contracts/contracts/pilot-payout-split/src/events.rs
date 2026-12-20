@@ -290,12 +290,60 @@ pub struct WithheldClaimedEvent {
 }
 
 /// Emitted when a holder releases USDC this contract withheld after a failed
-/// EURC swap leg. Clients can watch this instead of polling
+/// EURL swap leg. Clients can watch this instead of polling
 /// `get_withheld_balance`.
 pub fn emit_withheld_claimed(env: &Env, holder: Address, amount_usdc: i128) {
     env.events().publish(
         (symbol_short!("withheld"),),
         WithheldClaimedEvent {
+            holder,
+            amount_usdc,
+        },
+    );
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ComplianceHeldEvent {
+    pub cycle_id: String,
+    pub holder: Address,
+    pub amount_usdc: i128,
+}
+
+/// Emitted when a holder's pro-rata share is reserved because the holder
+/// was not approved by the whitelist at distribution time.
+pub fn emit_compliance_held(
+    env: &Env,
+    cycle_id: String,
+    holder: Address,
+    amount_usdc: i128,
+) {
+    env.events().publish(
+        (symbol_short!("comphold"), cycle_id),
+        ComplianceHeldEvent {
+            cycle_id: String::empty(env),
+            holder,
+            amount_usdc,
+        },
+    );
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ComplianceHoldClaimedEvent {
+    pub holder: Address,
+    pub amount_usdc: i128,
+}
+
+/// Emitted when a holder claims USDC that was held for compliance reasons.
+pub fn emit_compliance_hold_claimed(
+    env: &Env,
+    holder: Address,
+    amount_usdc: i128,
+) {
+    env.events().publish(
+        (symbol_short!("compclaim"),),
+        ComplianceHoldClaimedEvent {
             holder,
             amount_usdc,
         },

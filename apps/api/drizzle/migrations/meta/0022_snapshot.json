@@ -1,5 +1,5 @@
 {
-  "id": "dae0ac03-f292-4389-b4e7-752a2ea48008",
+  "id": "30f0f644-b37a-4f5e-9a4a-cb29a598fb5a",
   "prevId": "15cc453b-fdea-4f30-af0c-6fea0af4e943",
   "version": "7",
   "dialect": "postgresql",
@@ -934,6 +934,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "creation_tx_hash": {
+          "name": "creation_tx_hash",
+          "type": "varchar(64)",
+          "primaryKey": false,
+          "notNull": false
         },
         "created_at": {
           "name": "created_at",

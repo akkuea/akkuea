@@ -404,9 +404,7 @@ impl PriceOracle {
         records: u32,
     ) -> Option<i128> {
         // Identify the latest record by timestamp; never by position.
-        let found_latest = records_vec
-            .iter()
-            .any(|record| record.timestamp == latest_timestamp);
+        let found_latest = records_vec.iter().any(|r| r.timestamp == latest_timestamp);
         if !found_latest {
             return None;
         }
@@ -431,10 +429,8 @@ impl PriceOracle {
                 Err(_) => continue,
             };
 
-            if let Some(idx) = timestamps[..count]
-                .iter()
-                .position(|&ts| ts == record.timestamp)
-            {
+            let ts_slice = &timestamps[..count];
+            if let Some(idx) = ts_slice.iter().position(|&t| t == record.timestamp) {
                 if normalized < prices[idx] {
                     prices[idx] = normalized;
                 }

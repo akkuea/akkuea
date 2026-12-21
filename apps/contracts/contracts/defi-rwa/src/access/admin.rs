@@ -66,6 +66,9 @@ pub enum ContractError {
     CollateralAllowlistFull = 40,
     /// The requested lending pool does not exist
     PoolNotFound = 41,
+    /// No investor registry is configured, so share issuance, sale and
+    /// transfer entry points fail closed instead of skipping investor checks
+    InvestorRegistryNotSet = 42,
 }
 
 pub struct AdminControl;

@@ -5,14 +5,16 @@ import {
   uuidParamSchema,
   paginationQuerySchema,
   rateLimit,
-  walletKeyGenerator,
   authPlugin,
   idempotency,
 } from '../middleware';
 import { LendingController } from '../controllers/LendingController';
+import { ApiError } from '../errors/ApiError';
+import { CreatePoolDto } from '../dto/lending.dto';
 import { positionService } from '../services/PositionService';
 import { isLiquidatorAuthorized } from '../utils/liquidatorAuth';
 import { isInternalOperationsAuthorized } from '../utils/internalOperationsAuth';
+import { internalKeyAuth } from './internalOperations';
 
 const poolQuerySchema = paginationQuerySchema.extend({
   asset: z.string().optional(),
@@ -101,16 +103,6 @@ const repaySchema = z.object({
   amount: z.string().regex(/^\d+(\.\d+)?$/, 'Must be a positive decimal string'),
 });
 
-const createPoolSchema = z.object({
-  name: z.string().min(1).max(255),
-  asset: z.string().min(1).max(20),
-  assetAddress: stellarAddressSchema,
-  collateralFactor: z.string().regex(/^\d+(\.\d+)?$/),
-  liquidationThreshold: z.string().regex(/^\d+(\.\d+)?$/),
-  liquidationPenalty: z.string().regex(/^\d+(\.\d+)?$/),
-  reserveFactor: z.coerce.number().int().nonnegative().optional(),
-});
-
 // Every route below registers its own `validate()` inside a group, so the
 // scoped hook only covers the route written next to it. Using `.use()` at
 // instance level would keep the first schema in scope for every later route
@@ -197,18 +189,59 @@ export const lendingRoutes = new Elysia({ prefix: '/lending' })
   // PROTECTED ROUTES
   .use(authPlugin)
 
-  // POST /pools - Create pool (auth required)
+  // POST /pools - Create pool (operator only). Served under the internal
+  // operations guard instead of a user JWT, and an Idempotency-Key is required
+  // so a retried request never submits create_pool twice. The header is checked
+  // in the handler, after validation, so an invalid body still reports the
+  // schema error instead of the missing header.
   .group('', (app) =>
     app
-      .use(validate({ body: createPoolSchema }))
-      .post('/pools', async (ctx) => LendingController.createPool(ctx), {
-        beforeHandle: [rateLimit({ keyGenerator: walletKeyGenerator })],
-        detail: {
-          summary: 'Create a lending pool',
-          description: 'Create a new lending pool (requires authentication)',
-          tags: ['Lending'],
+      .use(internalKeyAuth)
+      .use(idempotency)
+      .use(validate({ body: CreatePoolDto }))
+      .post(
+        '/pools',
+        async (ctx) => {
+          if (!ctx.headers['idempotency-key']) {
+            throw new ApiError(
+              400,
+              'IDEMPOTENCY_KEY_REQUIRED',
+              'An Idempotency-Key header is required to create a pool.',
+            );
+          }
+          return LendingController.createPool(ctx);
         },
-      }),
+        {
+          beforeHandle: [rateLimit()],
+          detail: {
+            summary: 'Create a lending pool',
+            description: 'Create a new lending pool on chain (operator access required)',
+            tags: ['Lending'],
+          },
+        },
+      ),
+  )
+
+  // POST /pools/:id/confirm-creation - Confirm a pending create_pool (operator
+  // only). No idempotency: the point is to re-check Soroban RPC on each call,
+  // so a cached 2xx would defeat it.
+  .group('', (app) =>
+    app
+      .use(internalKeyAuth)
+      .use(validate({ params: poolIdParamSchema }))
+      .post(
+        '/pools/:id/confirm-creation',
+        async (ctx) => LendingController.confirmPoolCreation(ctx),
+        {
+          beforeHandle: [rateLimit()],
+          detail: {
+            summary: 'Confirm a lending pool creation',
+            description:
+              'Check the submitted create_pool transaction on chain and activate the pool (operator access required)',
+            tags: ['Lending'],
+          },
+        },
+      ),
   )
 
   // POST /pools/:id/deposit - Deposit into pool (auth required)

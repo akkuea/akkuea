@@ -20,6 +20,8 @@ function baseProperty(overrides: Partial<Property> = {}): Property {
     totalValue: '100000.00',
     tokenAddress: null,
     sorobanPropertyId: null,
+    tokenizationStatus: 'not_started',
+    tokenizationUpdatedAt: null,
     totalShares: 100,
     availableShares: 50,
     pricePerShare: '1000.00',

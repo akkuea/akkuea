@@ -36,6 +36,8 @@ export const lendingPools = pgTable(
     reserveFactor: integer('reserve_factor').notNull().default(1000),
     isActive: boolean('is_active').notNull().default(true),
     isPaused: boolean('is_paused').notNull().default(false),
+    // Hash of the create_pool transaction. Set once the pool is active on chain.
+    creationTxHash: varchar('creation_tx_hash', { length: 64 }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [uniqueIndex('lending_pools_contract_pool_id_unique').on(t.contractPoolId)],

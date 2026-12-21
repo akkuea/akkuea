@@ -80,11 +80,7 @@ impl MockOracleContract {
     }
 
     /// SEP-40 `prices(asset, records)`.
-    pub fn prices(
-        env: Env,
-        asset: Asset,
-        records: u32,
-    ) -> Option<soroban_sdk::Vec<PriceData>> {
+    pub fn prices(env: Env, asset: Asset, records: u32) -> Option<soroban_sdk::Vec<PriceData>> {
         let mode_key = Symbol::new(&env, "prices_mode");
         let mode: u32 = env.storage().persistent().get(&mode_key).unwrap_or(0);
         if mode == 2 {
@@ -95,20 +91,23 @@ impl MockOracleContract {
             Asset::Other(_) => return None,
         };
         let key = (Symbol::new(&env, "history"), addr);
-        let history: soroban_sdk::Vec<PriceData> =
-            env.storage().persistent().get(&key).unwrap_or_else(|| soroban_sdk::Vec::new(&env));
+        let history: soroban_sdk::Vec<PriceData> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
         let mut out = soroban_sdk::Vec::new(&env);
         let len = history.len();
         let take = if records < len { records } else { len };
         if mode == 1 {
-            // Oldest first: take the first `take` entries of the stored history.
+            // Oldest first: return the `take` newest entries in chronological order.
             for i in 0..take {
-                out.push_back(history.get(i).unwrap());
+                out.push_back(history.get(take - 1 - i).unwrap());
             }
         } else {
-            // Newest first: take the last `take` entries, reversed.
+            // Newest first: return the first `take` entries (stored newest first).
             for i in 0..take {
-                out.push_back(history.get(len - 1 - i).unwrap());
+                out.push_back(history.get(i).unwrap());
             }
         }
         Some(out)
@@ -127,20 +126,26 @@ fn price_history(env: &Env, entries: &[(i128, u64)]) -> soroban_sdk::Vec<PriceDa
     v
 }
 
-/// Set the oracle's price history and latest price for an asset.
-/// `entries` is newest first; the first entry becomes `lastprice`.
-fn set_oracle_history(
+/// Set the oracle's price history and latest price from a `soroban_sdk::Vec<PriceData>`.
+/// `history` is newest first; the first entry becomes `lastprice`.
+fn set_oracle_history_vec(
     env: &Env,
     oracle_id: &Address,
     asset: &Address,
-    entries: &[(i128, u64)],
+    history: soroban_sdk::Vec<PriceData>,
 ) {
-    let history = price_history(env, entries);
     let latest = history.get(0).unwrap();
     env.as_contract(oracle_id, || {
         MockOracleContract::set_price_history(env.clone(), asset.clone(), history);
         MockOracleContract::set_price(env.clone(), asset.clone(), latest.price, latest.timestamp);
     });
+}
+
+/// Set the oracle's price history and latest price for an asset.
+/// `entries` is newest first; the first entry becomes `lastprice`.
+fn set_oracle_history(env: &Env, oracle_id: &Address, asset: &Address, entries: &[(i128, u64)]) {
+    let history = price_history(env, entries);
+    set_oracle_history_vec(env, oracle_id, asset, history);
 }
 
 /// Set the ordering mode of the mock oracle's `prices` implementation.
@@ -5776,6 +5781,7 @@ struct DeviationTestSetup<'a> {
 fn setup_deviation_test() -> DeviationTestSetup<'static> {
     let env = Env::default();
     env.mock_all_auths();
+    env.ledger().with_mut(|li| li.timestamp = 100_000);
 
     let admin = Address::generate(&env);
     let contract_id = env.register(PropertyTokenContract, (&admin,));
@@ -5818,6 +5824,8 @@ fn setup_deviation_test() -> DeviationTestSetup<'static> {
         PriceOracle::set_oracle_address(&env, &oracle_id);
     });
 
+    contract_client.allow_pool_collateral(&admin, &pool_id, &xlm_contract.address());
+
     usdc_token.mint(&borrower, &2_000_000_000);
     xlm_token.mint(&borrower, &2_000_000_000);
     usdc_token.mint(&contract_id, &10_000_000_000);
@@ -5842,10 +5850,13 @@ fn enable_deviation(t: &DeviationTestSetup, max_deviation_bps: u32, records: u32
 }
 
 /// Seed a flat history of `count` records at `price` for an asset, newest first.
-fn flat_history(now: u64, price: i128, count: u32) -> std::vec::Vec<(i128, u64)> {
-    let mut entries = std::vec::Vec::new();
+fn flat_history(env: &Env, now: u64, price: i128, count: u32) -> soroban_sdk::Vec<PriceData> {
+    let mut entries = soroban_sdk::Vec::new(env);
     for i in 0..count {
-        entries.push((price, now - i as u64));
+        entries.push_back(PriceData {
+            price,
+            timestamp: now - u64::from(i),
+        });
     }
     entries
 }
@@ -5914,12 +5925,23 @@ fn test_deviation_borrow_rejects_high_and_low_collateral_tick() {
     enable_deviation(&t, 500, 3);
 
     // Pool asset history is flat at 1.0.
-    set_oracle_history(&t.env, &t.oracle_id, &t.usdc_address, &flat_history(now, PRECISION, 4));
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
 
     // Collateral history flat at 1.0, then a latest tick 60% high.
-    let mut entries = flat_history(now, PRECISION, 4);
-    entries[0].0 = PRECISION * 160 / 100;
-    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &entries);
+    let mut entries = flat_history(&t.env, now, PRECISION, 4);
+    entries.set(
+        0,
+        PriceData {
+            price: PRECISION * 160 / 100,
+            timestamp: now,
+        },
+    );
+    set_oracle_history_vec(&t.env, &t.oracle_id, &t.xlm_address, entries);
 
     let result = t.env.as_contract(&t.contract_id, || {
         PropertyTokenContract::borrow(
@@ -5934,9 +5956,15 @@ fn test_deviation_borrow_rejects_high_and_low_collateral_tick() {
     assert!(matches!(result, Err(ContractError::PriceDeviation)));
 
     // Now a latest tick 60% low.
-    let mut entries = flat_history(now, PRECISION, 4);
-    entries[0].0 = PRECISION * 40 / 100;
-    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &entries);
+    let mut entries = flat_history(&t.env, now, PRECISION, 4);
+    entries.set(
+        0,
+        PriceData {
+            price: PRECISION * 40 / 100,
+            timestamp: now,
+        },
+    );
+    set_oracle_history_vec(&t.env, &t.oracle_id, &t.xlm_address, entries);
 
     let result = t.env.as_contract(&t.contract_id, || {
         PropertyTokenContract::borrow(
@@ -5957,11 +5985,22 @@ fn test_deviation_borrow_rejects_pool_asset_tick() {
     let now = t.env.ledger().timestamp();
     enable_deviation(&t, 500, 3);
 
-    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &flat_history(now, PRECISION, 4));
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
 
-    let mut entries = flat_history(now, PRECISION, 4);
-    entries[0].0 = PRECISION * 160 / 100;
-    set_oracle_history(&t.env, &t.oracle_id, &t.usdc_address, &entries);
+    let mut entries = flat_history(&t.env, now, PRECISION, 4);
+    entries.set(
+        0,
+        PriceData {
+            price: PRECISION * 160 / 100,
+            timestamp: now,
+        },
+    );
+    set_oracle_history_vec(&t.env, &t.oracle_id, &t.usdc_address, entries);
 
     let result = t.env.as_contract(&t.contract_id, || {
         PropertyTokenContract::borrow(
@@ -5982,12 +6021,23 @@ fn test_deviation_borrow_accepts_in_band_price() {
     let now = t.env.ledger().timestamp();
     enable_deviation(&t, 500, 3);
 
-    set_oracle_history(&t.env, &t.oracle_id, &t.usdc_address, &flat_history(now, PRECISION, 4));
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
 
     // Latest tick 4% high, inside the 5% band.
-    let mut entries = flat_history(now, PRECISION, 4);
-    entries[0].0 = PRECISION * 104 / 100;
-    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &entries);
+    let mut entries = flat_history(&t.env, now, PRECISION, 4);
+    entries.set(
+        0,
+        PriceData {
+            price: PRECISION * 104 / 100,
+            timestamp: now,
+        },
+    );
+    set_oracle_history_vec(&t.env, &t.oracle_id, &t.xlm_address, entries);
 
     t.contract_client.borrow(
         &t.borrower,
@@ -6004,14 +6054,19 @@ fn test_deviation_borrow_accepts_gradual_move() {
     let now = t.env.ledger().timestamp();
     enable_deviation(&t, 500, 3);
 
-    set_oracle_history(&t.env, &t.oracle_id, &t.usdc_address, &flat_history(now, PRECISION, 4));
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
 
-    // Gradual move: each step within 5% of the median of the earlier records.
+    // Gradual move: latest tick is within 5% of the median (1.00) of the earlier records.
     let entries = [
         (PRECISION * 104 / 100, now),
-        (PRECISION * 100 / 100, now - 1),
-        (PRECISION * 96 / 100, now - 2),
-        (PRECISION * 92 / 100, now - 3),
+        (PRECISION * 102 / 100, now - 1),
+        (PRECISION * 100 / 100, now - 2),
+        (PRECISION * 98 / 100, now - 3),
     ];
     set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &entries);
 
@@ -6030,10 +6085,20 @@ fn test_deviation_borrow_rejects_insufficient_history() {
     let now = t.env.ledger().timestamp();
     enable_deviation(&t, 500, 3);
 
-    set_oracle_history(&t.env, &t.oracle_id, &t.usdc_address, &flat_history(now, PRECISION, 4));
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
 
     // Only 2 earlier records, need 3.
-    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &flat_history(now, PRECISION, 3));
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        flat_history(&t.env, now, PRECISION, 3),
+    );
 
     let result = t.env.as_contract(&t.contract_id, || {
         PropertyTokenContract::borrow(
@@ -6045,7 +6110,10 @@ fn test_deviation_borrow_rejects_insufficient_history() {
             2_000_000_000,
         )
     });
-    assert!(matches!(result, Err(ContractError::InsufficientPriceHistory)));
+    assert!(matches!(
+        result,
+        Err(ContractError::InsufficientPriceHistory)
+    ));
 }
 
 #[test]
@@ -6054,8 +6122,18 @@ fn test_deviation_borrow_rejects_when_prices_returns_none() {
     let now = t.env.ledger().timestamp();
     enable_deviation(&t, 500, 3);
 
-    set_oracle_history(&t.env, &t.oracle_id, &t.usdc_address, &flat_history(now, PRECISION, 4));
-    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &flat_history(now, PRECISION, 4));
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
     set_oracle_prices_mode(&t.env, &t.oracle_id, 2);
 
     let result = t.env.as_contract(&t.contract_id, || {
@@ -6068,7 +6146,10 @@ fn test_deviation_borrow_rejects_when_prices_returns_none() {
             2_000_000_000,
         )
     });
-    assert!(matches!(result, Err(ContractError::InsufficientPriceHistory)));
+    assert!(matches!(
+        result,
+        Err(ContractError::InsufficientPriceHistory)
+    ));
 }
 
 #[test]
@@ -6077,7 +6158,12 @@ fn test_deviation_borrow_rejects_when_no_record_matches_latest_timestamp() {
     let now = t.env.ledger().timestamp();
     enable_deviation(&t, 500, 3);
 
-    set_oracle_history(&t.env, &t.oracle_id, &t.usdc_address, &flat_history(now, PRECISION, 4));
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
 
     // History records do not include the timestamp of `lastprice`.
     let entries = [
@@ -6101,7 +6187,10 @@ fn test_deviation_borrow_rejects_when_no_record_matches_latest_timestamp() {
             2_000_000_000,
         )
     });
-    assert!(matches!(result, Err(ContractError::InsufficientPriceHistory)));
+    assert!(matches!(
+        result,
+        Err(ContractError::InsufficientPriceHistory)
+    ));
 }
 
 #[test]
@@ -6110,7 +6199,12 @@ fn test_deviation_excludes_stale_records_from_reference() {
     let now = t.env.ledger().timestamp();
     enable_deviation(&t, 500, 3);
 
-    set_oracle_history(&t.env, &t.oracle_id, &t.usdc_address, &flat_history(now, PRECISION, 4));
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
 
     // Latest at 1.0, three fresh earlier records at 1.0, plus stale records
     // far in the past that would otherwise skew the median.
@@ -6139,11 +6233,22 @@ fn test_deviation_order_independent() {
     let now = t.env.ledger().timestamp();
     enable_deviation(&t, 500, 3);
 
-    set_oracle_history(&t.env, &t.oracle_id, &t.usdc_address, &flat_history(now, PRECISION, 4));
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
 
-    let mut entries = flat_history(now, PRECISION, 4);
-    entries[0].0 = PRECISION * 160 / 100;
-    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &entries);
+    let mut entries = flat_history(&t.env, now, PRECISION, 4);
+    entries.set(
+        0,
+        PriceData {
+            price: PRECISION * 160 / 100,
+            timestamp: now,
+        },
+    );
+    set_oracle_history_vec(&t.env, &t.oracle_id, &t.xlm_address, entries);
 
     // Newest-first mode rejects.
     set_oracle_prices_mode(&t.env, &t.oracle_id, 0);
@@ -6200,8 +6305,18 @@ fn test_deviation_liquidate_bad_low_collateral_tick_does_not_liquidate_healthy()
     let now = t.env.ledger().timestamp();
 
     // Open a healthy position with flat prices.
-    set_oracle_history(&t.env, &t.oracle_id, &t.usdc_address, &flat_history(now, PRECISION, 4));
-    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &flat_history(now, PRECISION, 4));
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
     t.contract_client.borrow(
         &t.borrower,
         &t.pool_id,
@@ -6213,9 +6328,15 @@ fn test_deviation_liquidate_bad_low_collateral_tick_does_not_liquidate_healthy()
     enable_deviation(&t, 500, 3);
 
     // Bad low collateral tick: 60% below the reference.
-    let mut entries = flat_history(now, PRECISION, 4);
-    entries[0].0 = PRECISION * 40 / 100;
-    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &entries);
+    let mut entries = flat_history(&t.env, now, PRECISION, 4);
+    entries.set(
+        0,
+        PriceData {
+            price: PRECISION * 40 / 100,
+            timestamp: now,
+        },
+    );
+    set_oracle_history_vec(&t.env, &t.oracle_id, &t.xlm_address, entries);
 
     let liquidator = Address::generate(&t.env);
     StellarAssetClient::new(&t.env, &t.usdc_address).mint(&liquidator, &2_000_000_000);
@@ -6237,8 +6358,18 @@ fn test_deviation_liquidate_bad_high_debt_tick_does_not_liquidate_healthy() {
     let t = setup_deviation_test();
     let now = t.env.ledger().timestamp();
 
-    set_oracle_history(&t.env, &t.oracle_id, &t.usdc_address, &flat_history(now, PRECISION, 4));
-    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &flat_history(now, PRECISION, 4));
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
     t.contract_client.borrow(
         &t.borrower,
         &t.pool_id,
@@ -6250,9 +6381,15 @@ fn test_deviation_liquidate_bad_high_debt_tick_does_not_liquidate_healthy() {
     enable_deviation(&t, 500, 3);
 
     // Bad high debt-asset tick: 60% above the reference.
-    let mut entries = flat_history(now, PRECISION, 4);
-    entries[0].0 = PRECISION * 160 / 100;
-    set_oracle_history(&t.env, &t.oracle_id, &t.usdc_address, &entries);
+    let mut entries = flat_history(&t.env, now, PRECISION, 4);
+    entries.set(
+        0,
+        PriceData {
+            price: PRECISION * 160 / 100,
+            timestamp: now,
+        },
+    );
+    set_oracle_history_vec(&t.env, &t.oracle_id, &t.usdc_address, entries);
 
     let liquidator = Address::generate(&t.env);
     StellarAssetClient::new(&t.env, &t.usdc_address).mint(&liquidator, &2_000_000_000);
@@ -6274,8 +6411,18 @@ fn test_deviation_liquidate_unconfirmed_drop_then_confirmed() {
     let t = setup_deviation_test();
     let now = t.env.ledger().timestamp();
 
-    set_oracle_history(&t.env, &t.oracle_id, &t.usdc_address, &flat_history(now, PRECISION, 4));
-    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &flat_history(now, PRECISION, 4));
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
     t.contract_client.borrow(
         &t.borrower,
         &t.pool_id,
@@ -6290,9 +6437,15 @@ fn test_deviation_liquidate_unconfirmed_drop_then_confirmed() {
     StellarAssetClient::new(&t.env, &t.usdc_address).mint(&liquidator, &2_000_000_000);
 
     // Genuine drop not yet confirmed: latest is 0.3, earlier records still 1.0.
-    let mut entries = flat_history(now, PRECISION, 4);
-    entries[0].0 = PRECISION * 30 / 100;
-    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &entries);
+    let mut entries = flat_history(&t.env, now, PRECISION, 4);
+    entries.set(
+        0,
+        PriceData {
+            price: PRECISION * 30 / 100,
+            timestamp: now,
+        },
+    );
+    set_oracle_history_vec(&t.env, &t.oracle_id, &t.xlm_address, entries);
 
     // Valued at the reference (1.0), so the position is healthy.
     let result = t.env.as_contract(&t.contract_id, || {
@@ -6324,8 +6477,18 @@ fn test_deviation_liquidate_falls_back_when_prices_none() {
     let t = setup_deviation_test();
     let now = t.env.ledger().timestamp();
 
-    set_oracle_history(&t.env, &t.oracle_id, &t.usdc_address, &flat_history(now, PRECISION, 4));
-    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &flat_history(now, PRECISION, 4));
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
     t.contract_client.borrow(
         &t.borrower,
         &t.pool_id,
@@ -6359,8 +6522,18 @@ fn test_deviation_liquidate_falls_back_when_history_short() {
     let t = setup_deviation_test();
     let now = t.env.ledger().timestamp();
 
-    set_oracle_history(&t.env, &t.oracle_id, &t.usdc_address, &flat_history(now, PRECISION, 4));
-    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &flat_history(now, PRECISION, 4));
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
     t.contract_client.borrow(
         &t.borrower,
         &t.pool_id,
@@ -6391,8 +6564,18 @@ fn test_deviation_liquidate_falls_back_when_no_timestamp_match() {
     let t = setup_deviation_test();
     let now = t.env.ledger().timestamp();
 
-    set_oracle_history(&t.env, &t.oracle_id, &t.usdc_address, &flat_history(now, PRECISION, 4));
-    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &flat_history(now, PRECISION, 4));
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
     t.contract_client.borrow(
         &t.borrower,
         &t.pool_id,

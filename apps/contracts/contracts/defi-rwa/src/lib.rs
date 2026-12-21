@@ -226,8 +226,7 @@ fn value_position(
     purpose: PricePurpose,
 ) -> Result<PositionValuation, ContractError> {
     let pool_decimals = Valuation::pool_asset_decimals(env, &pool.id, &pool.asset_address);
-    let pool_price =
-        PriceOracle::try_get_price_for_purpose(env, &pool.asset_address, purpose)?;
+    let pool_price = PriceOracle::try_get_price_for_purpose(env, &pool.asset_address, purpose)?;
     let collateral_decimals = Valuation::collateral_decimals(env, collateral_asset);
     let collateral_price = PriceOracle::try_get_price_for_purpose(env, collateral_asset, purpose)?;
     Ok(PositionValuation {
@@ -1549,14 +1548,14 @@ impl PropertyTokenContract {
     ) {
         caller.require_auth();
         AdminControl::require_admin(&env, &caller).unwrap_or_else(|e| panic_with_error!(&env, e));
-        PriceOracle::set_deviation_config(&env, max_deviation_bps, records)
+        PriceOracle::set_oracle_deviation_config(&env, max_deviation_bps, records)
             .unwrap_or_else(|e| panic_with_error!(&env, e));
     }
 
     /// Return the current oracle deviation guard configuration:
     /// `(max_deviation_bps, records)`.
     pub fn get_oracle_deviation_config(env: Env) -> (u32, u32) {
-        PriceOracle::get_deviation_config(&env)
+        PriceOracle::get_oracle_deviation_config(&env)
     }
 
     // ─── Query Views ────────────────────────────

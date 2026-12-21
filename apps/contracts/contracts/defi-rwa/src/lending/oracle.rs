@@ -20,12 +20,14 @@ const MAX_DEVIATION_BPS: u32 = 5000;
 const MIN_DEVIATION_RECORDS: u32 = 3;
 /// Maximum number of earlier reference records when the guard is enabled.
 const MAX_DEVIATION_RECORDS: u32 = 10;
+/// Maximum number of unique earlier reference entries buffered on the stack.
+const MAX_REFERENCE_BUFFER: usize = (MAX_DEVIATION_RECORDS + 1) as usize;
 
 /// The risk context in which a price is being consumed.
 ///
 /// The deviation guard treats the two purposes differently on purpose:
 ///
-/// * [`PricePurpose::RiskIncrease`] — used by `borrow` (and any path that
+/// * [`PricePurpose::RiskIncrease`] - used by `borrow` (and any path that
 ///   opens or enlarges risk). A latest price that deviates from the median of
 ///   the recent fresh history by more than `max_deviation_bps` is rejected
 ///   with [`ContractError::PriceDeviation`]. Unusable history (missing
@@ -34,7 +36,7 @@ const MAX_DEVIATION_RECORDS: u32 = 10;
 ///   [`ContractError::InsufficientPriceHistory`]. Waiting for the feed to
 ///   settle costs the borrower nothing, so failing closed is safe here.
 ///
-/// * [`PricePurpose::Liquidation`] — used by `liquidate` and
+/// * [`PricePurpose::Liquidation`] - used by `liquidate` and
 ///   `get_health_factor`. This path **never fails because of a deviation**.
 ///   If the latest price is outside the band, the asset is valued at the
 ///   reference (median) price; if it is inside the band, the latest price is
@@ -263,7 +265,6 @@ impl PriceOracle {
             normalized_price
         } else {
             Self::apply_deviation_guard(
-                env,
                 &price_feed_client,
                 &asset_enum,
                 price_data.timestamp,
@@ -317,7 +318,6 @@ impl PriceOracle {
     /// `latest` is the already-validated, normalized latest price.
     #[allow(clippy::too_many_arguments)]
     fn apply_deviation_guard(
-        env: &Env,
         price_feed_client: &PriceFeedClient,
         asset_enum: &Asset,
         latest_timestamp: u64,
@@ -334,7 +334,7 @@ impl PriceOracle {
             .checked_add(1)
             .ok_or(ContractError::InsufficientPriceHistory)?;
 
-        let history: Option<Vec<PriceData>> = price_feed_client.prices(asset_enum, request_count);
+        let history: Option<Vec<PriceData>> = price_feed_client.prices(asset_enum, &request_count);
 
         let reference = match history {
             None => {
@@ -343,16 +343,14 @@ impl PriceOracle {
                     PricePurpose::Liquidation => Ok(latest),
                 };
             }
-            Some(records_vec) => {
-                Self::build_reference(
-                    &records_vec,
-                    latest_timestamp,
-                    oracle_decimals,
-                    current_time,
-                    max_age,
-                    records,
-                )
-            }
+            Some(records_vec) => Self::build_reference(
+                &records_vec,
+                latest_timestamp,
+                oracle_decimals,
+                current_time,
+                max_age,
+                records,
+            ),
         };
 
         let reference = match reference {
@@ -376,6 +374,22 @@ impl PriceOracle {
         }
     }
 
+    /// Compute `|latest - reference| * 10_000 / reference` with checked math.
+    fn deviation_bps(latest: i128, reference: i128) -> Result<u32, ContractError> {
+        let denom = u128::try_from(reference).map_err(|_| ContractError::InvalidPrice)?;
+        if denom == 0 {
+            return Err(ContractError::InvalidPrice);
+        }
+        let diff = latest.abs_diff(reference);
+        let numerator = diff
+            .checked_mul(10_000)
+            .ok_or(ContractError::PriceScalingOverflow)?;
+        let bps = numerator
+            .checked_div(denom)
+            .ok_or(ContractError::PriceScalingOverflow)?;
+        Ok(u32::try_from(bps).unwrap_or(u32::MAX))
+    }
+
     /// Build the reference (median) price from the returned history.
     ///
     /// Returns `None` when the history is unusable: no record matches the
@@ -390,23 +404,70 @@ impl PriceOracle {
         records: u32,
     ) -> Option<i128> {
         // Identify the latest record by timestamp; never by position.
-        let mut found_latest = false;
-        for record in records_vec.iter() {
-            if record.timestamp == latest_timestamp {
-                found_latest = true;
-                break;
-            }
-        }
+        let found_latest = records_vec
+            .iter()
+            .any(|record| record.timestamp == latest_timestamp);
         if !found_latest {
             return None;
         }
 
         // Collect usable earlier records, deduplicating by timestamp (keep the
         // lowest price so the result does not depend on the returned order).
-        let mut timestamps: Vec<u64> = Vec::new(env_placeholder());
-        let mut prices: Vec<i128> = Vec::new(env_placeholder());
-        let _ = (&mut timestamps, &mut prices);
-        None
+        // `request_count = records + 1 <= 11`, so a fixed stack buffer holds
+        // every unique earlier record with zero Soroban host allocations.
+        let mut timestamps = [0_u64; MAX_REFERENCE_BUFFER];
+        let mut prices = [0_i128; MAX_REFERENCE_BUFFER];
+        let mut count: usize = 0;
+
+        for record in records_vec.iter() {
+            if record.timestamp >= latest_timestamp || record.price <= 0 {
+                continue;
+            }
+            if Self::check_timestamp_freshness(record.timestamp, current_time, max_age).is_err() {
+                continue;
+            }
+            let normalized = match Self::normalize_price(record.price, oracle_decimals) {
+                Ok(price) => price,
+                Err(_) => continue,
+            };
+
+            if let Some(idx) = timestamps[..count]
+                .iter()
+                .position(|&ts| ts == record.timestamp)
+            {
+                if normalized < prices[idx] {
+                    prices[idx] = normalized;
+                }
+            } else if count < MAX_REFERENCE_BUFFER {
+                timestamps[count] = record.timestamp;
+                prices[count] = normalized;
+                count += 1;
+            }
+        }
+
+        let required = usize::try_from(records).ok()?;
+        if count < required {
+            return None;
+        }
+
+        // Sort the collected reference prices in ascending order (count <= 11).
+        for i in 1..count {
+            let key = prices[i];
+            let mut j = i;
+            while j > 0 && prices[j - 1] > key {
+                prices[j] = prices[j - 1];
+                j -= 1;
+            }
+            prices[j] = key;
+        }
+
+        let mid = count / 2;
+        if count % 2 == 1 {
+            Some(prices[mid])
+        } else {
+            let sum = prices[mid - 1].checked_add(prices[mid])?;
+            sum.checked_div(2)
+        }
     }
 
     /// Fetch the price for `asset` with full production guardrails.

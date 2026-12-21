@@ -5,9 +5,9 @@ use super::oracle_types::{Asset, PriceData};
 use super::storage;
 use super::*;
 use soroban_sdk::{
-    testutils::{storage::Persistent as _, Address as _, Ledger as _},
+    testutils::{storage::Persistent as _, Address as _, Events as _, Ledger as _},
     token::{StellarAssetClient, TokenClient},
-    Address, Env, Error, String, Symbol,
+    xdr, Address, Env, Error, IntoVal, Map, String, Symbol, TryFromVal, Val,
 };
 
 use crate::{
@@ -1069,6 +1069,32 @@ fn test_pause_unpause() {
 // Event Requirements Tests
 // =========================================================================
 
+fn expected_event_data(env: &Env, fields: &[(&str, Val)]) -> Val {
+    let mut map = Map::<Symbol, Val>::new(env);
+    for (key, value) in fields {
+        map.set(Symbol::new(env, key), *value);
+    }
+    map.into_val(env)
+}
+
+fn assert_single_event(env: &Env, topic: &str, fields: &[(&str, Val)]) {
+    let events = env.events().all();
+    let events = events.events();
+    assert_eq!(events.len(), 1, "expected exactly one event");
+    let xdr::ContractEventBody::V0(body) = &events[0].body;
+    assert_eq!(body.topics.len(), 1, "expected exactly one topic");
+    let expected_topic: Val = Symbol::new(env, topic).into_val(env);
+    let expected_topic_xdr = xdr::ScVal::try_from_val(env, &expected_topic).unwrap();
+    assert_eq!(
+        body.topics.first().unwrap(),
+        &expected_topic_xdr,
+        "event topic mismatch"
+    );
+    let expected_data = expected_event_data(env, fields);
+    let expected_data_xdr = xdr::ScVal::try_from_val(env, &expected_data).unwrap();
+    assert_eq!(&body.data, &expected_data_xdr, "event payload mismatch");
+}
+
 #[test]
 fn test_property_registration_event() {
     let env = Env::default();
@@ -1096,19 +1122,123 @@ fn test_property_registration_event() {
 
 #[test]
 fn test_share_transfer_event() {
-    let env = Env::default();
-    let admin = Address::generate(&env);
-    let contract_id = env.register(PropertyTokenContract, (&admin,));
-
+    let (env, client, admin) = setup_token_test();
     let from = Address::generate(&env);
     let to = Address::generate(&env);
-    let property_id = String::from_str(&env, "PROP001");
+    let property_id = 7_u64;
 
-    env.as_contract(&contract_id, || {
-        PropertyEvents::share_transfer(&env, property_id.clone(), from.clone(), to.clone(), 500);
-    });
+    client.mint_shares(&admin, &property_id, &from, &500);
+    client.transfer_shares(&from, &to, &property_id, &125);
 
-    // Event emission verified by successful execution above (no panic).
+    assert_single_event(
+        &env,
+        "share_transfer",
+        &[
+            ("property_id", String::from_str(&env, "7").into_val(&env)),
+            ("from", from.into_val(&env)),
+            ("to", to.into_val(&env)),
+            ("amount", 125_i128.into_val(&env)),
+        ],
+    );
+}
+
+#[test]
+fn test_mint_shares_emits_shares_minted_event_with_post_change_supply() {
+    let (env, client, admin) = setup_token_test();
+    let recipient = Address::generate(&env);
+    let property_id = 7_u64;
+
+    client.mint_shares(&admin, &property_id, &recipient, &250);
+    client.mint_shares(&admin, &property_id, &recipient, &750);
+
+    assert_single_event(
+        &env,
+        "shares_minted",
+        &[
+            ("property_id", String::from_str(&env, "7").into_val(&env)),
+            ("to", recipient.into_val(&env)),
+            ("amount", 750_i128.into_val(&env)),
+            ("total_shares", 1_000_i128.into_val(&env)),
+        ],
+    );
+}
+
+#[test]
+fn test_burn_shares_emits_shares_burned_event_with_post_change_supply() {
+    let (env, client, admin) = setup_token_test();
+    let owner = Address::generate(&env);
+    let property_id = 7_u64;
+
+    client.mint_shares(&admin, &property_id, &owner, &1_000);
+    client.burn_shares(&owner, &property_id, &400);
+
+    assert_single_event(
+        &env,
+        "shares_burned",
+        &[
+            ("property_id", String::from_str(&env, "7").into_val(&env)),
+            ("from", owner.into_val(&env)),
+            ("amount", 400_i128.into_val(&env)),
+            ("total_shares", 600_i128.into_val(&env)),
+        ],
+    );
+}
+
+#[test]
+fn test_transfer_from_emits_share_transfer_event() {
+    let (env, client, admin) = setup_token_test();
+    let owner = Address::generate(&env);
+    let spender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let property_id = 7_u64;
+
+    client.mint_shares(&admin, &property_id, &owner, &1_000);
+    client.approve(&owner, &spender, &property_id, &400);
+    client.transfer_from(&spender, &owner, &recipient, &property_id, &250);
+
+    assert_single_event(
+        &env,
+        "share_transfer",
+        &[
+            ("property_id", String::from_str(&env, "7").into_val(&env)),
+            ("from", owner.into_val(&env)),
+            ("to", recipient.into_val(&env)),
+            ("amount", 250_i128.into_val(&env)),
+        ],
+    );
+}
+
+#[test]
+fn test_set_property_active_emits_property_status_changed_event_both_ways() {
+    let property_id = 6_120_u64;
+    let s = setup_listed_property(property_id);
+    let property_id_str = String::from_str(&s.env, "6120");
+
+    s.contract_client
+        .set_property_active(&s.admin, &property_id, &false);
+
+    assert_single_event(
+        &s.env,
+        "property_status_changed",
+        &[
+            ("property_id", property_id_str.clone().into_val(&s.env)),
+            ("active", false.into_val(&s.env)),
+            ("by", s.admin.clone().into_val(&s.env)),
+        ],
+    );
+
+    s.contract_client
+        .set_property_active(&s.admin, &property_id, &true);
+
+    assert_single_event(
+        &s.env,
+        "property_status_changed",
+        &[
+            ("property_id", property_id_str.into_val(&s.env)),
+            ("active", true.into_val(&s.env)),
+            ("by", s.admin.clone().into_val(&s.env)),
+        ],
+    );
 }
 
 #[test]
@@ -3383,7 +3513,18 @@ fn test_pause_pool_keeps_repay_working() {
 fn test_pause_pool_emits_event() {
     let s = setup();
     let pool_id = create_default_pool(&s);
+
     s.contract_client.pause_pool(&s.admin, &pool_id);
+
+    assert_single_event(
+        &s.env,
+        "pool_pause_toggled",
+        &[
+            ("pool_id", pool_id.into_val(&s.env)),
+            ("paused", true.into_val(&s.env)),
+            ("by_admin", s.admin.into_val(&s.env)),
+        ],
+    );
 }
 
 #[test]
@@ -3391,7 +3532,18 @@ fn test_unpause_pool_emits_event() {
     let s = setup();
     let pool_id = create_default_pool(&s);
     s.contract_client.pause_pool(&s.admin, &pool_id);
+
     s.contract_client.unpause_pool(&s.admin, &pool_id);
+
+    assert_single_event(
+        &s.env,
+        "pool_pause_toggled",
+        &[
+            ("pool_id", pool_id.into_val(&s.env)),
+            ("paused", false.into_val(&s.env)),
+            ("by_admin", s.admin.into_val(&s.env)),
+        ],
+    );
 }
 
 #[test]

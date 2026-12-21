@@ -377,7 +377,7 @@ impl PropertyTokenContract {
             .unwrap_or_else(|e| panic_with_error!(&env, e));
 
         let prop_str = u64_to_string(&env, property_id);
-        PropertyEvents::share_transfer(&env, prop_str, admin, recipient, amount as i128);
+        PropertyEvents::shares_minted(&env, prop_str, recipient, amount as i128, new_total as i128);
     }
 
     pub fn burn_shares(env: Env, owner: Address, property_id: u64, amount: u64) {
@@ -393,7 +393,7 @@ impl PropertyTokenContract {
         set_total_shares(&env, property_id, new_total);
 
         let prop_str = u64_to_string(&env, property_id);
-        PropertyEvents::share_transfer(&env, prop_str, owner.clone(), owner, amount as i128);
+        PropertyEvents::shares_burned(&env, prop_str, owner, amount as i128, new_total as i128);
     }
 
     // ─── Share Transfers & Allowances ──────────
@@ -512,6 +512,9 @@ impl PropertyTokenContract {
         let mut metadata = storage::property::PropertyMetadata::load(&env, property_id)
             .unwrap_or_else(|| panic!("Property not found"));
         metadata.set_active(&env, active);
+
+        let prop_str = u64_to_string(&env, property_id);
+        PropertyEvents::property_status_changed(&env, prop_str, active, admin);
     }
 
     pub fn purchase_shares(

@@ -787,6 +787,7 @@ describe.skipIf(!process.env.DATABASE_URL)('Lending Integration Tests (DB requir
             collateralFactor: '0.75',
             liquidationThreshold: '0.80',
             liquidationPenalty: '0.05',
+            closeFactor: '0.5',
             reserveFactor: 1000,
           }),
         }),

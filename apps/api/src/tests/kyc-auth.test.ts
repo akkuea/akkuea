@@ -25,6 +25,7 @@ describe('KYC document route authorization', () => {
     getStatus = spyOn(KYCController, 'getKYCStatus').mockResolvedValue({
       status: 'pending',
       documents: [],
+      missingSlots: ['identity', 'proof_of_address'],
     });
     getOwner = spyOn(KYCController, 'getDocumentOwnerId').mockResolvedValue(USER_A);
     getFile = spyOn(KYCController, 'getDocumentFile').mockResolvedValue({

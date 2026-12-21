@@ -386,6 +386,13 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
         const app = createApp();
         const wallet = `G${crypto.randomUUID().replace(/-/g, '').toUpperCase().padEnd(55, 'A')}`;
         const user = await userRepository.getOrCreateByWallet(wallet);
+        await kycRepository.create({
+          userId: user.id,
+          type: 'proof_of_address',
+          fileName: 'poa.pdf',
+          fileUrl: `${user.id}/poa.pdf`,
+          status: 'approved',
+        });
         const doc = await kycRepository.create({
           userId: user.id,
           type: 'passport',
@@ -430,6 +437,13 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
         const app = createApp();
         const wallet = `G${crypto.randomUUID().replace(/-/g, '').toUpperCase().padEnd(55, 'B')}`;
         const user = await userRepository.getOrCreateByWallet(wallet);
+        await kycRepository.create({
+          userId: user.id,
+          type: 'proof_of_address',
+          fileName: 'poa.pdf',
+          fileUrl: `${user.id}/poa.pdf`,
+          status: 'approved',
+        });
         const doc = await kycRepository.create({
           userId: user.id,
           type: 'passport',
@@ -545,6 +559,13 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
           .set({ kycStatus: 'expired', kycExpiresAt: new Date(Date.now() - 86_400_000) })
           .where(eq(users.id, user.id));
 
+        await kycRepository.create({
+          userId: user.id,
+          type: 'proof_of_address',
+          fileName: 'poa.pdf',
+          fileUrl: `${user.id}/poa.pdf`,
+          status: 'approved',
+        });
         const doc = await kycRepository.create({
           userId: user.id,
           type: 'passport',
@@ -666,6 +687,237 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
       }
       expect(lastStatus).toBe(429);
     });
+  });
+
+  describe('Required KYC document rules', () => {
+    const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+
+    async function createFreshUser() {
+      const wallet = `G${crypto.randomUUID().replace(/-/g, '').toUpperCase().padEnd(55, '9')}`;
+      const user = await userRepository.getOrCreateByWallet(wallet);
+      const token = jwt.sign({ id: user.id, walletAddress: wallet }, JWT_SECRET);
+      return { user, token, wallet };
+    }
+
+    async function uploadDoc(
+      app: ReturnType<typeof createApp>,
+      userId: string,
+      documentType: string,
+    ): Promise<string> {
+      const wallet = `G${crypto.randomUUID().replace(/-/g, '').toUpperCase().padEnd(55, '8')}`;
+      const token = jwt.sign({ id: userId, walletAddress: wallet }, JWT_SECRET);
+      const formData = new FormData();
+      formData.set('userId', userId);
+      formData.set('documentType', documentType);
+      formData.set(
+        'file',
+        new File([pdfBytes], `${documentType}.pdf`, { type: 'application/pdf' }),
+      );
+      const res = await app.handle(
+        new Request('http://localhost/kyc/upload', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          body: formData,
+        }),
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { documentId: string };
+      return body.documentId;
+    }
+
+    async function verifyDoc(
+      app: ReturnType<typeof createApp>,
+      documentId: string,
+      verified: boolean,
+      notes?: string,
+    ) {
+      const res = await app.handle(
+        new Request(`http://localhost/kyc/verify/${documentId}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-internal-api-key': INTERNAL_KEY },
+          body: JSON.stringify(notes ? { verified, notes } : { verified }),
+        }),
+      );
+      expect(res.status).toBe(200);
+    }
+
+    it.skipIf(skipIfNoDatabase)(
+      'keeps user pending when only bank_statement or other is approved and reports missingSlots',
+      async () => {
+        const app = createApp();
+        const { user, token } = await createFreshUser();
+
+        const bankId = await uploadDoc(app, user.id, 'bank_statement');
+        await verifyDoc(app, bankId, true);
+
+        const otherId = await uploadDoc(app, user.id, 'other');
+        await verifyDoc(app, otherId, true);
+
+        const dbUser = await userRepository.findById(user.id);
+        expect(dbUser?.kycStatus).toBe('pending');
+        expect(dbUser?.kycExpiresAt).toBeNull();
+
+        const statusRes = await app.handle(
+          new Request(`http://localhost/kyc/status/${user.id}`, {
+            headers: { Authorization: `Bearer ${token}` },
+          }),
+        );
+        expect(statusRes.status).toBe(200);
+        const statusBody = (await statusRes.json()) as {
+          status: string;
+          missingSlots: string[];
+        };
+        expect(statusBody.status).toBe('pending');
+        expect(statusBody.missingSlots).toEqual(['identity', 'proof_of_address']);
+      },
+    );
+
+    it.skipIf(skipIfNoDatabase)(
+      'approves user with 1-year expiry when identity and proof_of_address are approved, and other never replaces proof_of_address',
+      async () => {
+        const app = createApp();
+        const { user, token } = await createFreshUser();
+
+        const passportId = await uploadDoc(app, user.id, 'passport');
+        await verifyDoc(app, passportId, true);
+
+        // Still missing proof_of_address
+        let statusRes = await app.handle(
+          new Request(`http://localhost/kyc/status/${user.id}`, {
+            headers: { Authorization: `Bearer ${token}` },
+          }),
+        );
+        let statusBody = (await statusRes.json()) as {
+          status: string;
+          missingSlots: string[];
+          documents: { id: string; type: string }[];
+        };
+        expect(statusBody.status).toBe('pending');
+        expect(statusBody.missingSlots).toEqual(['proof_of_address']);
+
+        const poaId = await uploadDoc(app, user.id, 'proof_of_address');
+        await verifyDoc(app, poaId, true);
+
+        const approvedUser = await userRepository.findById(user.id);
+        expect(approvedUser?.kycStatus).toBe('approved');
+        expect(approvedUser?.kycExpiresAt).not.toBeNull();
+        const oneYearMs = 365 * 24 * 60 * 60 * 1000;
+        const deltaMs = approvedUser!.kycExpiresAt!.getTime() - Date.now();
+        expect(deltaMs).toBeGreaterThan(oneYearMs - 2 * 86_400_000);
+        expect(deltaMs).toBeLessThan(oneYearMs + 2 * 86_400_000);
+
+        // Uploading `other` keeps user approved and does not replace proof_of_address
+        const originalExpiry = approvedUser!.kycExpiresAt!.getTime();
+        const otherId = await uploadDoc(app, user.id, 'other');
+        expect(otherId).not.toBe(poaId);
+
+        const afterOther = await userRepository.findById(user.id);
+        expect(afterOther?.kycStatus).toBe('approved');
+        expect(afterOther?.kycExpiresAt?.getTime()).toBe(originalExpiry);
+
+        const docs = await kycRepository.findByUserId(user.id);
+        expect(docs.map((d) => d.type).sort()).toEqual(['other', 'passport', 'proof_of_address']);
+
+        statusRes = await app.handle(
+          new Request(`http://localhost/kyc/status/${user.id}`, {
+            headers: { Authorization: `Bearer ${token}` },
+          }),
+        );
+        statusBody = (await statusRes.json()) as {
+          status: string;
+          missingSlots: string[];
+          documents: { id: string; type: string }[];
+        };
+        expect(statusBody.status).toBe('verified');
+        expect(statusBody.missingSlots).toEqual([]);
+
+        // Replacing passport moves user back to pending and clears kycExpiresAt
+        const replacedPassportId = await uploadDoc(app, user.id, 'passport');
+        expect(replacedPassportId).toBe(passportId);
+
+        const afterReplace = await userRepository.findById(user.id);
+        expect(afterReplace?.kycStatus).toBe('pending');
+        expect(afterReplace?.kycExpiresAt).toBeNull();
+      },
+    );
+
+    it.skipIf(skipIfNoDatabase)(
+      'does not re-approve an expired user on supporting upload or submitKYC until a required document is reviewed',
+      async () => {
+        const app = createApp();
+        const { user, token } = await createFreshUser();
+
+        const passportId = await uploadDoc(app, user.id, 'passport');
+        const poaId = await uploadDoc(app, user.id, 'proof_of_address');
+        await verifyDoc(app, passportId, true);
+        await verifyDoc(app, poaId, true);
+
+        const pastExpiry = new Date(Date.now() - 86_400_000);
+        await db
+          .update(users)
+          .set({ kycStatus: 'expired', kycExpiresAt: pastExpiry })
+          .where(eq(users.id, user.id));
+
+        // Uploading a supporting document must not re-approve
+        const otherId = await uploadDoc(app, user.id, 'other');
+        let dbUser = await userRepository.findById(user.id);
+        expect(dbUser?.kycStatus).toBe('expired');
+
+        // Approving that supporting document must not re-approve
+        await verifyDoc(app, otherId, true);
+        dbUser = await userRepository.findById(user.id);
+        expect(dbUser?.kycStatus).toBe('expired');
+
+        // Calling submitKYC must not re-approve
+        const submitRes = await app.handle(
+          new Request('http://localhost/kyc/submit', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ userId: user.id, documents: [] }),
+          }),
+        );
+        expect(submitRes.status).toBe(200);
+        dbUser = await userRepository.findById(user.id);
+        expect(dbUser?.kycStatus).toBe('expired');
+
+        // Replacing passport moves expired -> pending, and approving grants a fresh 1-year expiry
+        const renewedPassportId = await uploadDoc(app, user.id, 'passport');
+        dbUser = await userRepository.findById(user.id);
+        expect(dbUser?.kycStatus).toBe('pending');
+
+        await verifyDoc(app, renewedPassportId, true);
+        dbUser = await userRepository.findById(user.id);
+        expect(dbUser?.kycStatus).toBe('approved');
+        expect(dbUser!.kycExpiresAt!.getTime()).toBeGreaterThan(Date.now() + 300 * 86_400_000);
+      },
+    );
+
+    it.skipIf(skipIfNoDatabase)(
+      'enforces one current document per user and type at the database level',
+      async () => {
+        const { user } = await createFreshUser();
+        await kycRepository.create({
+          userId: user.id,
+          type: 'passport',
+          fileName: 'p1.pdf',
+          fileUrl: `${user.id}/p1.pdf`,
+          status: 'pending',
+        });
+
+        await expect(
+          kycRepository.create({
+            userId: user.id,
+            type: 'passport',
+            fileName: 'p2.pdf',
+            fileUrl: `${user.id}/p2.pdf`,
+            status: 'pending',
+          }),
+        ).rejects.toThrow();
+      },
+    );
   });
 });
 

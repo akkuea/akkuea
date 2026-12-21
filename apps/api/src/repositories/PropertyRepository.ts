@@ -60,6 +60,21 @@ export type PropertyListRow = Property & {
   ownerKycTier: (typeof users.$inferSelect)['kycTier'];
 };
 
+export const TOKENIZATION_PENDING_STALE_MS = 5 * 60 * 1000;
+
+export type TokenizationReservation =
+  | {
+      outcome: 'reserved';
+      property: Property;
+      sorobanPropertyId: number;
+      previousStatus: Property['tokenizationStatus'];
+      reused: boolean;
+      requiresReconciliation: boolean;
+    }
+  | { outcome: 'already_tokenized'; property: Property }
+  | { outcome: 'in_progress'; property: Property }
+  | { outcome: 'not_found' };
+
 export class PropertyRepository extends BaseRepository<typeof properties, Property, NewProperty> {
   constructor() {
     super(properties);
@@ -206,34 +221,150 @@ export class PropertyRepository extends BaseRepository<typeof properties, Proper
     return Number(result.soroban_property_id);
   }
 
+  private async allocateSorobanPropertyIdInTransaction(tx: DbTransaction): Promise<number> {
+    const [result] = await tx.execute<{ soroban_property_id: number }>(
+      sql`SELECT nextval('properties_soroban_property_id_seq')::bigint AS soroban_property_id`,
+    );
+
+    if (!result?.soroban_property_id) {
+      throw new Error('Failed to allocate Soroban property ID');
+    }
+
+    return Number(result.soroban_property_id);
+  }
+
   /**
-   * Persist tokenization details after a successful blockchain transaction.
+   * Atomically reserve a property for tokenization before any Soroban RPC
+   * call. Locks the property row so concurrent callers serialize, allocates
+   * and persists the on-chain id once, and reuses a reserved id on retry.
+   */
+  async reserveTokenization(propertyId: string): Promise<TokenizationReservation> {
+    return db.transaction(async (tx: DbTransaction) => {
+      const [property] = await tx
+        .select()
+        .from(properties)
+        .where(eq(properties.id, propertyId))
+        .limit(1)
+        .for('update');
+
+      if (!property) {
+        return { outcome: 'not_found' };
+      }
+
+      if (property.tokenAddress || property.tokenizationStatus === 'tokenized') {
+        return { outcome: 'already_tokenized', property };
+      }
+
+      const now = new Date();
+      if (property.tokenizationStatus === 'pending') {
+        const updatedAt = property.tokenizationUpdatedAt;
+        const isStale =
+          !updatedAt || now.getTime() - updatedAt.getTime() > TOKENIZATION_PENDING_STALE_MS;
+        if (!isStale) {
+          return { outcome: 'in_progress', property };
+        }
+      }
+
+      const existingId = property.sorobanPropertyId;
+      const sorobanPropertyId =
+        existingId !== null ? existingId : await this.allocateSorobanPropertyIdInTransaction(tx);
+      const reused = existingId !== null;
+
+      const [updated] = await tx
+        .update(properties)
+        .set({
+          sorobanPropertyId,
+          tokenizationStatus: 'pending',
+          tokenizationUpdatedAt: now,
+        })
+        .where(eq(properties.id, propertyId))
+        .returning();
+
+      if (!updated) {
+        throw new Error(`Failed to reserve tokenization for property ${propertyId}`);
+      }
+
+      return {
+        outcome: 'reserved',
+        property: updated,
+        sorobanPropertyId,
+        previousStatus: property.tokenizationStatus,
+        reused,
+        requiresReconciliation: reused,
+      };
+    });
+  }
+
+  /** Move a pending reservation to failed while keeping its reserved on-chain id. */
+  async markTokenizationFailed(id: string): Promise<Property | undefined> {
+    return db.transaction(async (tx: DbTransaction) => {
+      const [property] = await tx
+        .select()
+        .from(properties)
+        .where(eq(properties.id, id))
+        .limit(1)
+        .for('update');
+
+      if (!property) {
+        return undefined;
+      }
+
+      if (property.tokenizationStatus === 'tokenized' || property.tokenAddress) {
+        return property;
+      }
+
+      const [updated] = await tx
+        .update(properties)
+        .set({
+          tokenizationStatus: 'failed',
+          tokenizationUpdatedAt: new Date(),
+        })
+        .where(eq(properties.id, id))
+        .returning();
+
+      return updated;
+    });
+  }
+
+  /**
+   * Persist tokenization details after the on-chain listing is confirmed.
    */
   async setTokenizationResult(
     id: string,
     data: { tokenAddress: string; sorobanPropertyId: number },
   ): Promise<Property | undefined> {
     return db.transaction(async (tx: DbTransaction) => {
-      const [property] = await tx.select().from(properties).where(eq(properties.id, id)).limit(1);
+      const [property] = await tx
+        .select()
+        .from(properties)
+        .where(eq(properties.id, id))
+        .limit(1)
+        .for('update');
 
       if (!property) {
         return undefined;
       }
 
-      if (property.tokenAddress || property.sorobanPropertyId !== null) {
+      if (
+        (property.sorobanPropertyId !== null &&
+          property.sorobanPropertyId !== data.sorobanPropertyId) ||
+        (property.tokenAddress && property.tokenAddress !== data.tokenAddress)
+      ) {
         return property;
       }
 
-      const results = await tx
+      const [updated] = await tx
         .update(properties)
         .set({
           tokenAddress: data.tokenAddress,
           sorobanPropertyId: data.sorobanPropertyId,
+          tokenizationStatus: 'tokenized',
+          tokenizationUpdatedAt: new Date(),
         })
         .where(eq(properties.id, id))
         .returning();
 
-      return results[0];
+      return updated;
     });
   }
 

@@ -1,5 +1,5 @@
 {
-  "id": "52955635-c3d2-4ec9-9cb6-1f23c71b1ff0",
+  "id": "30f0f644-b37a-4f5e-9a4a-cb29a598fb5a",
   "prevId": "15cc453b-fdea-4f30-af0c-6fea0af4e943",
   "version": "7",
   "dialect": "postgresql",
@@ -84,8 +84,8 @@
           "method": "btree",
           "with": {}
         },
-        "kyc_documents_user_id_type_unique": {
-          "name": "kyc_documents_user_id_type_unique",
+        "kyc_documents_user_id_type_idx": {
+          "name": "kyc_documents_user_id_type_idx",
           "columns": [
             {
               "expression": "user_id",
@@ -100,7 +100,7 @@
               "nulls": "last"
             }
           ],
-          "isUnique": true,
+          "isUnique": false,
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -272,6 +272,20 @@
         "soroban_property_id": {
           "name": "soroban_property_id",
           "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "tokenization_status": {
+          "name": "tokenization_status",
+          "type": "tokenization_status",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'not_started'"
+        },
+        "tokenization_updated_at": {
+          "name": "tokenization_updated_at",
+          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         },
@@ -920,6 +934,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "creation_tx_hash": {
+          "name": "creation_tx_hash",
+          "type": "varchar(64)",
+          "primaryKey": false,
+          "notNull": false
         },
         "created_at": {
           "name": "created_at",
@@ -2148,8 +2168,7 @@
         "drivers_license",
         "proof_of_address",
         "bank_statement",
-        "tax_document",
-        "other"
+        "tax_document"
       ]
     },
     "public.kyc_status": {
@@ -2204,6 +2223,16 @@
         "industrial",
         "land",
         "mixed"
+      ]
+    },
+    "public.tokenization_status": {
+      "name": "tokenization_status",
+      "schema": "public",
+      "values": [
+        "not_started",
+        "pending",
+        "tokenized",
+        "failed"
       ]
     },
     "public.transaction_status": {

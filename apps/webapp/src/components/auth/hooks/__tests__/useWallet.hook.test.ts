@@ -5,6 +5,7 @@ import {
   describe,
   expect,
   it,
+  jest,
   mock,
   spyOn,
 } from "bun:test";
@@ -13,6 +14,7 @@ import type {
   AuthEntrySigningProvider,
   MessageSigningProvider,
   SignableWalletProvider,
+  WalletProvider,
 } from "@/services/wallet";
 import { Keypair } from "@stellar/stellar-sdk";
 import { propertyApi } from "@/services/api/properties";
@@ -205,7 +207,7 @@ describe("useAuthenticationStore - reconnection state", () => {
     const action = mock(() => Promise.resolve());
     useAuthenticationStore.getState().triggerReconnectionPrompt(action);
 
-    // Simulates the passive focus-probe firing after a sign attempt already
+    // Simulates the passive focus-probe firing after a caller already
     // queued a pending action - it must not clobber it.
     useAuthenticationStore.getState().triggerReconnectionPrompt();
 
@@ -370,7 +372,7 @@ describe("useWallet - signAuthEntry / canSignAuthEntries", () => {
     );
   });
 
-  it("signAuthEntry() triggers the reconnection prompt when a capable provider's call rejects", async () => {
+  it("signAuthEntry() rethrows without a reconnection prompt when the wallet module does not implement it", async () => {
     walletRegistry.register(
       makeAuthEntrySigningProvider({
         signAuthEntry: async () => {
@@ -401,6 +403,416 @@ describe("useWallet - signAuthEntry / canSignAuthEntries", () => {
     expect((caught as Error).message).toBe(
       'wallet does not support "signAuthEntry"',
     );
+    const state = useAuthenticationStore.getState();
+    expect(state.isWalletDisconnected).toBe(false);
+    expect(state.pendingAction).toBeNull();
+  });
+});
+
+const SESSION_ADDRESS = "GADDRESSRECONNECTED";
+const MAINNET_NETWORK_PASSPHRASE =
+  "Public Global Stellar Network ; September 2015";
+
+/** The shape the kit and its wallet modules reject with. */
+const USER_REJECTION = { code: -4, message: "The user rejected this request." };
+
+type SigningMethod = "signTransaction" | "signAuthEntry";
+
+interface SigningHook {
+  signTransaction: (xdr: string, networkPassphrase: string) => Promise<string>;
+  signAuthEntry: (
+    authEntryXdr: string,
+    signerAddress: string,
+    networkPassphrase: string,
+  ) => Promise<string>;
+}
+
+/** Calls the signing method under test and returns what it rejected with. */
+async function signAndCatch(
+  hook: SigningHook,
+  method: SigningMethod,
+): Promise<unknown> {
+  try {
+    if (method === "signTransaction") {
+      await hook.signTransaction("raw-tx-xdr", TEST_NETWORK_PASSPHRASE);
+    } else {
+      await hook.signAuthEntry(
+        "raw-auth-entry-xdr",
+        SESSION_ADDRESS,
+        TEST_NETWORK_PASSPHRASE,
+      );
+    }
+  } catch (error) {
+    return error;
+  }
+  throw new Error(`${method} was expected to reject`);
+}
+
+describe("useWallet - a failed signature and the reconnection prompt", () => {
+  const signTransactionMock = mock((): Promise<string> => {
+    throw USER_REJECTION;
+  });
+  const signAuthEntryMock = mock((): Promise<string> => {
+    throw USER_REJECTION;
+  });
+  let kitProviderConnected = true;
+  let registryGet: ReturnType<typeof spyOn> | null = null;
+  const originalFetch = globalThis.fetch;
+
+  /** A kit-backed session whose wallet declines every signing request. */
+  class RejectingKitProvider extends StellarWalletsKitProvider {
+    override get isConnected(): boolean {
+      return kitProviderConnected;
+    }
+    override async connect() {
+      kitProviderConnected = true;
+      return { address: SESSION_ADDRESS };
+    }
+    override async signTransaction(): Promise<string> {
+      return signTransactionMock();
+    }
+    override async signAuthEntry(): Promise<string> {
+      return signAuthEntryMock();
+    }
+  }
+
+  function selectProvider(provider: WalletProvider) {
+    // Not walletRegistry.register(): the registry has no unregister, so a
+    // registered fake would leak into every later test file in this process.
+    registryGet = spyOn(walletRegistry, "get").mockImplementation(
+      (id: string) => (id === provider.id ? provider : undefined),
+    );
+    useAuthenticationStore.setState({
+      address: SESSION_ADDRESS,
+      isConnected: true,
+      selectedWalletId: provider.id,
+      network: "testnet",
+    });
+  }
+
+  function signingCalls(method: SigningMethod) {
+    return method === "signTransaction"
+      ? signTransactionMock
+      : signAuthEntryMock;
+  }
+
+  beforeEach(() => {
+    resetStore();
+    mockKit = makeMockKit();
+    kitProviderConnected = true;
+    signTransactionMock.mockClear();
+    signAuthEntryMock.mockClear();
+    fetchBalanceMock.mockClear();
+    // reconnect() goes on to the API sign-in handshake. These tests are not
+    // about it, so the challenge request fails here instead of leaving the
+    // process.
+    globalThis.fetch = mock(async () => {
+      throw new Error("no API in this test");
+    }) as unknown as typeof fetch;
+  });
+
+  afterEach(() => {
+    cleanup();
+    registryGet?.mockRestore();
+    registryGet = null;
+    mockKit = null;
+    globalThis.fetch = originalFetch;
+  });
+
+  for (const method of ["signTransaction", "signAuthEntry"] as const) {
+    describe(`${method}()`, () => {
+      it("rethrows without a reconnection prompt when the session is still healthy", async () => {
+        const getNetwork = mock(async () => ({
+          networkPassphrase: TEST_NETWORK_PASSPHRASE,
+        }));
+        mockKit = makeMockKit({ getNetwork });
+        selectProvider(new RejectingKitProvider());
+
+        const { result } = renderHook(() => useWallet());
+        let caught: unknown;
+        await act(async () => {
+          caught = await signAndCatch(result.current, method);
+        });
+
+        expect(caught).toBe(USER_REJECTION);
+        const state = useAuthenticationStore.getState();
+        expect(state.isWalletDisconnected).toBe(false);
+        expect(state.pendingAction).toBeNull();
+        expect(state.isConnected).toBe(true);
+        // The check has to reach the wallet module: the kit's getAddress()
+        // only returns the address it stored at connect time.
+        expect(getNetwork).toHaveBeenCalledTimes(1);
+      });
+
+      it("rethrows without a reconnection prompt when the wallet module cannot report its network", async () => {
+        mockKit = makeMockKit({
+          getNetwork: async () => {
+            throw {
+              code: -3,
+              message: 'Albedo does not support the "getNetwork" function',
+            };
+          },
+        });
+        selectProvider(new RejectingKitProvider());
+
+        const { result } = renderHook(() => useWallet());
+        let caught: unknown;
+        await act(async () => {
+          caught = await signAndCatch(result.current, method);
+        });
+
+        expect(caught).toBe(USER_REJECTION);
+        expect(useAuthenticationStore.getState().isWalletDisconnected).toBe(
+          false,
+        );
+      });
+
+      it("shows the reconnection prompt when the session check throws", async () => {
+        mockKit = makeMockKit({
+          getNetwork: async () => {
+            throw { code: -3, message: "Please set the wallet first" };
+          },
+        });
+        selectProvider(new RejectingKitProvider());
+
+        const { result } = renderHook(() => useWallet());
+        let caught: unknown;
+        await act(async () => {
+          caught = await signAndCatch(result.current, method);
+        });
+
+        expect(caught).toBe(USER_REJECTION);
+        const state = useAuthenticationStore.getState();
+        expect(state.isWalletDisconnected).toBe(true);
+        expect(state.pendingAction).toBeNull();
+      });
+
+      it("shows the reconnection prompt when the kit no longer holds an address", async () => {
+        mockKit = makeMockKit({
+          getAddress: async () => {
+            throw { code: -1, message: "No wallet has been connected." };
+          },
+        });
+        selectProvider(new RejectingKitProvider());
+
+        const { result } = renderHook(() => useWallet());
+        await act(async () => {
+          await signAndCatch(result.current, method);
+        });
+
+        expect(useAuthenticationStore.getState().isWalletDisconnected).toBe(
+          true,
+        );
+      });
+
+      it("shows the reconnection prompt and drops the API session when the wallet reports another address", async () => {
+        localStorage.setItem(AUTH_TOKEN_KEY, "jwt-for-the-old-address");
+        localStorage.setItem(AUTH_TOKEN_ADDRESS_KEY, SESSION_ADDRESS);
+        mockKit = makeMockKit({
+          getAddress: async () => ({ address: "GANOTHERADDRESS" }),
+        });
+        selectProvider(new RejectingKitProvider());
+
+        const { result } = renderHook(() => useWallet());
+        let caught: unknown;
+        await act(async () => {
+          caught = await signAndCatch(result.current, method);
+        });
+
+        expect(caught).toBe(USER_REJECTION);
+        expect(useAuthenticationStore.getState().isWalletDisconnected).toBe(
+          true,
+        );
+        expect(localStorage.getItem(AUTH_TOKEN_KEY)).toBeNull();
+      });
+
+      it("shows the reconnection prompt when the wallet reports another network", async () => {
+        mockKit = makeMockKit({
+          getNetwork: async () => ({
+            networkPassphrase: MAINNET_NETWORK_PASSPHRASE,
+          }),
+        });
+        selectProvider(new RejectingKitProvider());
+
+        const { result } = renderHook(() => useWallet());
+        await act(async () => {
+          await signAndCatch(result.current, method);
+        });
+
+        expect(useAuthenticationStore.getState().isWalletDisconnected).toBe(
+          true,
+        );
+      });
+
+      it("shows the reconnection prompt when the provider reports itself not connected", async () => {
+        const getNetwork = mock(async () => ({
+          networkPassphrase: TEST_NETWORK_PASSPHRASE,
+        }));
+        mockKit = makeMockKit({ getNetwork });
+        kitProviderConnected = false;
+        selectProvider(new RejectingKitProvider());
+
+        const { result } = renderHook(() => useWallet());
+        let caught: unknown;
+        await act(async () => {
+          caught = await signAndCatch(result.current, method);
+        });
+
+        expect(caught).toBe(USER_REJECTION);
+        expect(useAuthenticationStore.getState().isWalletDisconnected).toBe(
+          true,
+        );
+        expect(getNetwork).not.toHaveBeenCalled();
+      });
+
+      it("shows the reconnection prompt when a provider outside the kit reports itself not connected", async () => {
+        selectProvider(
+          makeAuthEntrySigningProvider({
+            isConnected: false,
+            signTransaction: signTransactionMock,
+            signAuthEntry: signAuthEntryMock,
+          }),
+        );
+
+        const { result } = renderHook(() => useWallet());
+        let caught: unknown;
+        await act(async () => {
+          caught = await signAndCatch(result.current, method);
+        });
+
+        expect(caught).toBe(USER_REJECTION);
+        expect(useAuthenticationStore.getState().isWalletDisconnected).toBe(
+          true,
+        );
+      });
+
+      it("never signs again by itself when the user reconnects after a lost session", async () => {
+        mockKit = makeMockKit({
+          getNetwork: async () => {
+            throw new Error("wallet extension is locked");
+          },
+        });
+        selectProvider(new RejectingKitProvider());
+
+        const { result } = renderHook(() => useWallet());
+        await act(async () => {
+          await signAndCatch(result.current, method);
+        });
+        expect(useAuthenticationStore.getState().isWalletDisconnected).toBe(
+          true,
+        );
+        expect(signingCalls(method)).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+          await result.current.reconnect();
+        });
+
+        const state = useAuthenticationStore.getState();
+        expect(state.isWalletDisconnected).toBe(false);
+        expect(state.isConnected).toBe(true);
+        expect(state.pendingAction).toBeNull();
+        expect(signTransactionMock.mock.calls.length).toBe(
+          method === "signTransaction" ? 1 : 0,
+        );
+        expect(signAuthEntryMock.mock.calls.length).toBe(
+          method === "signAuthEntry" ? 1 : 0,
+        );
+      });
+
+      it("keeps an action the caller queued itself when the session is lost", async () => {
+        const queuedByCaller = mock(() => Promise.resolve("resumed"));
+        mockKit = makeMockKit({
+          getNetwork: async () => {
+            throw new Error("wallet extension is locked");
+          },
+        });
+        selectProvider(new RejectingKitProvider());
+        useAuthenticationStore.getState().setPendingAction(queuedByCaller);
+
+        const { result } = renderHook(() => useWallet());
+        await act(async () => {
+          await signAndCatch(result.current, method);
+        });
+
+        const state = useAuthenticationStore.getState();
+        expect(state.isWalletDisconnected).toBe(true);
+        expect(state.pendingAction).toBe(queuedByCaller);
+      });
+    });
+  }
+
+  it("shows the reconnection prompt, and still rethrows, when the wallet module never answers the session check", async () => {
+    const getNetwork = mock(
+      () => new Promise<{ networkPassphrase: string }>(() => {}),
+    );
+    mockKit = makeMockKit({ getNetwork });
+    selectProvider(new RejectingKitProvider());
+
+    const { result } = renderHook(() => useWallet());
+    jest.useFakeTimers();
+    try {
+      let caught: unknown;
+      await act(async () => {
+        const settled = signAndCatch(result.current, "signTransaction");
+        // Wait until the check is parked on the unanswered getNetwork()
+        // call before letting its time limit run out.
+        for (let i = 0; i < 100 && getNetwork.mock.calls.length === 0; i += 1) {
+          await Promise.resolve();
+        }
+        expect(getNetwork).toHaveBeenCalledTimes(1);
+        jest.advanceTimersByTime(60_000);
+        caught = await settled;
+      });
+
+      expect(caught).toBe(USER_REJECTION);
+      expect(useAuthenticationStore.getState().isWalletDisconnected).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  /** Fires the focus probe and lets its wallet calls settle. */
+  async function returnFocusToThePage() {
+    await act(async () => {
+      window.dispatchEvent(new window.Event("focus"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  it("keeps the prompt hidden when focus returns after a rejection in a wallet that cannot report its network", async () => {
+    const getNetwork = mock(
+      async (): Promise<{ networkPassphrase: string }> => {
+        throw {
+          code: -3,
+          message: 'Albedo does not support the "getNetwork" function',
+        };
+      },
+    );
+    mockKit = makeMockKit({ getNetwork });
+    selectProvider(new RejectingKitProvider());
+
+    const { result } = renderHook(() => useWallet());
+    await act(async () => {
+      await signAndCatch(result.current, "signTransaction");
+    });
+    await returnFocusToThePage();
+
+    // Once for the check after the rejection, once for the focus probe.
+    expect(getNetwork).toHaveBeenCalledTimes(2);
+    expect(useAuthenticationStore.getState().isWalletDisconnected).toBe(false);
+  });
+
+  it("still shows the prompt on focus when the wallet module fails for another reason", async () => {
+    mockKit = makeMockKit({
+      getNetwork: async () => {
+        throw { code: -3, message: "Please set the wallet first" };
+      },
+    });
+    selectProvider(new RejectingKitProvider());
+
+    renderHook(() => useWallet());
+    await returnFocusToThePage();
+
     expect(useAuthenticationStore.getState().isWalletDisconnected).toBe(true);
   });
 });

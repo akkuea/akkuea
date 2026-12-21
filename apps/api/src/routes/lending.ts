@@ -218,6 +218,7 @@ export const lendingRoutes = new Elysia({ prefix: '/lending' })
   )
 
   // POST /pools/:id/deposit - Deposit into pool (auth required)
+  .use(idempotency)
   .group('', (app) =>
     app
       .use(validate({ body: depositSchema }))
@@ -246,7 +247,6 @@ export const lendingRoutes = new Elysia({ prefix: '/lending' })
   )
 
   // POST /pools/:id/borrow - Borrow from pool (auth required)
-  .use(idempotency)
   .group('', (app) =>
     app
       .use(validate({ body: borrowSchema }))
@@ -262,7 +262,6 @@ export const lendingRoutes = new Elysia({ prefix: '/lending' })
   )
 
   // POST /pools/:id/repay - Repay loan (auth required)
-  .use(idempotency)
   .group('', (app) =>
     app
       .use(validate({ body: repaySchema }))

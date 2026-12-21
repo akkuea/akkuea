@@ -169,6 +169,13 @@
       "when": 1797820637259,
       "tag": "0023_kyc_document_type_other_and_unique",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1797882120000,
+      "tag": "0024_unique_deposit_position",
+      "breakpoints": true
     }
   ]
 }

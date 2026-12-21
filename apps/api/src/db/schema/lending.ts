@@ -7,6 +7,7 @@ import {
   boolean,
   integer,
   index,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 import { relations } from 'drizzle-orm';
 import { users } from './users';
@@ -53,7 +54,7 @@ export const depositPositions = pgTable(
       .notNull()
       .default('0'),
   },
-  (t) => [index('deposit_positions_pool_id_depositor_id_idx').on(t.poolId, t.depositorId)],
+  (t) => [uniqueIndex('deposit_positions_pool_id_depositor_id_unique').on(t.poolId, t.depositorId)],
 );
 
 export const borrowPositions = pgTable(

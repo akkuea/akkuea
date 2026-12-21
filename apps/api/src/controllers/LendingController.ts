@@ -291,10 +291,6 @@ export class LendingController {
       throw new ApiError(404, 'NOT_FOUND', `Active pool with id ${poolId} not found`);
     }
 
-    if (parseFloat(pool.availableLiquidity) < parseFloat(amount)) {
-      throw new ApiError(400, 'INSUFFICIENT_LIQUIDITY', 'Insufficient liquidity in pool');
-    }
-
     const position = await lendingRepository.withdraw(poolId, user.id, amount);
     if (!position) {
       throw new ApiError(404, 'NOT_FOUND', 'No deposit position found for this user in this pool');

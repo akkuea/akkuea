@@ -30,6 +30,7 @@ const testPool: LendingPool = {
   reserveFactor: 1000,
   isActive: true,
   isPaused: false,
+  creationTxHash: null,
   createdAt: new Date('2026-01-01T00:00:00.000Z'),
 };
 

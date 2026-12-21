@@ -778,6 +778,7 @@ describe.skipIf(!process.env.DATABASE_URL)('Lending Integration Tests (DB requir
             'Content-Type': 'application/json',
             'x-internal-api-key': 'test-ops-secret',
             'x-operator-wallet': TEST_WALLET,
+            'Idempotency-Key': crypto.randomUUID(),
           },
           body: JSON.stringify({
             name: `Ledger Test Pool ${suffix}`,

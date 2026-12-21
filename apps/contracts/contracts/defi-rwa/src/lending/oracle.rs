@@ -139,10 +139,8 @@ impl PriceOracle {
         records: u32,
     ) -> Result<(), ContractError> {
         if max_deviation_bps != 0
-            && (max_deviation_bps < MIN_DEVIATION_BPS
-                || max_deviation_bps > MAX_DEVIATION_BPS
-                || records < MIN_DEVIATION_RECORDS
-                || records > MAX_DEVIATION_RECORDS)
+            && (!(MIN_DEVIATION_BPS..=MAX_DEVIATION_BPS).contains(&max_deviation_bps)
+                || !(MIN_DEVIATION_RECORDS..=MAX_DEVIATION_RECORDS).contains(&records))
         {
             return Err(ContractError::InvalidOracleDeviationConfig);
         }

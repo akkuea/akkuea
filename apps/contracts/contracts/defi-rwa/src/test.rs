@@ -6299,6 +6299,38 @@ fn test_deviation_disabled_behavior_unchanged() {
     );
 }
 
+/// Assert that `liquidate` rejects a healthy position with the
+/// `"Position is not underwater"` panic rather than a deviation/history error.
+fn assert_liquidate_not_underwater(t: &DeviationTestSetup, liquidator: &Address, amount: i128) {
+    extern crate std;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        t.env.as_contract(&t.contract_id, || {
+            PropertyTokenContract::liquidate(
+                t.env.clone(),
+                liquidator.clone(),
+                t.pool_id.clone(),
+                t.borrower.clone(),
+                amount,
+            )
+        })
+    }));
+    let err = match result {
+        Err(err) => err,
+        Ok(Err(e)) => panic!("expected 'Position is not underwater' panic, got {e:?}"),
+        Ok(Ok(_)) => panic!("healthy position must not be liquidatable"),
+    };
+
+    if let Some(msg) = err.downcast_ref::<&str>() {
+        assert_eq!(*msg, "Position is not underwater");
+    } else if let Some(msg) = err.downcast_ref::<std::string::String>() {
+        assert_eq!(msg.as_str(), "Position is not underwater");
+    } else {
+        panic!("expected 'Position is not underwater' panic");
+    }
+}
+
 #[test]
 fn test_deviation_liquidate_bad_low_collateral_tick_does_not_liquidate_healthy() {
     let t = setup_deviation_test();
@@ -6341,16 +6373,7 @@ fn test_deviation_liquidate_bad_low_collateral_tick_does_not_liquidate_healthy()
     let liquidator = Address::generate(&t.env);
     StellarAssetClient::new(&t.env, &t.usdc_address).mint(&liquidator, &2_000_000_000);
 
-    let result = t.env.as_contract(&t.contract_id, || {
-        PropertyTokenContract::liquidate(
-            t.env.clone(),
-            liquidator.clone(),
-            t.pool_id.clone(),
-            t.borrower.clone(),
-            100_000_000,
-        )
-    });
-    assert!(result.is_err(), "healthy position must not be liquidatable");
+    assert_liquidate_not_underwater(&t, &liquidator, 100_000_000);
 }
 
 #[test]
@@ -6394,16 +6417,7 @@ fn test_deviation_liquidate_bad_high_debt_tick_does_not_liquidate_healthy() {
     let liquidator = Address::generate(&t.env);
     StellarAssetClient::new(&t.env, &t.usdc_address).mint(&liquidator, &2_000_000_000);
 
-    let result = t.env.as_contract(&t.contract_id, || {
-        PropertyTokenContract::liquidate(
-            t.env.clone(),
-            liquidator.clone(),
-            t.pool_id.clone(),
-            t.borrower.clone(),
-            100_000_000,
-        )
-    });
-    assert!(result.is_err(), "healthy position must not be liquidatable");
+    assert_liquidate_not_underwater(&t, &liquidator, 100_000_000);
 }
 
 #[test]
@@ -6448,16 +6462,7 @@ fn test_deviation_liquidate_unconfirmed_drop_then_confirmed() {
     set_oracle_history_vec(&t.env, &t.oracle_id, &t.xlm_address, entries);
 
     // Valued at the reference (1.0), so the position is healthy.
-    let result = t.env.as_contract(&t.contract_id, || {
-        PropertyTokenContract::liquidate(
-            t.env.clone(),
-            liquidator.clone(),
-            t.pool_id.clone(),
-            t.borrower.clone(),
-            100_000_000,
-        )
-    });
-    assert!(result.is_err(), "unconfirmed drop must not liquidate");
+    assert_liquidate_not_underwater(&t, &liquidator, 100_000_000);
 
     // After enough records confirm the drop, the reference follows it.
     let confirmed = [

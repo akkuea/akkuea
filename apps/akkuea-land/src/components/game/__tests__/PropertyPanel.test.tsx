@@ -51,6 +51,7 @@ const mockSignTransaction = vi
   .mockResolvedValue({ signedTxXdr: "mock-xdr" });
 
 vi.mock("@/lib/walletKit", () => ({
+  connectWalletKit: vi.fn(),
   getWalletKit: () => ({ signTransaction: mockSignTransaction }),
   initializeWalletKit: vi.fn(),
 }));
@@ -71,11 +72,24 @@ vi.mock("@/lib/soroban-tx", () => ({
   buildClaimIncomeXdr: vi.fn().mockResolvedValue(MOCK_UNSIGNED_XDR),
   submitSorobanTx: vi.fn().mockResolvedValue("mock-tx-hash"),
   waitForSorobanTx: vi.fn().mockResolvedValue("success"),
+  fetchLandBalance: vi.fn().mockResolvedValue("0"),
   NETWORK_PASSPHRASE: "Test SDF Network ; September 2015",
   TREASURY_ADDRESS: TEST_TREASURY_ADDRESS,
 }));
 
 import { TREASURY_ADDRESS } from "@/lib/soroban-tx";
+import { useWalletStore } from "@/hooks/useGameWallet";
+
+// Panel actions sign through useGameWallet's shared path, which uses the
+// wallet store's address, so connected tests put the viewer in the store.
+function connectWalletStore(address: string | null) {
+  useWalletStore.setState({
+    isConnected: address !== null,
+    address,
+    balance: null,
+    error: null,
+  });
+}
 
 // Bun shares module mocks across test files in one run, and
 // CityMap.test.tsx mocks "../PropertyPanel" with a stub that renders only
@@ -124,6 +138,7 @@ describe("PropertyPanel Tests", () => {
   beforeEach(() => {
     cleanup();
     mockSignTransaction.mockClear();
+    connectWalletStore(null);
   });
 
   // State 1: not_connected
@@ -163,6 +178,7 @@ describe("PropertyPanel Tests", () => {
     const onUpdate = mock(() => {});
     const viewerAddress =
       "GDVIEWER1234567890123456789012345678901234567890123456";
+    connectWalletStore(viewerAddress);
 
     const view = renderWithIntl(
       <PropertyPanel
@@ -202,6 +218,7 @@ describe("PropertyPanel Tests", () => {
     const onUpdate = mock(() => {});
     const viewerAddress =
       "GCPRLG7MR6J4WL527RRZ6S55GDZQ7ZDIUB6EQTRX77ETVGFH6FFM2F4M";
+    connectWalletStore(viewerAddress);
     const propertyOwned = {
       ...baseProperty,
       owner: viewerAddress,
@@ -241,6 +258,7 @@ describe("PropertyPanel Tests", () => {
     const onUpdate = mock(() => {});
     const viewerAddress =
       "GCPRLG7MR6J4WL527RRZ6S55GDZQ7ZDIUB6EQTRX77ETVGFH6FFM2F4M";
+    connectWalletStore(viewerAddress);
     const propertyOwned = {
       ...baseProperty,
       owner: viewerAddress,
@@ -271,6 +289,7 @@ describe("PropertyPanel Tests", () => {
     const onUpdate = mock(() => {});
     const viewerAddress =
       "GDVIEWER1234567890123456789012345678901234567890123456";
+    connectWalletStore(viewerAddress);
     const otherAddress =
       "GDOTHER12345678901234567890123456789012345678901234567";
     const propertyListed = {
@@ -330,6 +349,7 @@ describe("PropertyPanel Tests", () => {
   it("has no axe violations", async () => {
     const viewerAddress =
       "GCPRLG7MR6J4WL527RRZ6S55GDZQ7ZDIUB6EQTRX77ETVGFH6FFM2F4M";
+    connectWalletStore(viewerAddress);
     const view = renderWithIntl(
       <PropertyPanel
         property={{

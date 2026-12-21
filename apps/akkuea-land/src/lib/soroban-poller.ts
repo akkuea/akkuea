@@ -17,11 +17,15 @@ const CONTRACT_IDS: string[] = (process.env.GAME_CONTRACT_IDS ?? "")
 
 const PAGE_LIMIT = 100;
 
-/** Parse a raw Soroban event into a typed GameEvent, or null if unrecognised. */
-function parseEvent(
-  raw: SorobanRpc.Api.EventResponse,
-  index: number,
-): GameEvent | null {
+/**
+ * Parse a raw Soroban event into a typed GameEvent, or null if unrecognised.
+ *
+ * The event id is the RPC's own unique event id, so it names the same event in
+ * every batch. An id built from the event's position in the current page would
+ * give one on-chain event different ids in different pages, which defeats
+ * deduplication and history cursors.
+ */
+function parseEvent(raw: SorobanRpc.Api.EventResponse): GameEvent | null {
   if (raw.type !== "contract") return null;
 
   const topics = raw.topic;
@@ -35,7 +39,7 @@ function parseEvent(
     ledger: raw.ledger,
     timestamp: raw.ledgerClosedAt,
     contractId: raw.contractId?.toString() ?? "",
-    id: `${raw.ledger}-${raw.txHash}-${index}`,
+    id: raw.id,
   };
 
   // scValToNative decodes the full 128-bit integer and the G/C strkey form of
@@ -135,8 +139,8 @@ export async function pollGameEvents(
 
   const events: GameEvent[] = [];
 
-  for (let i = 0; i < response.events.length; i++) {
-    const parsed = parseEvent(response.events[i], i);
+  for (const raw of response.events) {
+    const parsed = parseEvent(raw);
     if (parsed) events.push(parsed);
   }
 

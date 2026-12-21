@@ -97,6 +97,25 @@ describe("API Client", () => {
 
       expect(calls[0].options.body).toBeUndefined();
     });
+
+    it("sends FormData unchanged without a JSON content type", async () => {
+      const { fetchMock, calls } = setupMockFetch({ status: 200, body: {} });
+      global.fetch = fetchMock;
+
+      const client = createApiClient({ baseUrl: "https://api.test.com" });
+      const formData = new FormData();
+      formData.append("documentType", "national_id");
+      formData.append(
+        "file",
+        new File(["id"], "national-id.png", { type: "image/png" }),
+      );
+
+      await client.post("/kyc/upload", formData);
+
+      expect(calls[0].options.body).toBe(formData);
+      const headers = calls[0].options.headers as Headers;
+      expect(headers.get("Content-Type")).toBeNull();
+    });
   });
 
   describe("PUT requests", () => {

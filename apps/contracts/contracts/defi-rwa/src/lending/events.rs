@@ -50,6 +50,16 @@ pub struct BadDebtWrittenOffEvent {
     pub socialized: i128,
 }
 
+/// Emitted when a collateral asset is added to or removed from a pool's allowlist
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoolCollateralAllowlistEvent {
+    pub pool_id: String,
+    pub asset: Address,
+    /// True when the asset was added, false when removed
+    pub allowed: bool,
+}
+
 /// Emit a deposit event
 pub fn emit_deposit(env: &Env, depositor: &Address, pool_id: &String, amount: i128) {
     let event = DepositEvent {
@@ -118,4 +128,15 @@ pub fn emit_bad_debt_written_off(
     };
     env.events()
         .publish((soroban_sdk::symbol_short!("bad_debt"),), event);
+}
+
+/// Emit a pool collateral allowlist update event
+pub fn emit_pool_collateral_allowlist(env: &Env, pool_id: &String, asset: &Address, allowed: bool) {
+    let event = PoolCollateralAllowlistEvent {
+        pool_id: pool_id.clone(),
+        asset: asset.clone(),
+        allowed,
+    };
+    env.events()
+        .publish((soroban_sdk::symbol_short!("col_allow"),), event);
 }

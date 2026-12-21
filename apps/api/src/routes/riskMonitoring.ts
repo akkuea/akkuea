@@ -6,6 +6,7 @@ export const riskLevelSchema = t.Union([
   t.Literal('safe'),
   t.Literal('warning'),
   t.Literal('critical'),
+  t.Literal('unpriced'),
 ]);
 
 export const riskMonitoringRoutes = new Elysia({ prefix: '/internal/risk' })

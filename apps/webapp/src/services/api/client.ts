@@ -48,12 +48,20 @@ export function createApiClient(config: ApiClientConfig) {
   /**
    * Build request headers
    */
-  function buildHeaders(customHeaders?: Record<string, string>): Headers {
+  function buildHeaders(
+    customHeaders?: Record<string, string>,
+    isFormData = false,
+  ): Headers {
     const headers = new Headers({
-      "Content-Type": "application/json",
+      ...(isFormData ? {} : { "Content-Type": "application/json" }),
       ...defaultHeaders,
       ...customHeaders,
     });
+
+    if (isFormData) {
+      // Let the runtime set multipart/form-data with the correct boundary.
+      headers.delete("Content-Type");
+    }
 
     const token = getAuthToken?.();
     if (token) {
@@ -162,8 +170,10 @@ export function createApiClient(config: ApiClientConfig) {
       await beforeRequest(path, config);
     }
 
+    const isFormData =
+      typeof FormData !== "undefined" && body instanceof FormData;
     const url = `${baseUrl}${path}`;
-    const headers = buildHeaders(customHeaders);
+    const headers = buildHeaders(customHeaders, isFormData);
 
     const isIdempotentMethod = method === "GET" || method === "HEAD";
 
@@ -180,7 +190,7 @@ export function createApiClient(config: ApiClientConfig) {
     const options: RequestInit = {
       method,
       headers,
-      body: body ? JSON.stringify(body) : undefined,
+      body: body ? (isFormData ? body : JSON.stringify(body)) : undefined,
     };
 
     let lastError: Error | null = null;

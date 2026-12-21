@@ -13,15 +13,17 @@ pub mod events;
 mod lending;
 mod oracle_types;
 mod storage;
+mod ttl;
 
 // Public re-exports for consumers and tests
 pub use lending::{
     events::{
-        BadDebtWrittenOffEvent, DepositEvent, PoolCreatedEvent, ReservesWithdrawnEvent,
-        WithdrawEvent,
+        BadDebtWrittenOffEvent, DepositEvent, PoolCollateralAllowlistEvent, PoolCreatedEvent,
+        ReservesWithdrawnEvent, WithdrawEvent,
     },
     lending_bump, BorrowPosition, DepositPosition, InterestRateModel, InterestStorage, LendingKey,
-    LendingPool, OraclePriceSnapshot, PoolStorage, PositionStorage, PRECISION, SECONDS_PER_YEAR,
+    LendingPool, OraclePriceSnapshot, PoolStorage, PositionStorage, MAX_POOL_COLLATERAL_ASSETS,
+    PRECISION, SECONDS_PER_YEAR,
 };
 
 pub use access::*;
@@ -59,6 +61,9 @@ use lending::events as lending_events;
 mod test;
 
 #[cfg(test)]
+mod ttl_tests;
+
+#[cfg(test)]
 mod reentrancy_tests;
 
 #[cfg(test)]
@@ -66,6 +71,12 @@ mod budget_check;
 
 #[cfg(test)]
 mod lending_accounting_tests;
+
+#[cfg(test)]
+mod collateral_management_tests;
+
+#[cfg(test)]
+mod collateral_allowlist_tests;
 
 // ───────────────────────────────────────────────
 // Helper functions
@@ -306,6 +317,30 @@ fn value_position(
     })
 }
 
+/// The highest debt value a position may carry against its collateral value:
+/// collateral value times the pool's collateral factor. Shared by `borrow` and
+/// `withdraw_collateral` so both apply the same limit.
+fn max_borrow_value(
+    pool: &LendingPool,
+    valuation: &PositionValuation,
+) -> Result<i128, ContractError> {
+    Valuation::mul_div(
+        valuation.collateral_value,
+        pool.collateral_factor,
+        PRECISION,
+        Rounding::Down,
+    )
+}
+
+/// The lowest health factor `borrow` accepts for a position (1.5). Shared by
+/// `borrow` and `withdraw_collateral`.
+fn min_health_factor() -> Result<i128, ContractError> {
+    15_i128
+        .checked_mul(PRECISION)
+        .and_then(|value| value.checked_div(10))
+        .ok_or(ContractError::BalanceOverflow)
+}
+
 /// Write off debt that no collateral backs any more.
 ///
 /// The pool reserves absorb the loss first. Whatever they cannot cover lowers
@@ -381,6 +416,7 @@ impl PropertyTokenContract {
     // ─── Share Management (Admin) ──────────────
 
     pub fn set_investor_registry(env: Env, admin: Address, registry: Address) {
+        ttl::extend_instance(&env);
         admin.require_auth();
         AdminControl::require_admin(&env, &admin).unwrap_or_else(|e| panic_with_error!(&env, e));
         let previous = Self::get_investor_registry(env.clone());
@@ -400,6 +436,7 @@ impl PropertyTokenContract {
         recipient: Address,
         amount: u64,
     ) {
+        ttl::extend_instance(&env);
         admin.require_auth();
         AdminControl::require_admin(&env, &admin).unwrap_or_else(|e| panic_with_error!(&env, e));
         PauseControl::require_not_paused(&env).unwrap_or_else(|e| panic_with_error!(&env, e));
@@ -416,10 +453,11 @@ impl PropertyTokenContract {
             .unwrap_or_else(|e| panic_with_error!(&env, e));
 
         let prop_str = u64_to_string(&env, property_id);
-        PropertyEvents::share_transfer(&env, prop_str, admin, recipient, amount as i128);
+        PropertyEvents::shares_minted(&env, prop_str, recipient, amount as i128, new_total as i128);
     }
 
     pub fn burn_shares(env: Env, owner: Address, property_id: u64, amount: u64) {
+        ttl::extend_instance(&env);
         owner.require_auth();
         PauseControl::require_not_paused(&env).unwrap_or_else(|e| panic_with_error!(&env, e));
         if amount == 0 {
@@ -432,12 +470,13 @@ impl PropertyTokenContract {
         set_total_shares(&env, property_id, new_total);
 
         let prop_str = u64_to_string(&env, property_id);
-        PropertyEvents::share_transfer(&env, prop_str, owner.clone(), owner, amount as i128);
+        PropertyEvents::shares_burned(&env, prop_str, owner, amount as i128, new_total as i128);
     }
 
     // ─── Share Transfers & Allowances ──────────
 
     pub fn transfer_shares(env: Env, from: Address, to: Address, property_id: u64, amount: u64) {
+        ttl::extend_instance(&env);
         from.require_auth();
         PauseControl::require_not_paused(&env).unwrap_or_else(|e| panic_with_error!(&env, e));
         if amount == 0 {
@@ -452,6 +491,7 @@ impl PropertyTokenContract {
     }
 
     pub fn approve(env: Env, owner: Address, spender: Address, property_id: u64, amount: u64) {
+        ttl::extend_instance(&env);
         owner.require_auth();
         set_allowance(&env, property_id, &owner, &spender, amount);
     }
@@ -464,6 +504,7 @@ impl PropertyTokenContract {
         property_id: u64,
         amount: u64,
     ) {
+        ttl::extend_instance(&env);
         spender.require_auth();
         PauseControl::require_not_paused(&env).unwrap_or_else(|e| panic_with_error!(&env, e));
         if amount == 0 {
@@ -497,6 +538,7 @@ impl PropertyTokenContract {
         shares_for_sale: u64,
         payment_token: Address,
     ) {
+        ttl::extend_instance(&env);
         admin.require_auth();
         AdminControl::require_admin(&env, &admin).unwrap_or_else(|e| panic_with_error!(&env, e));
 
@@ -545,12 +587,16 @@ impl PropertyTokenContract {
     /// (active = true). Admin-only. Delisting stops `purchase_shares` without
     /// touching shares already sold.
     pub fn set_property_active(env: Env, admin: Address, property_id: u64, active: bool) {
+        ttl::extend_instance(&env);
         admin.require_auth();
         AdminControl::require_admin(&env, &admin).unwrap_or_else(|e| panic_with_error!(&env, e));
 
         let mut metadata = storage::property::PropertyMetadata::load(&env, property_id)
             .unwrap_or_else(|| panic!("Property not found"));
         metadata.set_active(&env, active);
+
+        let prop_str = u64_to_string(&env, property_id);
+        PropertyEvents::property_status_changed(&env, prop_str, active, admin);
     }
 
     pub fn purchase_shares(
@@ -560,6 +606,7 @@ impl PropertyTokenContract {
         amount: u64,
         payment_token: Address,
     ) {
+        ttl::extend_instance(&env);
         buyer.require_auth();
         PauseControl::require_not_paused(&env).unwrap_or_else(|e| panic_with_error!(&env, e));
 
@@ -620,9 +667,10 @@ impl PropertyTokenContract {
         liquidation_penalty: i128,
         close_factor: i128,
         reserve_factor: u32,
-    ) -> Result<(), ContractError> {
-        require_lending_admin(&env, &admin)?;
-        PauseControl::require_not_paused(&env)?;
+    ) {
+        ttl::extend_instance(&env);
+        require_admin(&env, &admin);
+        PauseControl::require_not_paused(&env).unwrap_or_else(|e| panic_with_error!(&env, e));
         if PoolStorage::exists(&env, &pool_id) {
             panic!("pool already exists");
         }
@@ -675,6 +723,7 @@ impl PropertyTokenContract {
         pool_id: String,
         amount: i128,
     ) -> Result<(), ContractError> {
+        ttl::extend_instance(&env);
         depositor.require_auth();
         PauseControl::require_not_paused(&env)?;
         if amount <= 0 {
@@ -734,6 +783,7 @@ impl PropertyTokenContract {
         pool_id: String,
         amount: i128,
     ) -> Result<(), ContractError> {
+        ttl::extend_instance(&env);
         depositor.require_auth();
         PauseControl::require_not_paused(&env)?;
         if amount <= 0 {
@@ -799,6 +849,7 @@ impl PropertyTokenContract {
         collateral_asset: Address,
         collateral_amount: i128,
     ) -> Result<BorrowPosition, ContractError> {
+        ttl::extend_instance(&env);
         borrower.require_auth();
         PauseControl::require_not_paused(&env)?;
         let pool = PoolStorage::get(&env, &pool_id).expect("Pool not found");
@@ -822,6 +873,9 @@ impl PropertyTokenContract {
         }
         if amount <= 0 || collateral_amount <= 0 {
             panic!("amount and collateral must be positive");
+        }
+        if !PoolStorage::is_collateral_allowed(&env, &pool_id, &collateral_asset) {
+            return Err(ContractError::CollateralNotAllowed);
         }
         let existing = PositionStorage::get_borrow(&env, &borrower, &pool_id);
         if let Some(existing_position) = &existing {
@@ -851,12 +905,7 @@ impl PropertyTokenContract {
         )?;
 
         // Enforce max borrow based on collateral factor (LTV), in value terms
-        let max_borrow_value = Valuation::mul_div(
-            valuation.collateral_value,
-            pool.collateral_factor,
-            PRECISION,
-            Rounding::Down,
-        )?;
+        let max_borrow_value = max_borrow_value(&pool, &valuation)?;
         if valuation.debt_value > max_borrow_value {
             panic!("Borrow exceeds collateral factor limit");
         }
@@ -866,11 +915,7 @@ impl PropertyTokenContract {
             valuation.debt_value,
             pool.liquidation_threshold,
         )?;
-        let min_health_factor = 15_i128
-            .checked_mul(PRECISION)
-            .and_then(|value| value.checked_div(10))
-            .ok_or(ContractError::BalanceOverflow)?;
-        if health_factor < min_health_factor {
+        if health_factor < min_health_factor()? {
             panic!("Health factor too low");
         }
 
@@ -954,6 +999,7 @@ impl PropertyTokenContract {
         borrower_address: Address,
         debt_to_cover: i128,
     ) -> Result<BorrowPosition, ContractError> {
+        ttl::extend_instance(&env);
         liquidator.require_auth();
         PauseControl::require_not_paused(&env)?;
         if debt_to_cover <= 0 {
@@ -1174,12 +1220,21 @@ impl PropertyTokenContract {
         })
     }
 
+    /// Repay part or all of a borrow position's debt.
+    ///
+    /// A partial repayment lowers the debt and keeps the whole collateral in the
+    /// position, so the health factor improves; `collateral_released` is `0` in
+    /// the return value and in the repay event. Repaying the full debt (or more,
+    /// which is clamped to the debt) closes the position and returns all of its
+    /// collateral. Use `add_collateral` and `withdraw_collateral` to move
+    /// collateral without changing the debt.
     pub fn repay(
         env: Env,
         borrower: Address,
         pool_id: String,
         amount: i128,
     ) -> Result<BorrowPosition, ContractError> {
+        ttl::extend_instance(&env);
         borrower.require_auth();
         if amount <= 0 {
             panic!("amount must be positive");
@@ -1206,12 +1261,15 @@ impl PropertyTokenContract {
         let pool_token = token::Client::new(&env, &pool.asset_address);
         pool_token.transfer(&borrower, &env.current_contract_address(), &repaid_amount);
 
-        let collateral_token = token::Client::new(&env, &position.collateral_asset);
-        collateral_token.transfer(
-            &env.current_contract_address(),
-            &borrower,
-            &collateral_released,
-        );
+        // A partial repayment releases no collateral, so there is nothing to send.
+        if collateral_released > 0 {
+            let collateral_token = token::Client::new(&env, &position.collateral_asset);
+            collateral_token.transfer(
+                &env.current_contract_address(),
+                &borrower,
+                &collateral_released,
+            );
+        }
 
         let current_index = InterestStorage::get_interest_index(&env, &pool_id);
         let result_position = match &updated_position {
@@ -1257,12 +1315,147 @@ impl PropertyTokenContract {
         Ok(result_position)
     }
 
+    /// Add collateral to an existing borrow position without borrowing more.
+    ///
+    /// This only lowers the position's risk, so, like `repay`, it is deliberately
+    /// not gated by the global or the per-pool pause, and it needs no oracle
+    /// price. The collateral is the position's own `collateral_asset`.
+    ///
+    /// Follows checks-effects-interactions: the position is written before the
+    /// token transfer.
+    ///
+    /// # Errors
+    /// * `InvalidAmount` when `amount <= 0`.
+    /// * `PositionNotFound` when `borrower` has no position in the pool.
+    /// * `BalanceOverflow` when the new collateral amount overflows.
+    pub fn add_collateral(
+        env: Env,
+        borrower: Address,
+        pool_id: String,
+        amount: i128,
+    ) -> Result<BorrowPosition, ContractError> {
+        ttl::extend_instance(&env);
+        borrower.require_auth();
+        if amount <= 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+
+        let mut position = PositionStorage::get_borrow(&env, &borrower, &pool_id)
+            .ok_or(ContractError::PositionNotFound)?;
+        position.collateral_amount = position
+            .collateral_amount
+            .checked_add(amount)
+            .ok_or(ContractError::BalanceOverflow)?;
+
+        // Effects before interactions.
+        PositionStorage::set_borrow(&env, &position);
+
+        let collateral_token = token::Client::new(&env, &position.collateral_asset);
+        collateral_token.transfer(&borrower, env.current_contract_address(), &amount);
+
+        LendingEvents::collateral_added(
+            &env,
+            pool_id,
+            borrower,
+            amount,
+            position.collateral_amount,
+        );
+        Ok(position)
+    }
+
+    /// Withdraw collateral a borrow position does not need.
+    ///
+    /// Blocked by the global and the per-pool pause, and by an inactive pool,
+    /// like `borrow`. Interest accrues first. The position left after the
+    /// withdrawal must pass the same two checks `borrow` applies: debt value at
+    /// or below collateral value times the collateral factor, and a health
+    /// factor of at least the minimum `borrow` enforces. The position is valued
+    /// through `value_position`, so a stale, missing or guarded-out price
+    /// rejects the call. Withdrawing all collateral while debt remains always
+    /// fails.
+    ///
+    /// Follows checks-effects-interactions: the position is written before the
+    /// token transfer.
+    ///
+    /// # Errors
+    /// * `ContractPaused` when the contract or the pool is paused.
+    /// * `InvalidAmount` when `amount <= 0`.
+    /// * `PositionNotFound` when `borrower` has no position in the pool.
+    /// * `InsufficientCollateral` when `amount` exceeds the position's collateral.
+    /// * `CollateralFactorExceeded` / `HealthFactorTooLow` when the remaining
+    ///   collateral would not back the debt.
+    /// * The oracle errors (`StalePrice`, `PriceNotAvailable`, ...) from pricing.
+    pub fn withdraw_collateral(
+        env: Env,
+        borrower: Address,
+        pool_id: String,
+        amount: i128,
+    ) -> Result<BorrowPosition, ContractError> {
+        ttl::extend_instance(&env);
+        borrower.require_auth();
+        PauseControl::require_not_paused(&env)?;
+        if amount <= 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+        let pool = PoolStorage::get(&env, &pool_id).expect("Pool not found");
+        if !pool.is_active {
+            panic!("Pool is not active");
+        }
+        PoolStorage::require_not_paused(&env, &pool_id)?;
+
+        accrue_interest_internal(&env, &pool_id)?;
+
+        let mut position = PositionStorage::get_borrow(&env, &borrower, &pool_id)
+            .ok_or(ContractError::PositionNotFound)?;
+        if amount > position.collateral_amount {
+            return Err(ContractError::InsufficientCollateral);
+        }
+        let remaining_collateral = position
+            .collateral_amount
+            .checked_sub(amount)
+            .ok_or(ContractError::BalanceOverflow)?;
+        let debt = PositionStorage::calculate_current_debt(&env, &position)?;
+        if debt > 0 && remaining_collateral == 0 {
+            return Err(ContractError::CollateralFactorExceeded);
+        }
+
+        let valuation = value_position(
+            &env,
+            &pool,
+            &position.collateral_asset,
+            remaining_collateral,
+            debt,
+        )?;
+        if valuation.debt_value > max_borrow_value(&pool, &valuation)? {
+            return Err(ContractError::CollateralFactorExceeded);
+        }
+        let health_factor = PositionStorage::calculate_health_factor(
+            valuation.collateral_value,
+            valuation.debt_value,
+            pool.liquidation_threshold,
+        )?;
+        if health_factor < min_health_factor()? {
+            return Err(ContractError::HealthFactorTooLow);
+        }
+
+        // Effects before interactions.
+        position.collateral_amount = remaining_collateral;
+        PositionStorage::set_borrow(&env, &position);
+
+        let collateral_token = token::Client::new(&env, &position.collateral_asset);
+        collateral_token.transfer(&env.current_contract_address(), &borrower, &amount);
+
+        LendingEvents::collateral_withdrawn(&env, pool_id, borrower, amount, remaining_collateral);
+        Ok(position)
+    }
+
     /// Configure the close factor for a pool - max % of debt liquidatable per tx.
     ///
     /// * `pool_id`         – The lending pool identifier.
     /// * `new_close_factor` – New close factor in PRECISION units (e.g., 50% = 500_000_000_000_000_000).
     /// * `caller`           – Must be the contract admin.
     pub fn set_close_factor(env: Env, caller: Address, pool_id: String, new_close_factor: i128) {
+        ttl::extend_instance(&env);
         require_admin(&env, &caller);
         if new_close_factor <= 0 || new_close_factor > PRECISION {
             panic!("close factor must be between 0 and 1.0 (PRECISION)");
@@ -1291,6 +1484,7 @@ impl PropertyTokenContract {
         pool_id: String,
         min_position_debt: i128,
     ) {
+        ttl::extend_instance(&env);
         require_admin(&env, &caller);
         if min_position_debt < 0 {
             panic!("min position debt cannot be negative");
@@ -1312,109 +1506,64 @@ impl PropertyTokenContract {
         PoolStorage::get_min_position_debt(&env, &pool_id)
     }
 
-    /// Update risk parameters for an existing pool.
+    /// Add `asset` to the collateral allowlist for `pool_id`.
     ///
-    /// Accrues interest with the old reserve factor before applying changes.
-    pub fn set_pool_risk_params(
+    /// * `caller`  - Must be the contract admin.
+    /// * `pool_id` - The lending pool identifier.
+    /// * `asset`   - Collateral asset address to allow for new borrows.
+    ///
+    /// No-op if `asset` is already listed. Returns `PoolNotFound` when the pool
+    /// does not exist and `CollateralAllowlistFull` when the pool already has
+    /// `MAX_POOL_COLLATERAL_ASSETS` entries.
+    pub fn allow_pool_collateral(
         env: Env,
         caller: Address,
         pool_id: String,
-        collateral_factor: i128,
-        liquidation_threshold: i128,
-        liquidation_penalty: i128,
-        reserve_factor: u32,
+        asset: Address,
     ) -> Result<(), ContractError> {
-        require_lending_admin(&env, &caller)?;
-        let mut pool = PoolStorage::get(&env, &pool_id).ok_or(ContractError::PoolNotFound)?;
-        validate_risk_params(
-            collateral_factor,
-            liquidation_threshold,
-            liquidation_penalty,
-            pool.close_factor,
-            reserve_factor,
-        )?;
-
-        accrue_interest_internal(&env, &pool_id)?;
-
-        let old_collateral_factor = pool.collateral_factor;
-        let old_liquidation_threshold = pool.liquidation_threshold;
-        let old_liquidation_penalty = pool.liquidation_penalty;
-        let old_reserve_factor = pool.reserve_factor;
-
-        pool.collateral_factor = collateral_factor;
-        pool.liquidation_threshold = liquidation_threshold;
-        pool.liquidation_penalty = liquidation_penalty;
-        pool.reserve_factor = reserve_factor;
-        PoolStorage::set(&env, &pool);
-
-        if old_collateral_factor != collateral_factor {
-            LendingEvents::pool_updated(
-                &env,
-                pool_id.clone(),
-                String::from_str(&env, "collateral_factor"),
-                old_collateral_factor,
-                collateral_factor,
-            );
-        }
-        if old_liquidation_threshold != liquidation_threshold {
-            LendingEvents::pool_updated(
-                &env,
-                pool_id.clone(),
-                String::from_str(&env, "liquidation_threshold"),
-                old_liquidation_threshold,
-                liquidation_threshold,
-            );
-        }
-        if old_liquidation_penalty != liquidation_penalty {
-            LendingEvents::pool_updated(
-                &env,
-                pool_id.clone(),
-                String::from_str(&env, "liquidation_penalty"),
-                old_liquidation_penalty,
-                liquidation_penalty,
-            );
-        }
-        if old_reserve_factor != reserve_factor {
-            LendingEvents::pool_updated(
-                &env,
-                pool_id,
-                String::from_str(&env, "reserve_factor"),
-                old_reserve_factor as i128,
-                reserve_factor as i128,
-            );
-        }
-        Ok(())
-    }
-
-    /// Update the interest rate model for an existing pool.
-    ///
-    /// Accrues interest with the old model before applying changes.
-    pub fn set_interest_rate_model(
-        env: Env,
-        caller: Address,
-        pool_id: String,
-        model: InterestRateModel,
-    ) -> Result<(), ContractError> {
-        require_lending_admin(&env, &caller)?;
+        ttl::extend_instance(&env);
+        require_admin(&env, &caller);
         if !PoolStorage::exists(&env, &pool_id) {
             return Err(ContractError::PoolNotFound);
         }
-        validate_interest_rate_model(&model)?;
-
-        accrue_interest_internal(&env, &pool_id)?;
-        let old_model = InterestStorage::get_model(&env, &pool_id);
-        InterestStorage::set_model(&env, &pool_id, &model);
-        LendingEvents::interest_rate_model_updated(&env, pool_id, old_model, model);
+        if PoolStorage::allow_collateral(&env, &pool_id, &asset)? {
+            lending_events::emit_pool_collateral_allowlist(&env, &pool_id, &asset, true);
+        }
         Ok(())
     }
 
-    /// Return the interest rate model for a pool.
-    pub fn get_interest_rate_model(env: Env, pool_id: String) -> InterestRateModel {
-        PoolStorage::get(&env, &pool_id).expect("pool not found");
-        InterestStorage::get_model(&env, &pool_id)
+    /// Remove `asset` from the collateral allowlist for `pool_id`.
+    ///
+    /// * `caller`  - Must be the contract admin.
+    /// * `pool_id` - The lending pool identifier.
+    /// * `asset`   - Collateral asset address to disallow for new borrows.
+    ///
+    /// Existing positions backed by `asset` remain repayable and liquidatable.
+    /// Returns `PoolNotFound` when the pool does not exist.
+    pub fn disallow_pool_collateral(
+        env: Env,
+        caller: Address,
+        pool_id: String,
+        asset: Address,
+    ) -> Result<(), ContractError> {
+        ttl::extend_instance(&env);
+        require_admin(&env, &caller);
+        if !PoolStorage::exists(&env, &pool_id) {
+            return Err(ContractError::PoolNotFound);
+        }
+        if PoolStorage::disallow_collateral(&env, &pool_id, &asset) {
+            lending_events::emit_pool_collateral_allowlist(&env, &pool_id, &asset, false);
+        }
+        Ok(())
+    }
+
+    /// Return the collateral assets currently allowed for new borrows on `pool_id`.
+    pub fn get_pool_collateral_allowlist(env: Env, pool_id: String) -> Vec<Address> {
+        PoolStorage::get_collateral_allowlist(&env, &pool_id)
     }
 
     pub fn accrue_interest(env: Env, pool_id: String) -> Result<(), ContractError> {
+        ttl::extend_instance(&env);
         if !PoolStorage::exists(&env, &pool_id) {
             panic!("pool not found");
         }
@@ -1429,6 +1578,7 @@ impl PropertyTokenContract {
         to: Address,
         amount: i128,
     ) -> Result<(), ContractError> {
+        ttl::extend_instance(&env);
         require_admin(&env, &caller);
         if amount <= 0 {
             panic!("amount must be positive");
@@ -1465,6 +1615,7 @@ impl PropertyTokenContract {
     }
 
     pub fn set_oracle(env: Env, oracle_address: Address, caller: Address) {
+        ttl::extend_instance(&env);
         caller.require_auth();
         AdminControl::require_admin(&env, &caller).unwrap_or_else(|e| panic_with_error!(&env, e));
         PriceOracle::set_oracle_address(&env, &oracle_address);
@@ -1475,6 +1626,7 @@ impl PropertyTokenContract {
     /// * `max_age`   – maximum acceptable price age in seconds (0 = use default 3600).
     /// * `min_price` – minimum normalized price (floor). Set to 0 to disable.
     pub fn set_oracle_config(env: Env, caller: Address, max_age: u64, min_price: i128) {
+        ttl::extend_instance(&env);
         caller.require_auth();
         AdminControl::require_admin(&env, &caller).unwrap_or_else(|e| panic_with_error!(&env, e));
         if max_age > 0 {
@@ -1568,6 +1720,7 @@ impl PropertyTokenContract {
     //  Emergency Controls
 
     pub fn emergency_pause(env: Env, caller: Address) {
+        ttl::extend_instance(&env);
         caller.require_auth();
         PauseControl::require_can_pause(&env, &caller)
             .unwrap_or_else(|e| panic_with_error!(&env, e));
@@ -1578,6 +1731,7 @@ impl PropertyTokenContract {
     /// Pause a single lending pool, independent of the global emergency pause.
     /// Gated the same way as `emergency_pause`: admin, `Pauser`, or `EmergencyGuard`.
     pub fn pause_pool(env: Env, caller: Address, pool_id: String) {
+        ttl::extend_instance(&env);
         caller.require_auth();
         PauseControl::require_can_pause(&env, &caller)
             .unwrap_or_else(|e| panic_with_error!(&env, e));
@@ -1588,6 +1742,7 @@ impl PropertyTokenContract {
 
     /// Unpause a single lending pool previously paused with `pause_pool`.
     pub fn unpause_pool(env: Env, caller: Address, pool_id: String) {
+        ttl::extend_instance(&env);
         caller.require_auth();
         AdminControl::require_admin(&env, &caller)
             .unwrap_or_else(|_| panic_with_error!(&env, ContractError::Unauthorized));
@@ -1597,30 +1752,35 @@ impl PropertyTokenContract {
     }
 
     pub fn schedule_recovery(env: Env, caller: Address) {
+        ttl::extend_instance(&env);
         caller.require_auth();
         TimelockControl::schedule_recovery(&env, &caller)
             .unwrap_or_else(|e| panic_with_error!(&env, e));
     }
 
     pub fn cancel_recovery(env: Env, caller: Address) {
+        ttl::extend_instance(&env);
         caller.require_auth();
         TimelockControl::cancel_recovery(&env, &caller)
             .unwrap_or_else(|e| panic_with_error!(&env, e));
     }
 
     pub fn execute_recovery(env: Env, caller: Address) {
+        ttl::extend_instance(&env);
         caller.require_auth();
         TimelockControl::execute_recovery(&env, &caller)
             .unwrap_or_else(|e| panic_with_error!(&env, e));
     }
 
     pub fn grant_emergency_role(env: Env, admin: Address, target: Address) {
+        ttl::extend_instance(&env);
         admin.require_auth();
         AdminControl::require_admin(&env, &admin).unwrap_or_else(|e| panic_with_error!(&env, e));
         RoleStorage::grant_role(&env, &target, &Role::EmergencyGuard);
     }
 
     pub fn revoke_emergency_role(env: Env, admin: Address, target: Address) {
+        ttl::extend_instance(&env);
         admin.require_auth();
         AdminControl::require_admin(&env, &admin).unwrap_or_else(|e| panic_with_error!(&env, e));
         RoleStorage::revoke_role(&env, &target, &Role::EmergencyGuard);

@@ -2,11 +2,10 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { RiskMonitoringController } from '../controllers/RiskMonitoringController';
 import { lendingRepository } from '../repositories/LendingRepository';
-import { OracleService } from '../services/OracleService';
 
 const Ctl = RiskMonitoringController as any;
 const repo = lendingRepository as any;
-const oracle = OracleService as any;
+const priceService = Ctl.priceService as any;
 
 const POOL_ID = '11111111-2222-3333-4444-555555555555';
 const BORROWER_ID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
@@ -19,7 +18,7 @@ function health(riskLevel: string, positionId = POSITION_ID) {
 describe('RiskMonitoringController', () => {
   const original = {
     getAllBorrowPositions: repo.getAllBorrowPositions,
-    getLatestValuation: oracle.getLatestValuation,
+    getPrices: priceService.getPrices,
     notifyLiquidationRisk: Ctl.notificationService.notifyLiquidationRisk,
     notifyRiskWarning: Ctl.notificationService.notifyRiskWarning,
     assessPositions: Ctl.service.assessPositions,
@@ -27,31 +26,41 @@ describe('RiskMonitoringController', () => {
 
   let sent: { kind: string; userId: string }[];
   let healthToReturn: unknown[];
-  let pricesSeen: Map<string, number> | undefined;
+  let pricesSeen: string[] | undefined;
+  let riskPricesSeen: Map<string, unknown> | undefined;
 
   beforeEach(() => {
     sent = [];
     healthToReturn = [];
     pricesSeen = undefined;
+    riskPricesSeen = undefined;
     Ctl.lastNotifiedLevel?.clear();
 
-    repo.getAllBorrowPositions = async () => [{ collateralAsset: 'ASSET_A' }];
-    oracle.getLatestValuation = async () => ({ price: 2.5 });
+    repo.getAllBorrowPositions = async () => [
+      { collateralAsset: 'ASSET_A', poolAssetAddress: 'POOL_ASSET' },
+    ];
+    priceService.getPrices = async (addresses: string[]) => {
+      pricesSeen = addresses;
+      return new Map([
+        ['ASSET_A', { price: 25n }],
+        ['POOL_ASSET', { price: 10n }],
+      ]);
+    };
     Ctl.notificationService.notifyLiquidationRisk = async (userId: string) => {
       sent.push({ kind: 'liquidation', userId });
     };
     Ctl.notificationService.notifyRiskWarning = async (userId: string) => {
       sent.push({ kind: 'warning', userId });
     };
-    Ctl.service.assessPositions = async (_p: unknown, prices: Map<string, number>) => {
-      pricesSeen = prices;
+    Ctl.service.assessPositions = async (_p: unknown, prices: Map<string, unknown>) => {
+      riskPricesSeen = prices;
       return healthToReturn;
     };
   });
 
   afterEach(() => {
     repo.getAllBorrowPositions = original.getAllBorrowPositions;
-    oracle.getLatestValuation = original.getLatestValuation;
+    priceService.getPrices = original.getPrices;
     Ctl.notificationService.notifyLiquidationRisk = original.notifyLiquidationRisk;
     Ctl.notificationService.notifyRiskWarning = original.notifyRiskWarning;
     Ctl.service.assessPositions = original.assessPositions;
@@ -71,6 +80,12 @@ describe('RiskMonitoringController', () => {
 
   it('sends nothing for a healthy position', async () => {
     healthToReturn = [health('healthy')];
+    await RiskMonitoringController.notifyRiskTransitions();
+    expect(sent).toHaveLength(0);
+  });
+
+  it('does not notify borrowers when their risk is unpriced', async () => {
+    healthToReturn = [health('unpriced')];
     await RiskMonitoringController.notifyRiskTransitions();
     expect(sent).toHaveLength(0);
   });
@@ -97,17 +112,16 @@ describe('RiskMonitoringController', () => {
     expect(result).toEqual([]);
   });
 
-  it('falls back to price 1.0 when the oracle fails', async () => {
-    oracle.getLatestValuation = async () => {
-      throw new Error('no oracle data');
-    };
+  it('fetches each unique collateral and pool asset price once', async () => {
     await RiskMonitoringController.assessAllPositions();
-    expect(pricesSeen?.get('ASSET_A')).toBe(1.0);
+    expect(pricesSeen).toEqual(['ASSET_A', 'POOL_ASSET']);
   });
 
-  it('uses the oracle price when it is available', async () => {
+  it('passes missing prices through without a fallback value', async () => {
+    priceService.getPrices = async () =>
+      new Map([['ASSET_A', { reason: 'Oracle price is stale' }]]);
     await RiskMonitoringController.assessAllPositions();
-    expect(pricesSeen?.get('ASSET_A')).toBe(2.5);
+    expect(riskPricesSeen?.get('ASSET_A')).toEqual({ reason: 'Oracle price is stale' });
   });
 
   it('filters positions by risk level', async () => {

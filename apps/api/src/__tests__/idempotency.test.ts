@@ -40,7 +40,7 @@ describe.skipIf(skipIfNoDatabase)('Idempotency Middleware', () => {
   let counter = 0;
 
   beforeAll(async () => {
-    // Force a clean schema matching the migration (CI may re-use the service DB).
+    // Apply the additive migration to a pre-existing schema containing a legacy row.
     await db.execute(sql`DROP TABLE IF EXISTS idempotency_keys`);
     await db.execute(sql`
       CREATE TABLE idempotency_keys (
@@ -51,6 +51,18 @@ describe.skipIf(skipIfNoDatabase)('Idempotency Middleware', () => {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
     `);
+    await db.execute(sql`
+      INSERT INTO idempotency_keys (key, response, expires_at)
+      VALUES ('migration-legacy', '{}', NOW() + INTERVAL '1 hour')
+    `);
+    const migration = await Bun.file(
+      new URL('../../drizzle/migrations/0020_idempotency_request_hash.sql', import.meta.url),
+    ).text();
+    await db.execute(sql.raw(migration));
+    const legacy = await db.query.idempotencyKeys.findFirst({
+      where: eq(idempotencyKeys.key, 'migration-legacy'),
+    });
+    expect(legacy?.requestHash).toBeNull();
   });
 
   const app = new Elysia().use(idempotency).post('/test', async ({ body }) => {
@@ -328,16 +340,123 @@ describe.skipIf(skipIfNoDatabase)('Idempotency Middleware', () => {
   });
 
   it('should replay a cached result with its stored status', async () => {
-    await db.insert(idempotencyKeys).values({
-      key: 'anonymous:key-202',
-      response: { success: true, queued: true },
-      statusCode: 202,
-      expiresAt: new Date(Date.now() + 60_000),
-    });
+    await post(app, '/test', 'key-202');
+    counter = 0;
+    await db
+      .update(idempotencyKeys)
+      .set({
+        response: { success: true, queued: true },
+        statusCode: 202,
+      })
+      .where(eq(idempotencyKeys.key, 'anonymous:key-202'));
 
     const res = await post(app, '/test', 'key-202');
     expect(res.status).toBe(202);
     expect(await res.json()).toEqual({ success: true, queued: true });
+    expect(counter).toBe(0);
+  });
+
+  function send(
+    target: { handle: (request: Request) => Promise<Response> },
+    path: string,
+    key: string,
+    body: unknown,
+    method = 'POST',
+  ): Promise<Response> {
+    return target.handle(
+      new Request(`http://localhost${path}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': key },
+        body: JSON.stringify(body),
+      }),
+    );
+  }
+
+  it('rejects a changed cached body without replacing the original response', async () => {
+    const first = await send(app, '/test', 'body-mismatch', { shares: 1 });
+    const expected = await first.json();
+    const conflict = await send(app, '/test', 'body-mismatch', { shares: 10 });
+    expect(conflict.status).toBe(422);
+    expect(((await conflict.json()) as { error: string }).error).toBe('IDEMPOTENCY_KEY_REUSED');
+    const replay = await send(app, '/test', 'body-mismatch', { shares: 1 });
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual(expected);
+    expect(counter).toBe(1);
+  });
+
+  it('replays canonical nested objects but preserves array ordering', async () => {
+    const first = await send(app, '/test', 'canonical', { z: [{ b: 2, a: 1 }, 0], a: null });
+    const expected = await first.json();
+    const replay = await send(app, '/test', 'canonical', { a: null, z: [{ a: 1, b: 2 }, 0] });
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual(expected);
+    const changed = await send(app, '/test', 'canonical', { a: null, z: [0, { a: 1, b: 2 }] });
+    expect(changed.status).toBe(422);
+    expect(counter).toBe(1);
+  });
+
+  it('binds the key to resolved route parameters and HTTP method', async () => {
+    let calls = 0;
+    const handler = () => ({ calls: ++calls });
+    const routes = new Elysia()
+      .use(idempotency)
+      .post('/properties/:id/prepare', handler)
+      .put('/properties/:id/prepare', handler);
+    expect((await send(routes, '/properties/one/prepare', 'route', {})).status).toBe(200);
+    for (const [path, method] of [
+      ['/properties/two/prepare', 'POST'],
+      ['/properties/one/prepare', 'PUT'],
+    ]) {
+      const response = await send(routes, path!, 'route', {}, method);
+      expect(response.status).toBe(422);
+      expect(((await response.json()) as { error: string }).error).toBe('IDEMPOTENCY_KEY_REUSED');
+    }
+    expect(calls).toBe(1);
+  });
+
+  it('rejects mismatched in-flight requests before the ordinary 409 conflict', async () => {
+    let entered!: () => void;
+    let finish!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const blocked = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    let calls = 0;
+    const routes = new Elysia().use(idempotency).post('/pending', async () => {
+      calls++;
+      entered();
+      await blocked;
+      return { calls };
+    });
+    const first = send(routes, '/pending', 'pending-mismatch', { shares: 1 });
+    await started;
+    try {
+      const changed = await send(routes, '/pending', 'pending-mismatch', { shares: 2 });
+      expect(changed.status).toBe(422);
+      expect(((await changed.json()) as { error: string }).error).toBe('IDEMPOTENCY_KEY_REUSED');
+      const same = await send(routes, '/pending', 'pending-mismatch', { shares: 1 });
+      expect(same.status).toBe(409);
+      expect(((await same.json()) as { error: string }).error).toBe('IDEMPOTENCY_CONFLICT');
+      expect(calls).toBe(1);
+    } finally {
+      finish();
+      expect((await first).status).toBe(200);
+    }
+    expect((await send(routes, '/pending', 'pending-mismatch', { shares: 1 })).status).toBe(200);
+    expect(calls).toBe(1);
+  });
+
+  it('rejects legacy rows without a request hash without running the handler', async () => {
+    await db.insert(idempotencyKeys).values({
+      key: 'anonymous:legacy',
+      response: { old: true },
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    const response = await post(app, '/test', 'legacy');
+    expect(response.status).toBe(422);
+    expect(((await response.json()) as { error: string }).error).toBe('IDEMPOTENCY_KEY_REUSED');
     expect(counter).toBe(0);
   });
 });

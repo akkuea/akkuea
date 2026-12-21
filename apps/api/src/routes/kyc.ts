@@ -1,9 +1,44 @@
 import { Elysia } from 'elysia';
+import { z } from 'zod';
 import { KYCController } from '../controllers/KYCController';
 import { ApiError } from '../errors/ApiError';
 import { rateLimit, walletKeyGenerator, authPlugin } from '../middleware';
 import { isInternalOperationsAuthorized } from '../utils/internalOperationsAuth';
 import { safeEqual } from '../utils/safeEqual';
+
+const MAX_VERIFY_NOTES_LENGTH = 1000;
+const STELLAR_ADDRESS_REGEX = /^G[A-Z2-7]{55}$/;
+
+export const verifyDocumentParamsSchema = z.object({
+  documentId: z.guid('documentId must be a valid UUID'),
+});
+
+/**
+ * Validation schema for POST /kyc/verify/:documentId.
+ * - `verified` must be a strict boolean (never coerced from strings).
+ * - `notes` is an optional trimmed string up to 1000 characters, and is
+ *   required (non-empty) when `verified` is `false` so every rejection
+ *   records a clear reason for the user and audit trail.
+ * - `actorWallet` is an optional Stellar public key.
+ */
+export const verifyDocumentBodySchema = z
+  .object({
+    verified: z.boolean(),
+    notes: z.string().trim().max(MAX_VERIFY_NOTES_LENGTH).optional(),
+    actorWallet: z
+      .string()
+      .regex(STELLAR_ADDRESS_REGEX, 'actorWallet must be a valid Stellar public key')
+      .optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (!data.verified && (!data.notes || data.notes.length === 0)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['notes'],
+        message: 'notes is required when rejecting a KYC document',
+      });
+    }
+  });
 
 const DOCUMENT_TYPES = [
   'passport',
@@ -258,8 +293,26 @@ const internalScoped = new Elysia().post(
         throw new ApiError(401, 'UNAUTHORIZED', 'Internal key required');
       }
 
-      const verifyBody = body as { verified: boolean; notes?: string; actorWallet?: string };
-      return await KYCController.verifyDocument(documentId, verifyBody, verifyBody.actorWallet);
+      const parsedParams = verifyDocumentParamsSchema.safeParse({ documentId });
+      if (!parsedParams.success) {
+        throw ApiError.badRequest(
+          parsedParams.error.issues[0]?.message ?? 'Invalid documentId parameter',
+        );
+      }
+
+      const parsedBody = verifyDocumentBodySchema.safeParse(body);
+      if (!parsedBody.success) {
+        throw ApiError.badRequest(
+          parsedBody.error.issues[0]?.message ?? 'Invalid verification payload',
+        );
+      }
+
+      const verifyBody = parsedBody.data;
+      return await KYCController.verifyDocument(
+        parsedParams.data.documentId,
+        { verified: verifyBody.verified, notes: verifyBody.notes },
+        verifyBody.actorWallet,
+      );
     } catch (error) {
       return handleKycError(error, set);
     }

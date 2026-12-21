@@ -5,11 +5,28 @@ const MAX_EVENTS = 1_000;
 /** Module-level ring buffer - persists across requests in the same Node.js process. */
 const store: GameEvent[] = [];
 
-export function appendEvents(events: GameEvent[]): void {
-  store.push(...events);
-  if (store.length > MAX_EVENTS) {
-    store.splice(0, store.length - MAX_EVENTS);
+/** Ids currently in `store`, so a repeated event is recognised in O(1). */
+const storedIds = new Set<string>();
+
+/**
+ * Add events to the history, skipping any whose id is already stored (including
+ * a repeat within the same batch). Returns the events that were actually added,
+ * in order, so a caller can act on new events only.
+ */
+export function appendEvents(events: GameEvent[]): GameEvent[] {
+  const added: GameEvent[] = [];
+  for (const event of events) {
+    if (storedIds.has(event.id)) continue;
+    storedIds.add(event.id);
+    store.push(event);
+    added.push(event);
   }
+
+  if (store.length > MAX_EVENTS) {
+    const evicted = store.splice(0, store.length - MAX_EVENTS);
+    for (const event of evicted) storedIds.delete(event.id);
+  }
+  return added;
 }
 
 export interface HistoryQuery {

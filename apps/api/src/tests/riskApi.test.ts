@@ -3,6 +3,7 @@ import { Elysia } from 'elysia';
 import { errorHandler } from '../middleware/errorHandler';
 import { riskMonitoringRoutes } from '../routes/riskMonitoring';
 import { lendingRoutes } from '../routes/lending';
+import { RiskMonitoringController } from '../controllers/RiskMonitoringController';
 
 const TEST_CREDENTIAL = 'test-internal-ops-key';
 
@@ -156,8 +157,8 @@ describe('Risk Monitoring API', () => {
 });
 
 describe('Liquidation endpoint auth', () => {
-  const VALID_POOL_ID = '00000000-0000-0000-0000-000000000001';
-  const VALID_BORROWER_ID = '00000000-0000-0000-0000-000000000002';
+  const VALID_POOL_ID = '40000000-0000-4000-8000-000000000001';
+  const VALID_BORROWER_ID = '40000000-0000-4000-8000-000000000002';
   const app = new Elysia().use(errorHandler).use(lendingRoutes);
 
   test('Returns 403 when x-api-key header is missing', async () => {
@@ -174,5 +175,40 @@ describe('Liquidation endpoint auth', () => {
     );
 
     expect(response.status).toBe(403);
+  });
+
+  test('Rejects liquidation when the position is unpriced', async () => {
+    const previousKey = process.env.LIQUIDATOR_API_KEY;
+    const originalReadiness = RiskMonitoringController.getLiquidationReadiness;
+    process.env.LIQUIDATOR_API_KEY = 'test-liquidator-key';
+    RiskMonitoringController.getLiquidationReadiness = async () => ({
+      positionId: `${VALID_POOL_ID}-${VALID_BORROWER_ID}`,
+      isLiquidatable: false,
+      collateralToSeize: 0,
+      debtToCover: 0,
+      estimatedProceeds: 0,
+      reason: 'Pool asset price is stale',
+    });
+
+    try {
+      const url = `http://localhost/lending/pools/${VALID_POOL_ID}/positions/${VALID_BORROWER_ID}/liquidate`;
+      const response = await app.handle(
+        new Request(url, {
+          method: 'POST',
+          headers: { 'x-api-key': 'test-liquidator-key' },
+        }),
+      );
+
+      expect(response.status).toBe(400);
+      const data = (await response.json()) as { message: string };
+      expect(data.message).toBe('Pool asset price is stale');
+    } finally {
+      RiskMonitoringController.getLiquidationReadiness = originalReadiness;
+      if (previousKey === undefined) {
+        delete process.env.LIQUIDATOR_API_KEY;
+      } else {
+        process.env.LIQUIDATOR_API_KEY = previousKey;
+      }
+    }
   });
 });

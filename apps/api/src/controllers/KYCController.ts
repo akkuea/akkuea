@@ -9,32 +9,30 @@ import { userRepository } from '../repositories/UserRepository';
 import { storageService, StorageService } from '../services/StorageService';
 import { NotificationService } from '../services/NotificationService';
 import { auditService } from '../services/AuditService';
+import {
+  isRequiredDocumentType,
+  type KycDocumentType,
+  type KycRequiredSlot,
+} from '../config/kycRequirements';
+import { computeKycStatus, missingKycSlots } from '../services/kycStatus';
 
-const DOCUMENT_TYPE_MAP = {
-  passport: 'passport' as const,
-  id_card: 'national_id' as const,
-  national_id: 'national_id' as const,
-  proof_of_address: 'proof_of_address' as const,
-  other: 'proof_of_address' as const, // map 'other' to proof_of_address
-} satisfies Record<string, 'passport' | 'national_id' | 'proof_of_address'>;
+const DOCUMENT_TYPE_MAP: Record<string, KycDocumentType> = {
+  passport: 'passport',
+  id_card: 'national_id',
+  national_id: 'national_id',
+  drivers_license: 'drivers_license',
+  proof_of_address: 'proof_of_address',
+  bank_statement: 'bank_statement',
+  tax_document: 'tax_document',
+  other: 'other',
+};
 
-type DocTypeApi = 'passport' | 'id_card' | 'proof_of_address' | 'other';
-
-function toDbDocumentType(
-  type: string,
-):
-  | 'passport'
-  | 'national_id'
-  | 'drivers_license'
-  | 'proof_of_address'
-  | 'bank_statement'
-  | 'tax_document' {
-  const mapped = DOCUMENT_TYPE_MAP[type as DocTypeApi];
-  if (mapped) return mapped;
-  if (['drivers_license', 'bank_statement', 'tax_document'].includes(type)) {
-    return type as 'drivers_license' | 'bank_statement' | 'tax_document';
+function toDbDocumentType(type: string): KycDocumentType {
+  const mapped = DOCUMENT_TYPE_MAP[type];
+  if (!mapped) {
+    throw ApiError.badRequest(`Unsupported document type: ${type}`);
   }
-  return 'proof_of_address';
+  return mapped;
 }
 
 function toKycDocumentForResponse(doc: {
@@ -67,6 +65,7 @@ export class KYCController {
     status: 'pending' | 'verified' | 'rejected' | 'expired';
     kycExpiresAt?: string;
     documents: (KycDocument & { documentUrl: string })[];
+    missingSlots: KycRequiredSlot[];
   }> {
     try {
       const user = await userRepository.findById(userId);
@@ -88,8 +87,9 @@ export class KYCController {
       const status = dbStatus ? statusMap[dbStatus] : 'pending';
 
       const documents = docs.map((d) => toKycDocumentForResponse(d));
+      const missingSlots = missingKycSlots(docs);
       const kycExpiresAt = user.kycExpiresAt ? user.kycExpiresAt.toISOString() : undefined;
-      return { status, kycExpiresAt, documents };
+      return { status, kycExpiresAt, documents, missingSlots };
     } catch (e) {
       if (e instanceof ApiError) throw e;
       console.error('Failed to fetch KYC status', e);
@@ -130,32 +130,30 @@ export class KYCController {
       const dbDocType = toDbDocumentType(documentType);
 
       const existing = await kycRepository.findByUserIdAndType(userId, dbDocType);
-      let documentId: string;
-
-      if (existing) {
+      const stored = await storage.store(buffer, userId, ext, existing?.id);
+      const doc = await kycRepository.upsertByUserIdAndType({
+        userId,
+        type: dbDocType,
+        fileName: stored.storedFileName,
+        fileUrl: stored.relativePath,
+        status: 'pending',
+        uploadedAt: new Date(),
+      });
+      if (existing && existing.fileUrl !== stored.relativePath) {
         await storage.deleteByRelativePath(existing.fileUrl);
-        const stored = await storage.store(buffer, userId, ext, existing.id);
-        await kycRepository.update(existing.id, {
-          fileName: stored.storedFileName,
-          fileUrl: stored.relativePath,
-          status: 'pending',
-          rejectionReason: null,
-          reviewedAt: null,
-        });
-        documentId = existing.id;
-      } else {
-        const stored = await storage.store(buffer, userId, ext);
-        const doc = await kycRepository.create({
-          userId,
-          type: dbDocType,
-          fileName: stored.storedFileName,
-          fileUrl: stored.relativePath,
-          status: 'pending',
-        });
-        documentId = doc.id;
       }
+      const documentId = doc.id;
 
-      await kycRepository.updateUserKycStatus(userId, 'pending');
+      const allDocs = await kycRepository.findByUserId(userId);
+      const nextStatus = computeKycStatus({
+        documents: allDocs,
+        currentStatus: user.kycStatus,
+        requiredDocumentReviewed: false,
+      });
+      if (nextStatus !== user.kycStatus) {
+        const clearExpiry = user.kycStatus === 'approved' && nextStatus !== 'approved';
+        await kycRepository.updateUserKycStatus(userId, nextStatus, clearExpiry ? null : undefined);
+      }
 
       return {
         documentId,
@@ -182,7 +180,14 @@ export class KYCController {
     const docs = await kycRepository.findByUserId(_data.userId);
     const submissionId = _data.userId;
     if (docs.length > 0) {
-      await kycRepository.updateUserKycStatus(_data.userId, 'pending');
+      const nextStatus = computeKycStatus({
+        documents: docs,
+        currentStatus: user.kycStatus,
+        requiredDocumentReviewed: false,
+      });
+      if (nextStatus !== user.kycStatus) {
+        await kycRepository.updateUserKycStatus(_data.userId, nextStatus);
+      }
     }
     return { submissionId };
   }
@@ -245,23 +250,32 @@ export class KYCController {
           .select()
           .from(kycDocuments)
           .where(eq(kycDocuments.userId, doc.userId));
-        const anyRejected = allDocs.some((d) => d.status === 'rejected');
-        const allApproved = allDocs.length > 0 && allDocs.every((d) => d.status === 'approved');
+        const currentStatus = userBeforeStatus ?? 'not_started';
+        const requiredDocReviewed = isRequiredDocumentType(doc.type);
+        const nextStatus = computeKycStatus({
+          documents: allDocs,
+          currentStatus,
+          requiredDocumentReviewed: requiredDocReviewed,
+        });
 
-        let userAfterStatus: 'rejected' | 'approved' | undefined;
+        let userAfterStatus: typeof nextStatus | undefined;
         let notificationType: 'approved' | 'rejected' | null = null;
 
-        if (anyRejected) {
+        if (nextStatus === 'rejected') {
           userAfterStatus = 'rejected';
-          notificationType = 'rejected';
-          await tx
-            .update(users)
-            .set({
-              kycStatus: 'rejected',
-              updatedAt: new Date(),
-            })
-            .where(eq(users.id, doc.userId));
-        } else if (allApproved) {
+          if (currentStatus !== 'rejected' || (status === 'rejected' && requiredDocReviewed)) {
+            notificationType = 'rejected';
+          }
+          if (currentStatus !== 'rejected') {
+            await tx
+              .update(users)
+              .set({
+                kycStatus: 'rejected',
+                updatedAt: new Date(),
+              })
+              .where(eq(users.id, doc.userId));
+          }
+        } else if (nextStatus === 'approved' && currentStatus !== 'approved') {
           userAfterStatus = 'approved';
           notificationType = 'approved';
           // KYC approval is valid for 1 year from today
@@ -273,6 +287,15 @@ export class KYCController {
               kycStatus: 'approved',
               kycExpiresAt: expiresAt,
               kycReminderSentFor: null,
+              updatedAt: new Date(),
+            })
+            .where(eq(users.id, doc.userId));
+        } else if (nextStatus !== currentStatus) {
+          userAfterStatus = nextStatus;
+          await tx
+            .update(users)
+            .set({
+              kycStatus: nextStatus,
               updatedAt: new Date(),
             })
             .where(eq(users.id, doc.userId));

@@ -54,6 +54,17 @@ export const userRoutes = new Elysia({ prefix: '/users' })
       }),
   )
 
+  // GET /users/:id/portfolio - Get a wallet's property share holdings.
+  // The param is named :id because /:id already exists at this level.
+  .get('/:id/portfolio', async (ctx) => UserController.getPortfolio(ctx), {
+    beforeHandle: [rateLimit()],
+    detail: {
+      summary: 'Get user portfolio',
+      description: 'Retrieve the property share holdings for a Stellar wallet address',
+      tags: ['Users'],
+    },
+  })
+
   // POST /users/auth - Look up a user by wallet, or create one if the
   // caller holds a valid session (Bearer JWT from /auth/session) for that
   // exact wallet. Returns the same public projection as GET /users/:id.

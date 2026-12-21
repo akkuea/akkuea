@@ -14,6 +14,7 @@ import { db } from '../db';
 import { ApiError } from '../errors/ApiError';
 import { getPaymentTokenContractId } from '../config/contracts';
 import {
+  fitsTransactionAmount,
   formatTokenUnits,
   PRICE_PER_SHARE_DECIMALS,
   purchaseTotalToTokenUnits,
@@ -41,6 +42,54 @@ import { MARKETPLACE_CACHE_PREFIX } from './MarketplaceController';
 
 const PROPERTIES_CACHE_TTL = 30; // seconds
 const PROPERTIES_CACHE_PREFIX = 'properties:list:';
+
+// `properties.total_shares` is a Postgres integer.
+const MAX_TOTAL_SHARES = 2_147_483_647;
+
+/**
+ * Rejects listing amounts the database cannot store and listings whose price,
+ * share count and total value do not agree. All arithmetic uses bigint
+ * fixed-point units, never floating point.
+ */
+function validateListingAmounts(input: {
+  pricePerShare: string;
+  totalValue: string;
+  totalShares: number;
+}): void {
+  if (
+    !Number.isInteger(input.totalShares) ||
+    input.totalShares <= 0 ||
+    input.totalShares > MAX_TOTAL_SHARES
+  ) {
+    throw new ValidationError(`Total shares must be an integer from 1 to ${MAX_TOTAL_SHARES}`, [
+      {
+        field: 'totalShares',
+        message: `Total shares must be an integer from 1 to ${MAX_TOTAL_SHARES}`,
+      },
+    ]);
+  }
+
+  const priceUnits = parseDecimalStringToBigInt(input.pricePerShare, PRICE_PER_SHARE_DECIMALS);
+  if (priceUnits <= 0n) {
+    throw new ValidationError('Price per share must be positive', [
+      { field: 'pricePerShare', message: 'Price per share must be positive' },
+    ]);
+  }
+
+  const totalValueUnits = parseDecimalStringToBigInt(input.totalValue, PRICE_PER_SHARE_DECIMALS);
+  const expectedTotalValue = priceUnits * BigInt(input.totalShares);
+  if (totalValueUnits !== expectedTotalValue) {
+    const message = 'Total value must equal pricePerShare multiplied by totalShares';
+    throw new ValidationError(message, [{ field: 'totalValue', message }]);
+  }
+
+  const maxPurchaseUnits = purchaseTotalToTokenUnits(input.pricePerShare, input.totalShares);
+  if (!fitsTransactionAmount(maxPurchaseUnits)) {
+    const message =
+      'Listing total exceeds the maximum purchase amount that can be stored in transactions';
+    throw new ValidationError(message, [{ field: 'totalShares', message }]);
+  }
+}
 
 // Invalidated together: a review-state change on update, or a delete, can
 // change which properties the marketplace should list, not just the
@@ -391,16 +440,14 @@ export class PropertyController {
       if (!data.location) {
         throw new ValidationError('Location is required');
       }
-      if (data.totalShares <= 0) {
-        throw new ValidationError('Total shares must be positive');
-      }
-      const pricePerShare = parseFloat(data.pricePerShare);
-      if (isNaN(pricePerShare) || pricePerShare <= 0) {
-        throw new ValidationError('Price per share must be positive');
-      }
       if (!data.images || data.images.length === 0) {
         throw new ValidationError('At least one image is required');
       }
+      validateListingAmounts({
+        pricePerShare: data.pricePerShare,
+        totalValue: data.totalValue,
+        totalShares: data.totalShares,
+      });
 
       // Get or create user by wallet address
       const user = await userRepository.getOrCreateByWallet(userAddress);
@@ -488,6 +535,16 @@ export class PropertyController {
         throw new ConflictError(
           'Cannot change pricePerShare or totalValue on a tokenized property or one with share holders',
         );
+      }
+
+      // A price or value edit must still describe a listing the database can
+      // store and that agrees with the property's share count.
+      if (data.pricePerShare !== undefined || data.totalValue !== undefined) {
+        validateListingAmounts({
+          pricePerShare: data.pricePerShare ?? property.pricePerShare,
+          totalValue: data.totalValue ?? property.totalValue,
+          totalShares: property.totalShares,
+        });
       }
 
       // Build update data
@@ -695,6 +752,13 @@ export class PropertyController {
         ]);
       }
 
+      const purchaseUnits = purchaseTotalToTokenUnits(property.pricePerShare, data.shares);
+      if (!fitsTransactionAmount(purchaseUnits)) {
+        const message =
+          'Purchase total exceeds the maximum amount that can be stored in transactions';
+        throw new ValidationError(message, [{ field: 'shares', message }]);
+      }
+
       const owner = await userRepository.findById(property.ownerId);
       if (!owner) {
         throw new NotFoundError('Property owner', property.ownerId);
@@ -730,9 +794,7 @@ export class PropertyController {
         sorobanPropertyId: String(property.sorobanPropertyId),
         shares: data.shares,
         paymentToken,
-        totalAmount: formatTokenUnits(
-          purchaseTotalToTokenUnits(property.pricePerShare, data.shares),
-        ),
+        totalAmount: formatTokenUnits(purchaseUnits),
       };
 
       logger.info('Share purchase transaction prepared', {

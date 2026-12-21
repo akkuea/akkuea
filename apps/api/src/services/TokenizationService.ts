@@ -44,7 +44,7 @@ export class TokenizationService {
       throw new ApiError(400, 'VALIDATION_ERROR', 'Property must be verified before tokenization');
     }
 
-    if (property.tokenAddress || property.sorobanPropertyId !== null) {
+    if (property.tokenAddress || property.tokenizationStatus === 'tokenized') {
       throw ApiError.conflict('Property has already been tokenized');
     }
 
@@ -60,8 +60,33 @@ export class TokenizationService {
       throw new ApiError(403, 'FORBIDDEN', 'You do not have permission to tokenize this property');
     }
 
-    const sorobanPropertyId =
-      await this.dependencies.propertyRepository.allocateSorobanPropertyId();
+    // Validate payment configuration and price conversion before reserving so
+    // a configuration error never leaves a pending reservation behind.
+    const paymentToken = getPaymentTokenContractId();
+    if (!paymentToken) {
+      throw ApiError.badRequest(
+        'Payment token is not configured. Set PAYMENT_TOKEN_CONTRACT_ID or the network deployment artifact.',
+      );
+    }
+    this.dependencies.stellarService.assertValidContractId(paymentToken);
+    const pricePerShareUnits = pricePerShareToTokenUnits(property.pricePerShare);
+
+    const reservation = await this.dependencies.propertyRepository.reserveTokenization(propertyId);
+    if (reservation.outcome === 'not_found') {
+      throw ApiError.notFound(`Property with id ${propertyId} not found`);
+    }
+    if (reservation.outcome === 'already_tokenized') {
+      throw ApiError.conflict('Property has already been tokenized');
+    }
+    if (reservation.outcome === 'in_progress') {
+      throw new ApiError(
+        409,
+        'TOKENIZATION_IN_PROGRESS',
+        'Property tokenization is already in progress',
+      );
+    }
+
+    const { sorobanPropertyId, property: reservedProperty, requiresReconciliation } = reservation;
 
     logger.info('Property tokenization started', {
       event: 'tokenization_started',
@@ -73,34 +98,51 @@ export class TokenizationService {
       sorobanPropertyId,
     });
 
-    let txHash: string;
-
-    // Tokenization lists the property for sale instead of minting its supply:
-    // the contract records the price, the share inventory and the accepted
-    // payment token, and every share is minted when a buyer pays for it through
-    // `purchase_shares`. No supply exists before the first purchase.
-    const paymentToken = getPaymentTokenContractId();
-    if (!paymentToken) {
-      throw ApiError.badRequest(
-        'Payment token is not configured. Set PAYMENT_TOKEN_CONTRACT_ID or the network deployment artifact.',
-      );
-    }
-    this.dependencies.stellarService.assertValidContractId(paymentToken);
-    const pricePerShareUnits = pricePerShareToTokenUnits(property.pricePerShare);
+    let txHash = '';
+    let reconciled = false;
 
     try {
-      const result = await this.dependencies.stellarService.listPropertyShares({
-        contractId,
-        adminPublicKey,
-        adminSecret,
-        sorobanPropertyId,
-        owner: owner.walletAddress,
-        pricePerShareUnits,
-        sharesForSale: property.totalShares,
-        paymentToken,
-      });
-      txHash = result.txHash;
+      if (requiresReconciliation) {
+        const alreadyListed = await this.dependencies.stellarService.isPropertyListedOnChain({
+          contractId,
+          sorobanPropertyId,
+        });
+        if (alreadyListed) {
+          reconciled = true;
+        }
+      }
+
+      if (!reconciled) {
+        // Tokenization lists the property for sale instead of minting its supply:
+        // the contract records the price, the share inventory and the accepted
+        // payment token, and every share is minted when a buyer pays for it through
+        // `purchase_shares`. No supply exists before the first purchase.
+        const result = await this.dependencies.stellarService.listPropertyShares({
+          contractId,
+          adminPublicKey,
+          adminSecret,
+          sorobanPropertyId,
+          owner: owner.walletAddress,
+          pricePerShareUnits,
+          sharesForSale: reservedProperty.totalShares,
+          paymentToken,
+        });
+        txHash = result.txHash;
+      }
     } catch (error) {
+      try {
+        await this.dependencies.propertyRepository.markTokenizationFailed(propertyId);
+      } catch (markError) {
+        logger.error('Failed to record tokenization failure state', markError, {
+          event: 'tokenization_failure_state_update_failed',
+          operation: 'TOKENIZE',
+          entity: 'property',
+          entityId: propertyId,
+          userId: userAddress,
+          contractId,
+          sorobanPropertyId,
+        });
+      }
       logger.error('Property tokenization failed', error, {
         event: 'tokenization_failed',
         operation: 'TOKENIZE',
@@ -153,6 +195,7 @@ export class TokenizationService {
       txHash,
       contractId,
       sorobanPropertyId,
+      reconciled,
     });
 
     return {

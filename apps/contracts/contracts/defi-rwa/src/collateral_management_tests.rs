@@ -134,6 +134,7 @@ fn setup_empty() -> Setup<'static> {
         750_000_000_000_000_000,
         800_000_000_000_000_000,
     );
+    client.allow_pool_collateral(&admin, &pool_id, &collateral);
     client.set_oracle(&oracle, &admin);
     client.set_oracle_config(&admin, &u64::MAX, &0_i128);
 
@@ -466,6 +467,8 @@ fn withdraw_collateral_enforces_the_collateral_factor_limit() {
         500_000_000_000_000_000,
         900_000_000_000_000_000,
     );
+    s.client
+        .allow_pool_collateral(&s.admin, &pool_id, &s.collateral);
     fund_pool(&s, &pool_id);
     s.client
         .borrow(&s.borrower, &pool_id, &DEBT, &s.collateral, &2_500_000_000);

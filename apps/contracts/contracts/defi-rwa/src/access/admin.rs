@@ -60,6 +60,12 @@ pub enum ContractError {
     CollateralFactorExceeded = 37,
     /// The position would end below the minimum health factor `borrow` enforces
     HealthFactorTooLow = 38,
+    /// The collateral asset is not on this pool's allowlist
+    CollateralNotAllowed = 39,
+    /// The pool's collateral allowlist has reached its maximum size
+    CollateralAllowlistFull = 40,
+    /// The requested lending pool does not exist
+    PoolNotFound = 41,
 }
 
 pub struct AdminControl;

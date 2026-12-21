@@ -1,10 +1,12 @@
-import type { User, Transaction, PropertyInfo } from '@akkuea/shared';
+import { and, eq, gt } from 'drizzle-orm';
+import { StrKey } from '@stellar/stellar-sdk';
 import type { User as UserRow } from '../db/schema';
+import { shareOwnerships } from '../db/schema';
+import { db } from '../db';
 import type { AuthContext } from '../middleware/auth';
 import { userRepository } from '../repositories/UserRepository';
 import { ApiError } from '../errors/ApiError';
 import { UpdateUserDto } from '../dto/user.dto';
-import { StellarService } from '../services/StellarService';
 
 /** Fields safe to expose to any caller: no email or other private data. */
 interface PublicUserProfile {
@@ -150,74 +152,29 @@ export class UserController {
     return this.jsonResponse(this.toPublicProfile(user));
   }
 
-  static async getUser(address: string): Promise<User> {
-    try {
-      // const stellar = new StellarService();
-      // const balance = await stellar.getAccountBalance(address);
+  /**
+   * Get a wallet's property share holdings. Unknown wallets return an empty list.
+   */
+  static async getPortfolio(ctx: { params: { id: string } }): Promise<Response> {
+    const { id: address } = ctx.params;
 
-      const now = new Date().toISOString();
-      return {
-        id: crypto.randomUUID(),
-        walletAddress: address,
-        kycStatus: 'pending' as const,
-        kycTier: 'none' as const,
-        kycDocuments: [],
-        createdAt: now,
-        updatedAt: now,
-      };
-    } catch (error) {
-      throw new Error(`Failed to fetch user ${address}: ${error}`);
+    if (!StrKey.isValidEd25519PublicKey(address)) {
+      throw new ApiError(400, 'INVALID_ADDRESS', 'Invalid Stellar address format');
     }
-  }
 
-  static async connectWallet(
-    address: string,
-    _data: { signature: string; message: string },
-  ): Promise<User> {
-    try {
-      // Verify signature and message
-      // const stellar = new StellarService();
-      const stellarService = new StellarService();
-      if (!stellarService.validateAddress(address)) {
-        throw new Error('Invalid address format');
-      }
-
-      // Implementation for wallet connection
-      return await this.getUser(address);
-    } catch (error) {
-      throw new Error(`Failed to connect wallet: ${error}`);
+    const user = await userRepository.findByWalletAddress(address);
+    if (!user) {
+      return this.jsonResponse({ properties: [] });
     }
-  }
 
-  static async getUserTransactions(_address: string): Promise<Transaction[]> {
-    try {
-      // const stellar = new StellarService();
-      // Implementation to fetch user transaction history
-      return []; // Placeholder
-    } catch (error) {
-      throw new Error(`Failed to fetch user transactions: ${error}`);
-    }
-  }
+    const properties = await db
+      .select({
+        propertyId: shareOwnerships.propertyId,
+        shares: shareOwnerships.shares,
+      })
+      .from(shareOwnerships)
+      .where(and(eq(shareOwnerships.ownerId, user.id), gt(shareOwnerships.shares, 0)));
 
-  static async getUserPortfolio(_address: string): Promise<{
-    properties: PropertyInfo[];
-    totalValue: number;
-    deposits: number;
-    borrows: number;
-    netWorth: number;
-  }> {
-    try {
-      // const stellar = new StellarService();
-      // Implementation to calculate user portfolio
-      return {
-        properties: [],
-        totalValue: 0,
-        deposits: 0,
-        borrows: 0,
-        netWorth: 0,
-      };
-    } catch (error) {
-      throw new Error(`Failed to fetch user portfolio: ${error}`);
-    }
+    return this.jsonResponse({ properties });
   }
 }

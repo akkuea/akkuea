@@ -1,7 +1,7 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contractimpl, contracttype, panic_with_error, token, Address, Env, Vec,
+    contract, contractimpl, contracttype, panic_with_error, token, Address, Env, Symbol, Vec,
 };
 
 // ── Errors ────────────────────────────────────────────────────────────────────
@@ -175,6 +175,7 @@ impl GameMarketplace {
 
         // Append to the index: the new listing takes the next free slot.
         let slot = Self::listing_count(&env);
+        let seller_for_event = seller.clone();
         let stored = StoredListing {
             listing: Listing {
                 seller,
@@ -196,6 +197,17 @@ impl GameMarketplace {
             .instance()
             .set(&DataKey::ListingCount, &(slot + 1));
         Self::extend_instance_ttl(&env);
+
+        // Emit PropertyListed event after successful state change.
+        #[allow(deprecated)]
+        env.events().publish(
+            (
+                Symbol::new(&env, "PropertyListed"),
+                property_id,
+                seller_for_event,
+            ),
+            price,
+        );
     }
 
     /// Purchase a listed property.
@@ -245,6 +257,18 @@ impl GameMarketplace {
         nft_client.transfer(&marketplace, &buyer, &property_id);
 
         Self::extend_instance_ttl(&env);
+
+        // Emit PropertyBought event after successful state change.
+        #[allow(deprecated)]
+        env.events().publish(
+            (
+                Symbol::new(&env, "PropertyBought"),
+                property_id,
+                buyer.clone(),
+                listing.seller.clone(),
+            ),
+            listing.price,
+        );
     }
 
     /// Cancel a listing and return the NFT to the seller.
@@ -276,6 +300,17 @@ impl GameMarketplace {
         nft_client.transfer(&marketplace, &seller, &property_id);
 
         Self::extend_instance_ttl(&env);
+
+        // Emit PropertyListingCancelled event after successful state change.
+        #[allow(deprecated)]
+        env.events().publish(
+            (
+                Symbol::new(&env, "PropertyListingCancelled"),
+                property_id,
+                seller.clone(),
+            ),
+            (),
+        );
     }
 
     /// Return a single listing.

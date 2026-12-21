@@ -776,7 +776,8 @@ describe.skipIf(!process.env.DATABASE_URL)('Lending Integration Tests (DB requir
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
+            'x-internal-api-key': 'test-ops-secret',
+            'x-operator-wallet': TEST_WALLET,
           },
           body: JSON.stringify({
             name: `Ledger Test Pool ${suffix}`,
@@ -1076,7 +1077,7 @@ describe.skipIf(!process.env.DATABASE_URL)('Lending Integration Tests (DB requir
       ]);
 
       const migrationSql = readFileSync(
-        resolve(import.meta.dir, '../../drizzle/migrations/0021_unique_deposit_position.sql'),
+        resolve(import.meta.dir, '../../drizzle/migrations/0024_unique_deposit_position.sql'),
         'utf8',
       );
       for (const statement of migrationSql.split('--> statement-breakpoint')) {

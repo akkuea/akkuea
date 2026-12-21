@@ -210,6 +210,9 @@ const deletePropertyRoute = new Elysia()
 // POST /properties/:id/tokenize - tokenize property
 const tokenizePropertyRoute = new Elysia()
   .use(authPlugin)
+  // The idempotency plugin's inferred context is large; keep it out of the
+  // composed route type so the full API app type stays representable.
+  .use(idempotency as unknown as Elysia)
   .use(validateParams(uuidParamSchema))
   .post(
     '/:id/tokenize',

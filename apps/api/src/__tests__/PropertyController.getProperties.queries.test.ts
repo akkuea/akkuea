@@ -19,6 +19,8 @@ function listRow(id: string, ownerId: string, wallet: string): PropertyListRow {
     totalValue: '100000.00',
     tokenAddress: null,
     sorobanPropertyId: null,
+    tokenizationStatus: 'not_started',
+    tokenizationUpdatedAt: null,
     totalShares: 100,
     availableShares: 100,
     pricePerShare: '1000.00',

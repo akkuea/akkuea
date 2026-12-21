@@ -246,6 +246,10 @@ pub struct DistributionSummary {
     pub total_income: i128,
     pub platform_fee: i128,
     pub holder_amount: i128,
+    /// Number of holders with a positive balance that were part of the
+    /// cycle. Zero-balance entries on the income token's holder list are
+    /// not counted, and a holder whose share rounds to zero still counts
+    /// (and still gets a `HolderSettlement` with `amount: 0`).
     pub holder_count: u32,
     /// Sum of pro-rata shares fully delivered, whether paid in USDC directly
     /// or swapped into EURC. Rejected swap legs are not counted here.
@@ -786,21 +790,23 @@ impl PilotPayoutSplit {
                 .and_then(|value| value.checked_div(total_supply))
                 .unwrap_or_else(|| panic_with_error!(&env, PayoutError::ArithmeticOverflow));
 
-            if payout > 0 {
-                let currency =
-                    Storage::currency_preference(&env, &holder).unwrap_or(Currency::Usdc);
-                if currency == Currency::Eurc {
-                    any_eurc = true;
-                }
-                computed_total = computed_total
-                    .checked_add(payout)
-                    .unwrap_or_else(|| panic_with_error!(&env, PayoutError::ArithmeticOverflow));
-                legs.push_back(PayoutLeg {
-                    holder,
-                    amount: payout,
-                    currency,
-                });
+            // Every positive-balance holder gets a leg, including one whose
+            // share floors to 0, so the delivery loop records a settlement
+            // for them instead of leaving them indistinguishable from an
+            // address that never held the token. A zero leg moves no funds
+            // and does not trigger the EURC price guard.
+            let currency = Storage::currency_preference(&env, &holder).unwrap_or(Currency::Usdc);
+            if payout > 0 && currency == Currency::Eurc {
+                any_eurc = true;
             }
+            computed_total = computed_total
+                .checked_add(payout)
+                .unwrap_or_else(|| panic_with_error!(&env, PayoutError::ArithmeticOverflow));
+            legs.push_back(PayoutLeg {
+                holder,
+                amount: payout,
+                currency,
+            });
         }
 
         // Price-guard precondition: a cycle that converts any share into EURC
@@ -842,6 +848,21 @@ impl PilotPayoutSplit {
             let leg = legs
                 .get(i)
                 .unwrap_or_else(|| panic_with_error!(&env, PayoutError::InternalInvariant));
+            if leg.amount == 0 {
+                // The holder was part of the cycle but their share rounded
+                // down to nothing (accounted for in `dust`). Record the
+                // settlement so they can see they were included; no
+                // transfer is attempted for a zero share.
+                settlements.push_back(HolderSettlement {
+                    holder: leg.holder.clone(),
+                    cycle_id: cycle_id.clone(),
+                    currency: leg.currency.clone(),
+                    amount: 0,
+                    usdc_share: 0,
+                    withheld: false,
+                });
+                continue;
+            }
             match leg.currency {
                 Currency::Usdc => {
                     usdc.transfer(&contract_address, &leg.holder, &leg.amount);
@@ -961,7 +982,7 @@ impl PilotPayoutSplit {
             total_income: record.total_income,
             platform_fee,
             holder_amount,
-            holder_count: holders.len(),
+            holder_count: paid_holders,
             distributed_total,
             dust,
             eurc_distributed_total,
@@ -3261,7 +3282,50 @@ pub mod tests {
         );
 
         assert_eq!(summary.platform_fee, 1_000);
+        // The summary counts only the positive-balance holders that were
+        // part of the cycle, not the raw holder list length.
+        assert_eq!(summary.holder_count, 10);
         assert_eq!(s.usdc.balance(&departed), 0);
+        assert!(s
+            .payout
+            .get_holder_settlement(&cycle(&s.env, "2026-08"), &departed)
+            .is_none());
+    }
+
+    #[test]
+    fn holder_whose_share_rounds_to_zero_still_gets_a_settlement() {
+        // Balances [1, 9999], supply 10_000, income 10_000: holder_amount
+        // is 9_000, so the small holder's share floors to 0
+        // (9_000 * 1 / 10_000) and the large holder receives 8_999,
+        // leaving 1 of dust.
+        let s = setup_with_balance_values(&[1, 9_999]);
+        let small = s.holders.get(0).unwrap();
+        let large = s.holders.get(1).unwrap();
+        s.payout.set_currency_preference(&small, &Currency::Eurc);
+        record_default(&s);
+
+        // A zero EURC leg must not trigger the price guard, so a zero
+        // minimum rate is accepted.
+        let summary =
+            s.payout
+                .execute_distribution(&s.operator, &s.ally, &cycle(&s.env, "2026-08"), &0);
+
+        assert_eq!(summary.holder_count, 2);
+        assert_eq!(summary.distributed_total, 8_999);
+        assert_eq!(summary.dust, 1);
+        assert_eq!(summary.swaps_failed, 0);
+        assert_eq!(s.usdc.balance(&small), 0);
+        assert_eq!(s.eurc.balance(&small), 0);
+        assert_eq!(s.usdc.balance(&large), 8_999);
+
+        let settlement = s
+            .payout
+            .get_holder_settlement(&cycle(&s.env, "2026-08"), &small)
+            .unwrap();
+        assert_eq!(settlement.amount, 0);
+        assert_eq!(settlement.usdc_share, 0);
+        assert!(!settlement.withheld);
+        assert_eq!(settlement.currency, Currency::Eurc);
     }
 
     #[test]

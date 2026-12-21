@@ -783,7 +783,7 @@ describe.skipIf(!process.env.DATABASE_URL)('Lending Integration Tests (DB requir
           body: JSON.stringify({
             name: `Ledger Test Pool ${suffix}`,
             asset: 'USDC',
-            assetAddress: TEST_WALLET,
+            assetAddress: TEST_CONTRACT_ID,
             collateralFactor: '0.75',
             liquidationThreshold: '0.80',
             liquidationPenalty: '0.05',

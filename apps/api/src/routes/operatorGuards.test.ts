@@ -46,6 +46,7 @@ mock.module('../controllers/TreasuryController', () => ({
 }));
 
 const lendingLiquidateMock = mock(async () => new Response(JSON.stringify({ success: true })));
+const lendingCreatePoolMock = mock(async () => new Response(JSON.stringify({ data: {} })));
 
 mock.module('../controllers/LendingController', () => ({
   LendingController: {
@@ -54,7 +55,7 @@ mock.module('../controllers/LendingController', () => ({
     getUserDeposits: mock(async () => new Response(JSON.stringify({ data: [] }))),
     getUserBorrows: mock(async () => new Response(JSON.stringify({ data: [] }))),
     getUserPositionSummary: mock(async () => new Response(JSON.stringify({ data: {} }))),
-    createPool: mock(async () => new Response(JSON.stringify({ data: {} }))),
+    createPool: lendingCreatePoolMock,
     deposit: mock(async () => new Response(JSON.stringify({ data: {} }))),
     withdraw: mock(async () => new Response(JSON.stringify({ data: {} }))),
     borrow: mock(async () => new Response(JSON.stringify({ data: {} }))),
@@ -81,6 +82,7 @@ function allControllerMocks() {
     treasuryDepositMock,
     treasuryWithdrawMock,
     lendingLiquidateMock,
+    lendingCreatePoolMock,
   ];
 }
 
@@ -253,6 +255,50 @@ describe('Operator, treasury and liquidator guards actually apply', () => {
 
       expect(response.status).not.toBe(403);
       expect(lendingLiquidateMock).toHaveBeenCalled();
+    });
+  });
+
+  describe('POST /lending/pools (operator only)', () => {
+    const path = '/lending/pools';
+    const poolBody = JSON.stringify({
+      name: 'Ops Pool',
+      asset: 'USDC',
+      assetAddress: 'CBFQV2RY5VHVFU3HT2I72FLXWY5YNZC37LWJSOZQCX45B76NBO4YZHM4',
+      collateralFactor: '0.5',
+      liquidationThreshold: '0.75',
+      liquidationPenalty: '0.05',
+      closeFactor: '0.5',
+      reserveFactor: 1000,
+    });
+
+    it('returns 403 and never reaches the controller for a user JWT', async () => {
+      const response = await testApp.handle(
+        new Request(`http://localhost${path}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer user-token' },
+          body: poolBody,
+        }),
+      );
+
+      expect(response.status).toBe(403);
+      expect(lendingCreatePoolMock).not.toHaveBeenCalled();
+    });
+
+    it('returns 403 and never reaches the controller when the operations key is wrong', async () => {
+      const response = await testApp.handle(
+        new Request(`http://localhost${path}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-internal-api-key': 'wrong-key',
+            'x-operator-wallet': `G${'A'.repeat(55)}`,
+          },
+          body: poolBody,
+        }),
+      );
+
+      expect(response.status).toBe(403);
+      expect(lendingCreatePoolMock).not.toHaveBeenCalled();
     });
   });
 

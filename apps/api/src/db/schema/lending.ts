@@ -7,6 +7,7 @@ import {
   boolean,
   integer,
   index,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 import { relations } from 'drizzle-orm';
 import { users } from './users';
@@ -30,6 +31,8 @@ export const lendingPools = pgTable('lending_pools', {
   reserveFactor: integer('reserve_factor').notNull().default(1000),
   isActive: boolean('is_active').notNull().default(true),
   isPaused: boolean('is_paused').notNull().default(false),
+  // Hash of the create_pool transaction. Set once the pool is active on chain.
+  creationTxHash: varchar('creation_tx_hash', { length: 64 }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -51,7 +54,7 @@ export const depositPositions = pgTable(
       .notNull()
       .default('0'),
   },
-  (t) => [index('deposit_positions_pool_id_depositor_id_idx').on(t.poolId, t.depositorId)],
+  (t) => [uniqueIndex('deposit_positions_pool_id_depositor_id_unique').on(t.poolId, t.depositorId)],
 );
 
 export const borrowPositions = pgTable(

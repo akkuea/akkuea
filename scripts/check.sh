@@ -314,6 +314,12 @@ if touched "$CONTRACTS_PATHS" && need cargo "https://rustup.rs" "contracts"; the
     exit $status'
   run apps/contracts "contracts: tests" cargo test --lib
   run apps/contracts "contracts: invocation budget" cargo test --package rwa-defi-contract budget_check -- --nocapture
+  if need stellar "https://github.com/stellar/stellar-cli/releases/tag/v30.1.0" "contracts: defi-rwa bindings drift"; then
+    if need bun "https://bun.sh" "contracts: defi-rwa bindings drift"; then
+      install_deps
+      run apps/shared "contracts: defi-rwa bindings drift" bun scripts/generate-defi-bindings.ts --check
+    fi
+  fi
   if cargo deny --version >/dev/null 2>&1; then
     run apps/contracts "contracts: cargo deny" cargo deny check
   else

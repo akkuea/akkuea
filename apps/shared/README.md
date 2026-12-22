@@ -34,6 +34,19 @@ After regeneration:
 2. Run `bun run format` to fix formatting.
 3. Run `bun test` to confirm existing tests still pass.
 
+### defi-rwa contract
+
+```bash
+cd apps/shared
+bun run generate:defi-bindings
+```
+
+This builds `rwa-defi-contract` and regenerates
+`src/contracts/generated/rwaDefi.ts`. It needs Rust with the `wasm32v1-none`
+target and Stellar CLI 30.1.0. CI rebuilds the bindings and fails when the
+committed file differs from the contract. Use `bun scripts/generate-defi-bindings.ts --check`
+to verify without writing.
+
 ### Game contracts
 
 Game contract bindings (`game-property-nft`, `game-land-token`, `game-engine`,

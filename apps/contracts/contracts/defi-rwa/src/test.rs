@@ -6304,7 +6304,9 @@ fn test_deviation_disabled_behavior_unchanged() {
 /// `ContractError`. Using `try_liquidate` keeps the host frame balanced so
 /// subsequent calls on the same `Env` do not trigger a re-entry error.
 fn assert_liquidate_not_underwater(t: &DeviationTestSetup, liquidator: &Address, amount: i128) {
-    let result = t.contract_client.try_liquidate(liquidator, &t.pool_id, &t.borrower, &amount);
+    let result = t
+        .contract_client
+        .try_liquidate(liquidator, &t.pool_id, &t.borrower, &amount);
     match result {
         Err(Err(_)) => {}
         Err(Ok(e)) => panic!("expected 'Position is not underwater' abort, got {e:?}"),

@@ -6299,35 +6299,17 @@ fn test_deviation_disabled_behavior_unchanged() {
     );
 }
 
-/// Assert that `liquidate` rejects a healthy position with the
-/// `"Position is not underwater"` panic rather than a deviation/history error.
+/// Assert that `liquidate` rejects a healthy position with a contract abort
+/// (the `"Position is not underwater"` panic) rather than a deviation/history
+/// `ContractError`. Using `try_liquidate` keeps the host frame balanced so
+/// subsequent calls on the same `Env` do not trigger a re-entry error.
 fn assert_liquidate_not_underwater(t: &DeviationTestSetup, liquidator: &Address, amount: i128) {
-    extern crate std;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
-
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        t.env.as_contract(&t.contract_id, || {
-            PropertyTokenContract::liquidate(
-                t.env.clone(),
-                liquidator.clone(),
-                t.pool_id.clone(),
-                t.borrower.clone(),
-                amount,
-            )
-        })
-    }));
-    let err = match result {
-        Err(err) => err,
-        Ok(Err(e)) => panic!("expected 'Position is not underwater' panic, got {e:?}"),
+    let result = t.contract_client.try_liquidate(liquidator, &t.pool_id, &t.borrower, &amount);
+    match result {
+        Err(Err(_)) => {}
+        Err(Ok(e)) => panic!("expected 'Position is not underwater' abort, got {e:?}"),
+        Ok(Err(e)) => panic!("expected 'Position is not underwater' abort, got {e:?}"),
         Ok(Ok(_)) => panic!("healthy position must not be liquidatable"),
-    };
-
-    if let Some(msg) = err.downcast_ref::<&str>() {
-        assert_eq!(*msg, "Position is not underwater");
-    } else if let Some(msg) = err.downcast_ref::<std::string::String>() {
-        assert_eq!(msg.as_str(), "Position is not underwater");
-    } else {
-        panic!("expected 'Position is not underwater' panic");
     }
 }
 

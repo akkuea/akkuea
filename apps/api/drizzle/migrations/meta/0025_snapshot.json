@@ -1,5 +1,5 @@
 {
-  "id": "3628657c-114a-4c9c-bc66-22ec5d4249a6",
+  "id": "eb85173e-6676-4db9-8ccf-7861e9d19396",
   "prevId": "6f1696ab-463b-4317-a6cf-83fd7ead60d1",
   "version": "7",
   "dialect": "postgresql",
@@ -257,8 +257,8 @@
         }
       },
       "indexes": {
-        "deposit_positions_pool_id_depositor_id_idx": {
-          "name": "deposit_positions_pool_id_depositor_id_idx",
+        "deposit_positions_pool_id_depositor_id_unique": {
+          "name": "deposit_positions_pool_id_depositor_id_unique",
           "columns": [
             {
               "expression": "pool_id",
@@ -273,7 +273,7 @@
               "nulls": "last"
             }
           ],
-          "isUnique": false,
+          "isUnique": true,
           "concurrently": false,
           "method": "btree",
           "with": {}

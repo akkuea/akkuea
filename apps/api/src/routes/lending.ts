@@ -13,6 +13,7 @@ import { ApiError } from '../errors/ApiError';
 import { CreatePoolDto, LiquidateDto, ContractPoolLinkDto } from '../dto/lending.dto';
 import { positionService } from '../services/PositionService';
 import { isLiquidatorAuthorized } from '../utils/liquidatorAuth';
+import { isInternalOperationsAuthorized } from '../utils/internalOperationsAuth';
 import { contractIdSchema } from '@akkuea/shared';
 import { internalKeyAuth } from './internalOperations';
 

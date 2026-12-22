@@ -75,32 +75,24 @@ function parseEvent(raw: SorobanRpc.Api.EventResponse): GameEvent | null {
   switch (eventType) {
     case "PropertyBought": {
       // topics: [PropertyBought, tileId, buyer, seller], data: price (i128)
-      const priceFromData = str(raw.value);
-      const price =
-        priceFromData !== ""
-          ? priceFromData
-          : str(topics[4] ?? null);
       return {
         ...base,
         type: "PropertyBought",
         tileId: str(topics[1]),
         buyer: str(topics[2]),
         seller: str(topics[3]),
-        price,
+        price: str(raw.value),
       } satisfies PropertyBoughtEvent;
     }
 
     case "PropertyListed": {
       // topics: [PropertyListed, tileId, seller], data: price (i128)
-      const askFromData = str(raw.value);
-      const askPrice =
-        askFromData !== "" ? askFromData : str(topics[3] ?? null);
       return {
         ...base,
         type: "PropertyListed",
         tileId: str(topics[1]),
         seller: str(topics[2]),
-        askPrice,
+        askPrice: str(raw.value),
       } satisfies PropertyListedEvent;
     }
 
@@ -114,48 +106,21 @@ function parseEvent(raw: SorobanRpc.Api.EventResponse): GameEvent | null {
       } satisfies PropertyListingCancelledEvent;
     }
 
-    case "PropertyTransferred": {
-      // topics: [PropertyTransferred, tileId, from, to], data: void
-      return {
-        ...base,
-        type: "PropertyTransferred",
-        tileId: str(topics[1]),
-        from: str(topics[2]),
-        to: str(topics[3]),
-      } satisfies PropertyTransferredEvent;
-    }
-
-    case "RentCollected": {
-      // topics: [RentCollected, tileId, owner], data: amount (i128)
-      const amountFromData = str(raw.value);
-      const amount =
-        amountFromData !== "" ? amountFromData : str(topics[3] ?? null);
-      return {
-        ...base,
-        type: "RentCollected",
-        tileId: str(topics[1]),
-        owner: str(topics[2]),
-        amount,
-      } satisfies RentCollectedEvent;
-    }
-
     case "claimed": {
       // game-engine: topics: [claimed, caller(owner), property_id(tileId)], data: income
-      const amount = str(raw.value);
       return {
         ...base,
         type: "RentCollected",
         tileId: str(topics[2]),
         owner: str(topics[1]),
-        amount: amount !== "" ? amount : str(topics[3] ?? null),
+        amount: str(raw.value),
       } satisfies RentCollectedEvent;
     }
 
     case "transfer_event": {
       // game-property-nft: topics: [transfer_event], data: {from, to, id}
       const obj = dataObj();
-      const tileId =
-        obj && obj.id !== undefined ? String(obj.id) : "";
+      const tileId = obj && obj.id !== undefined ? String(obj.id) : "";
       const fromVal = obj ? obj.from : null;
       const toVal = obj ? obj.to : null;
       const from =
@@ -177,9 +142,9 @@ function parseEvent(raw: SorobanRpc.Api.EventResponse): GameEvent | null {
       return {
         ...base,
         type: "PropertyTransferred",
-        tileId: tileId !== "" ? tileId : str(topics[1]),
-        from: from !== "" ? from : str(topics[2]),
-        to: to !== "" ? to : str(topics[3]),
+        tileId,
+        from,
+        to,
       } satisfies PropertyTransferredEvent;
     }
 

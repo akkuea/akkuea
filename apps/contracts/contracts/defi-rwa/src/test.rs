@@ -1168,8 +1168,8 @@ fn expected_event_data(env: &Env, fields: &[(&str, Val)]) -> Val {
 fn assert_single_event(env: &Env, topic: &str, fields: &[(&str, Val)]) {
     let events = env.events().all();
     let events = events.events();
-    assert_eq!(events.len(), 1, "expected exactly one event");
-    let xdr::ContractEventBody::V0(body) = &events[0].body;
+    let event = events.last().expect("expected at least one event");
+    let xdr::ContractEventBody::V0(body) = &event.body;
     assert_eq!(body.topics.len(), 1, "expected exactly one topic");
     let expected_topic: Val = Symbol::new(env, topic).into_val(env);
     let expected_topic_xdr = xdr::ScVal::try_from_val(env, &expected_topic).unwrap();
@@ -1214,6 +1214,13 @@ fn test_share_transfer_event() {
     let from = Address::generate(&env);
     let to = Address::generate(&env);
     let property_id = 7_u64;
+    list_property_for_shares(
+        &client,
+        &admin,
+        property_id,
+        1_000,
+        &Address::generate(&env),
+    );
 
     client.mint_shares(&admin, &property_id, &from, &500);
     client.transfer_shares(&from, &to, &property_id, &125);
@@ -1235,6 +1242,13 @@ fn test_mint_shares_emits_shares_minted_event_with_post_change_supply() {
     let (env, client, admin) = setup_token_test();
     let recipient = Address::generate(&env);
     let property_id = 7_u64;
+    list_property_for_shares(
+        &client,
+        &admin,
+        property_id,
+        1_000,
+        &Address::generate(&env),
+    );
 
     client.mint_shares(&admin, &property_id, &recipient, &250);
     client.mint_shares(&admin, &property_id, &recipient, &750);
@@ -1256,6 +1270,13 @@ fn test_burn_shares_emits_shares_burned_event_with_post_change_supply() {
     let (env, client, admin) = setup_token_test();
     let owner = Address::generate(&env);
     let property_id = 7_u64;
+    list_property_for_shares(
+        &client,
+        &admin,
+        property_id,
+        1_000,
+        &Address::generate(&env),
+    );
 
     client.mint_shares(&admin, &property_id, &owner, &1_000);
     client.burn_shares(&owner, &property_id, &400);
@@ -1279,6 +1300,13 @@ fn test_transfer_from_emits_share_transfer_event() {
     let spender = Address::generate(&env);
     let recipient = Address::generate(&env);
     let property_id = 7_u64;
+    list_property_for_shares(
+        &client,
+        &admin,
+        property_id,
+        1_000,
+        &Address::generate(&env),
+    );
 
     client.mint_shares(&admin, &property_id, &owner, &1_000);
     client.approve(&owner, &spender, &property_id, &400);
@@ -2378,6 +2406,28 @@ fn test_purchase_when_contract_paused() {
 // Token Requirement Tests (REQ-010)
 // =========================================================================
 
+pub(super) fn list_property_for_shares(
+    client: &PropertyTokenContractClient<'_>,
+    admin: &Address,
+    property_id: u64,
+    shares_for_sale: u64,
+    payment_token: &Address,
+) {
+    client.env.as_contract(&client.address, || {
+        use super::access::roles::{Role, RoleKey, RoleStorage};
+        client.env.storage().instance().set(&RoleKey::Admin, admin);
+        RoleStorage::grant_role(&client.env, admin, &Role::Admin);
+    });
+    client.list_property(
+        admin,
+        &property_id,
+        &Address::generate(&client.env),
+        &1_000_000_i128,
+        &shares_for_sale,
+        payment_token,
+    );
+}
+
 fn setup_token_test<'a>() -> (Env, PropertyTokenContractClient<'a>, Address) {
     let env = Env::default();
     env.mock_all_auths();
@@ -2401,6 +2451,13 @@ fn test_mint_and_query_balance() {
     let (env, client, admin) = setup_token_test();
     let recipient = Address::generate(&env);
     let property_id = 1;
+    list_property_for_shares(
+        &client,
+        &admin,
+        property_id,
+        1_000,
+        &Address::generate(&env),
+    );
 
     client.mint_shares(&admin, &property_id, &recipient, &1000);
 
@@ -2428,6 +2485,13 @@ fn test_burn_shares() {
     let (env, client, admin) = setup_token_test();
     let owner = Address::generate(&env);
     let property_id = 1;
+    list_property_for_shares(
+        &client,
+        &admin,
+        property_id,
+        1_000,
+        &Address::generate(&env),
+    );
 
     client.mint_shares(&admin, &property_id, &owner, &1000);
     client.burn_shares(&owner, &property_id, &400);
@@ -2441,6 +2505,7 @@ fn test_burn_shares() {
 fn test_burn_more_than_balance_panics() {
     let (env, client, admin) = setup_token_test();
     let owner = Address::generate(&env);
+    list_property_for_shares(&client, &admin, 1, 1_000, &Address::generate(&env));
 
     client.mint_shares(&admin, &1, &owner, &500);
     client.burn_shares(&owner, &1, &600); // Exceeds balance
@@ -2454,6 +2519,13 @@ fn test_transfer_insufficient_balance() {
     let from = Address::generate(&env);
     let to = Address::generate(&env);
     let property_id = 1;
+    list_property_for_shares(
+        &client,
+        &admin,
+        property_id,
+        1_000,
+        &Address::generate(&env),
+    );
 
     client.mint_shares(&admin, &property_id, &from, &500);
     client.transfer_shares(&from, &to, &property_id, &600);
@@ -2468,6 +2540,13 @@ fn test_transfer_from_insufficient_allowance() {
     let spender = Address::generate(&env);
     let recipient = Address::generate(&env);
     let property_id = 1;
+    list_property_for_shares(
+        &client,
+        &admin,
+        property_id,
+        1_000,
+        &Address::generate(&env),
+    );
 
     client.mint_shares(&admin, &property_id, &owner, &1000);
     client.approve(&owner, &spender, &property_id, &100);
@@ -2481,6 +2560,13 @@ fn test_transfer_shares() {
     let from = Address::generate(&env);
     let to = Address::generate(&env);
     let property_id = 1;
+    list_property_for_shares(
+        &client,
+        &admin,
+        property_id,
+        1_000,
+        &Address::generate(&env),
+    );
 
     client.mint_shares(&admin, &property_id, &from, &1000);
     client.transfer_shares(&from, &to, &property_id, &300);
@@ -2511,6 +2597,13 @@ fn test_approve_and_transfer_from() {
     let spender = Address::generate(&env);
     let recipient = Address::generate(&env);
     let property_id = 1;
+    list_property_for_shares(
+        &client,
+        &admin,
+        property_id,
+        1_000,
+        &Address::generate(&env),
+    );
 
     client.mint_shares(&admin, &property_id, &owner, &1000);
 
@@ -3268,6 +3361,7 @@ fn test_global_pause_blocks_create_pool() {
 fn test_global_pause_blocks_mint_shares() {
     let (env, client, admin) = setup_token_test();
     let recipient = Address::generate(&env);
+    list_property_for_shares(&client, &admin, 1, 1_000, &Address::generate(&env));
 
     client.emergency_pause(&admin);
     client.mint_shares(&admin, &1, &recipient, &1000);
@@ -3278,6 +3372,7 @@ fn test_global_pause_blocks_mint_shares() {
 fn test_global_pause_blocks_burn_shares() {
     let (env, client, admin) = setup_token_test();
     let owner = Address::generate(&env);
+    list_property_for_shares(&client, &admin, 1, 1_000, &Address::generate(&env));
     client.mint_shares(&admin, &1, &owner, &1000);
 
     client.emergency_pause(&admin);
@@ -3290,6 +3385,7 @@ fn test_global_pause_blocks_transfer_shares() {
     let (env, client, admin) = setup_token_test();
     let from = Address::generate(&env);
     let to = Address::generate(&env);
+    list_property_for_shares(&client, &admin, 1, 1_000, &Address::generate(&env));
     client.mint_shares(&admin, &1, &from, &1000);
 
     client.emergency_pause(&admin);
@@ -3303,6 +3399,7 @@ fn test_global_pause_blocks_transfer_from() {
     let owner = Address::generate(&env);
     let spender = Address::generate(&env);
     let recipient = Address::generate(&env);
+    list_property_for_shares(&client, &admin, 1, 1_000, &Address::generate(&env));
     client.mint_shares(&admin, &1, &owner, &1000);
     client.approve(&owner, &spender, &1, &500);
 
@@ -5666,6 +5763,174 @@ fn test_purchase_increases_total_share_supply_exactly_once() {
     assert_eq!(supply_after, supply_before + quantity);
     assert_eq!(buyer_balance_after, buyer_balance_before + quantity);
     assert_eq!(inventory_after, inventory_before - quantity);
+}
+
+fn available_shares(env: &Env, contract: &Address, property_id: u64) -> u64 {
+    env.as_contract(contract, || {
+        storage::property::get_available_shares(env, property_id)
+    })
+}
+
+#[test]
+fn test_mint_shares_rejects_unlisted_property() {
+    let (env, client, admin) = setup_token_test();
+    let recipient = Address::generate(&env);
+
+    assert_eq!(
+        client.try_mint_shares(&admin, &1_u64, &recipient, &1_u64),
+        Err(Ok(Error::from_contract_error(
+            ContractError::PropertyNotListed as u32
+        )))
+    );
+    assert_eq!(client.get_total_shares(&1), 0);
+    assert_eq!(client.get_balance(&1, &recipient), 0);
+}
+
+#[test]
+fn test_mint_shares_rejects_unverified_property() {
+    let (env, client, admin) = setup_token_test();
+    let recipient = Address::generate(&env);
+    list_property_for_shares(&client, &admin, 1, 100, &Address::generate(&env));
+    env.as_contract(&client.address, || {
+        storage::property::set_verified(&env, 1, false);
+    });
+
+    assert_eq!(
+        client.try_mint_shares(&admin, &1_u64, &recipient, &1_u64),
+        Err(Ok(Error::from_contract_error(
+            ContractError::PropertyNotVerified as u32
+        )))
+    );
+    assert_eq!(client.get_total_shares(&1), 0);
+}
+
+#[test]
+fn test_delisted_property_rejects_admin_mint() {
+    let (env, client, admin) = setup_token_test();
+    let recipient = Address::generate(&env);
+    list_property_for_shares(&client, &admin, 1, 100, &Address::generate(&env));
+    client.set_property_active(&admin, &1, &false);
+
+    assert_eq!(
+        client.try_mint_shares(&admin, &1_u64, &recipient, &10_u64),
+        Err(Ok(Error::from_contract_error(
+            ContractError::PropertyNotActive as u32
+        )))
+    );
+    assert_eq!(client.get_total_shares(&1), 0);
+    assert_eq!(available_shares(&env, &client.address, 1), 100);
+}
+
+#[test]
+#[should_panic(expected = "Insufficient shares available")]
+fn test_mint_exact_remaining_inventory_leaves_nothing_to_purchase() {
+    let s = setup();
+    let recipient = Address::generate(&s.env);
+    let buyer = Address::generate(&s.env);
+    let property_id = 42_u64;
+    let listed_shares = 100_u64;
+    list_property_for_shares(
+        &s.contract_client,
+        &s.admin,
+        property_id,
+        listed_shares,
+        &s.token_address,
+    );
+    mint_tokens(&s, &buyer, 1_000_000_i128 * listed_shares as i128);
+
+    s.contract_client
+        .mint_shares(&s.admin, &property_id, &recipient, &listed_shares);
+    assert_eq!(
+        s.contract_client.get_total_shares(&property_id),
+        listed_shares
+    );
+    assert_eq!(
+        available_shares(&s.env, &s.contract_address, property_id),
+        0
+    );
+
+    s.contract_client
+        .purchase_shares(&buyer, &property_id, &1_u64, &s.token_address);
+}
+
+#[test]
+fn test_mint_one_share_beyond_inventory_fails_without_mutation() {
+    let (env, client, admin) = setup_token_test();
+    let recipient = Address::generate(&env);
+    list_property_for_shares(&client, &admin, 7, 100, &Address::generate(&env));
+
+    client.mint_shares(&admin, &7_u64, &recipient, &99_u64);
+    let insufficient = Err(Ok(Error::from_contract_error(
+        ContractError::InsufficientSharesAvailable as u32,
+    )));
+    assert_eq!(
+        client.try_mint_shares(&admin, &7_u64, &recipient, &2_u64),
+        insufficient
+    );
+    assert_eq!(
+        client.try_mint_shares(&admin, &7_u64, &recipient, &101_u64),
+        insufficient
+    );
+    assert_eq!(client.get_total_shares(&7), 99);
+    assert_eq!(client.get_balance(&7, &recipient), 99);
+    assert_eq!(available_shares(&env, &client.address, 7), 1);
+
+    client.mint_shares(&admin, &7_u64, &recipient, &1_u64);
+    assert_eq!(client.get_total_shares(&7), 100);
+    assert_eq!(available_shares(&env, &client.address, 7), 0);
+    assert_eq!(
+        client.try_mint_shares(&admin, &7_u64, &recipient, &1_u64),
+        insufficient
+    );
+}
+
+#[test]
+fn test_mixed_mints_and_purchases_never_exceed_listed_supply() {
+    let s = setup();
+    let recipient = Address::generate(&s.env);
+    let buyer = Address::generate(&s.env);
+    let property_id = 43_u64;
+    let listed_shares = 100_u64;
+    list_property_for_shares(
+        &s.contract_client,
+        &s.admin,
+        property_id,
+        listed_shares,
+        &s.token_address,
+    );
+    mint_tokens(&s, &buyer, 100_000_000_i128);
+
+    let mut minted = 0_u64;
+    let mut purchased = 0_u64;
+    for (mint, buy) in [(10_u64, 0_u64), (0, 15), (25, 0), (0, 30), (20, 0)] {
+        if mint > 0 {
+            s.contract_client
+                .mint_shares(&s.admin, &property_id, &recipient, &mint);
+            minted += mint;
+        }
+        if buy > 0 {
+            s.contract_client
+                .purchase_shares(&buyer, &property_id, &buy, &s.token_address);
+            purchased += buy;
+        }
+        assert_eq!(
+            s.contract_client.get_total_shares(&property_id),
+            minted + purchased
+        );
+        assert!(s.contract_client.get_total_shares(&property_id) <= listed_shares);
+        assert_eq!(
+            available_shares(&s.env, &s.contract_address, property_id),
+            listed_shares - minted - purchased
+        );
+    }
+    assert_eq!(minted + purchased, listed_shares);
+    assert_eq!(
+        s.contract_client
+            .try_mint_shares(&s.admin, &property_id, &recipient, &1_u64),
+        Err(Ok(Error::from_contract_error(
+            ContractError::InsufficientSharesAvailable as u32
+        )))
+    );
 }
 
 // ───────────────────────────────────────────────

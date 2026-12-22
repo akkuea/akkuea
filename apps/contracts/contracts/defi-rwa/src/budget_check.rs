@@ -83,6 +83,63 @@ impl MockOracleContract {
             Asset::Other(_) => None,
         }
     }
+    /// Append a historical record for `asset` (stored oldest first).
+    pub fn push_history(env: Env, asset: Address, price: i128, timestamp: u64) {
+        let key = (Symbol::new(&env, "history"), asset);
+        let mut history: soroban_sdk::Vec<PriceData> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
+        history.push_back(PriceData { price, timestamp });
+        env.storage().persistent().set(&key, &history);
+    }
+    /// Set the history mode: 0 = newest first (default), 1 = oldest first,
+    /// 2 = return `None`.
+    pub fn set_history_mode(env: Env, mode: u32) {
+        env.storage()
+            .persistent()
+            .set(&Symbol::new(&env, "history_mode"), &mode);
+    }
+    pub fn prices(env: Env, asset: Asset, records: u32) -> Option<soroban_sdk::Vec<PriceData>> {
+        let addr = match asset {
+            Asset::Stellar(addr) => addr,
+            Asset::Other(_) => return None,
+        };
+        let mode: u32 = env
+            .storage()
+            .persistent()
+            .get(&Symbol::new(&env, "history_mode"))
+            .unwrap_or(0);
+        if mode == 2 {
+            return None;
+        }
+        let key = (Symbol::new(&env, "history"), addr);
+        let history: soroban_sdk::Vec<PriceData> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
+        let len = history.len();
+        let take = records.min(len);
+        let mut out = soroban_sdk::Vec::new(&env);
+        if mode == 1 {
+            // Oldest first: take the first `take` records.
+            for i in 0..take {
+                if let Some(rec) = history.get(i) {
+                    out.push_back(rec);
+                }
+            }
+        } else {
+            // Newest first: take the last `take` records in reverse order.
+            for i in 0..take {
+                if let Some(rec) = history.get(len - 1 - i) {
+                    out.push_back(rec);
+                }
+            }
+        }
+        Some(out)
+    }
     pub fn decimals(_env: Env) -> u32 {
         18
     }
@@ -452,6 +509,88 @@ fn budget_check_borrow() {
     );
     assert_invocation_ok!(res, "borrow");
     assert_budget(&s.env, "borrow", BUDGET_CPU_BORROW, BUDGET_MEM_BORROW);
+}
+
+#[test]
+fn budget_check_borrow_with_deviation_guard() {
+    let s = budget_setup();
+    let pool_id = String::from_str(&s.env, "DEV-POOL");
+
+    // Create collateral token
+    let collateral_admin = Address::generate(&s.env);
+    let collateral_address = s
+        .env
+        .register_stellar_asset_contract_v2(collateral_admin.clone())
+        .address()
+        .clone();
+
+    s.client.create_pool(
+        &s.admin,
+        &pool_id,
+        &String::from_str(&s.env, "Deviation Pool"),
+        &String::from_str(&s.env, "USDC"),
+        &s.token_address,
+        &750_000_000_000_000_000_i128,
+        &800_000_000_000_000_000_i128,
+        &50_000_000_000_000_000_i128,
+        &500_000_000_000_000_000_i128,
+        &1000_u32,
+    );
+
+    s.client
+        .allow_pool_collateral(&s.admin, &pool_id, &collateral_address);
+
+    // Deploy mock oracle and set prices
+    let oracle_address = s.env.register(MockOracleContract, ());
+    let oracle_client = MockOracleContractClient::new(&s.env, &oracle_address);
+    s.client.set_oracle(&oracle_address, &s.admin);
+
+    // Enable the deviation guard: 500 bps, 3 earlier records.
+    s.client
+        .set_oracle_deviation_config(&s.admin, &500_u32, &3_u32);
+
+    // Collateral latest price 2.0 with three fresh earlier records at 2.0.
+    oracle_client.set_price(&collateral_address, &(2 * PRECISION), &1000_u64);
+    for ts in [997_u64, 998, 999] {
+        oracle_client.push_history(&collateral_address, &(2 * PRECISION), &ts);
+    }
+    oracle_client.push_history(&collateral_address, &(2 * PRECISION), &1000_u64);
+
+    // Pool asset latest price 1.0 with three fresh earlier records at 1.0.
+    oracle_client.set_price(&s.token_address, &PRECISION, &1000_u64);
+    for ts in [997_u64, 998, 999] {
+        oracle_client.push_history(&s.token_address, &PRECISION, &ts);
+    }
+    oracle_client.push_history(&s.token_address, &PRECISION, &1000_u64);
+
+    // Seed pool liquidity
+    let lp = Address::generate(&s.env);
+    let sac = StellarAssetClient::new(&s.env, &s.token_address);
+    sac.mint(&lp, &100_000_000_i128);
+    s.client.deposit(&lp, &pool_id, &50_000_000_i128);
+
+    // Prepare borrower collateral
+    let borrower = Address::generate(&s.env);
+    let col_sac = StellarAssetClient::new(&s.env, &collateral_address);
+    col_sac.mint(&borrower, &100_000_000_i128);
+
+    s.env.ledger().with_mut(|li| li.timestamp = 1000);
+
+    s.env.cost_estimate().budget().reset_unlimited();
+    let res = s.client.try_borrow(
+        &borrower,
+        &pool_id,
+        &1_000_000_i128,
+        &collateral_address,
+        &10_000_000_i128,
+    );
+    assert_invocation_ok!(res, "borrow_with_deviation_guard");
+    assert_budget(
+        &s.env,
+        "borrow_with_deviation_guard",
+        BUDGET_CPU_BORROW,
+        BUDGET_MEM_BORROW,
+    );
 }
 
 #[test]

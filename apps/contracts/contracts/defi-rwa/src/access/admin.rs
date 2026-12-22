@@ -66,6 +66,10 @@ pub enum ContractError {
     CollateralAllowlistFull = 40,
     /// The requested lending pool does not exist
     PoolNotFound = 41,
+    /// Pool risk parameter is out of bounds
+    InvalidRiskParams = 42,
+    /// Interest rate model parameter is out of bounds
+    InvalidInterestModel = 43,
 }
 
 pub struct AdminControl;

@@ -6065,6 +6065,83 @@ fn test_set_pool_risk_params_validates_and_updates() {
         .unwrap();
     // outsider caught as unauthorized (caller is random, but admin check happens first)
     assert_eq!(err, ContractError::Unauthorized);
+
+    // collateral_factor <= 0
+    let err = s
+        .contract_client
+        .try_set_pool_risk_params(
+            &admin,
+            &s.pool_id,
+            &0_i128,
+            &800_000_000_000_000_000_i128,
+            &50_000_000_000_000_000_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidRiskParams);
+
+    // collateral_factor > PRECISION
+    let err = s
+        .contract_client
+        .try_set_pool_risk_params(
+            &admin,
+            &s.pool_id,
+            &(PRECISION + 1),
+            &800_000_000_000_000_000_i128,
+            &50_000_000_000_000_000_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidRiskParams);
+
+    // liquidation_threshold <= 0
+    let err = s
+        .contract_client
+        .try_set_pool_risk_params(
+            &admin,
+            &s.pool_id,
+            &700_000_000_000_000_000_i128,
+            &0_i128,
+            &50_000_000_000_000_000_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidRiskParams);
+
+    // liquidation_threshold > PRECISION
+    let err = s
+        .contract_client
+        .try_set_pool_risk_params(
+            &admin,
+            &s.pool_id,
+            &700_000_000_000_000_000_i128,
+            &(PRECISION + 1),
+            &0_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidRiskParams);
+
+    // liquidation_penalty < 0
+    let err = s
+        .contract_client
+        .try_set_pool_risk_params(
+            &admin,
+            &s.pool_id,
+            &700_000_000_000_000_000_i128,
+            &800_000_000_000_000_000_i128,
+            &-1_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidRiskParams);
+
+    // collateral_factor >= liquidation_threshold
     let err = s
         .contract_client
         .try_set_pool_risk_params(
@@ -6079,6 +6156,22 @@ fn test_set_pool_risk_params_validates_and_updates() {
         .unwrap();
     assert_eq!(err, ContractError::InvalidRiskParams);
 
+    // reserve_factor > 10_000
+    let err = s
+        .contract_client
+        .try_set_pool_risk_params(
+            &admin,
+            &s.pool_id,
+            &700_000_000_000_000_000_i128,
+            &800_000_000_000_000_000_i128,
+            &50_000_000_000_000_000_i128,
+            &10_001_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::InvalidRiskParams);
+
+    // penalty above limit
     let err = s
         .contract_client
         .try_set_pool_risk_params(
@@ -6092,6 +6185,19 @@ fn test_set_pool_risk_params_validates_and_updates() {
         .unwrap_err()
         .unwrap();
     assert_eq!(err, ContractError::InvalidRiskParams);
+
+    // penalty exactly at limit is accepted
+    s.contract_client.set_pool_risk_params(
+        &admin,
+        &s.pool_id,
+        &700_000_000_000_000_000_i128,
+        &800_000_000_000_000_000_i128,
+        &250_000_000_000_000_000_i128,
+        &10_000_u32,
+    );
+    let pool = s.contract_client.get_pool(&s.pool_id);
+    assert_eq!(pool.liquidation_penalty, 250_000_000_000_000_000);
+    assert_eq!(pool.reserve_factor, 10_000);
 
     s.contract_client.set_pool_risk_params(
         &admin,
@@ -6317,8 +6423,115 @@ fn test_lowering_liquidation_threshold_makes_position_liquidatable() {
 
 #[test]
 fn test_pool_risk_and_model_setters_emit_events() {
+    use soroban_sdk::testutils::Events;
+    use soroban_sdk::{xdr::ContractEventBody, Map, Symbol, TryFromVal, Val};
+
     let s = setup_borrow_test();
     let admin = s.admin.clone();
+
+    fn pool_updated_events(
+        env: &Env,
+        contract: &Address,
+    ) -> soroban_sdk::Vec<(String, String, i128, i128)> {
+        let mut result = soroban_sdk::Vec::new(env);
+        for event in env
+            .events()
+            .all()
+            .filter_by_contract(contract)
+            .events()
+            .iter()
+        {
+            if event.contract_id.is_none() {
+                continue;
+            }
+            let ContractEventBody::V0(body) = &event.body;
+            let mut topics = soroban_sdk::Vec::new(env);
+            for topic in body.topics.as_slice() {
+                topics.push_back(Val::try_from_val(env, topic).unwrap());
+            }
+            if topics.is_empty()
+                || Symbol::try_from_val(env, &topics.get(0).unwrap()).unwrap()
+                    != Symbol::new(env, "pool_updated")
+            {
+                continue;
+            }
+            let data: Val = Val::try_from_val(env, &body.data).unwrap();
+            let data_map: Map<Symbol, Val> = Map::try_from_val(env, &data).unwrap();
+            let get = |key: &str| data_map.get(Symbol::new(env, key)).unwrap();
+            result.push_back((
+                String::try_from_val(env, &get("pool_id")).unwrap(),
+                String::try_from_val(env, &get("parameter")).unwrap(),
+                i128::try_from_val(env, &get("old_value")).unwrap(),
+                i128::try_from_val(env, &get("new_value")).unwrap(),
+            ));
+        }
+        result
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn interest_rate_model_updated_events(
+        env: &Env,
+        contract: &Address,
+    ) -> soroban_sdk::Vec<(String, i128, i128, i128, i128, i128, i128, i128, i128)> {
+        let mut result = soroban_sdk::Vec::new(env);
+        for event in env
+            .events()
+            .all()
+            .filter_by_contract(contract)
+            .events()
+            .iter()
+        {
+            if event.contract_id.is_none() {
+                continue;
+            }
+            let ContractEventBody::V0(body) = &event.body;
+            let mut topics = soroban_sdk::Vec::new(env);
+            for topic in body.topics.as_slice() {
+                topics.push_back(Val::try_from_val(env, topic).unwrap());
+            }
+            if topics.is_empty()
+                || Symbol::try_from_val(env, &topics.get(0).unwrap()).unwrap()
+                    != Symbol::new(env, "interest_rate_model_updated")
+            {
+                continue;
+            }
+            let data: Val = Val::try_from_val(env, &body.data).unwrap();
+            let data_map: Map<Symbol, Val> = Map::try_from_val(env, &data).unwrap();
+            let get = |key: &str| data_map.get(Symbol::new(env, key)).unwrap();
+            result.push_back((
+                String::try_from_val(env, &get("pool_id")).unwrap(),
+                i128::try_from_val(env, &get("old_base_rate")).unwrap(),
+                i128::try_from_val(env, &get("old_slope1")).unwrap(),
+                i128::try_from_val(env, &get("old_slope2")).unwrap(),
+                i128::try_from_val(env, &get("old_optimal_utilization")).unwrap(),
+                i128::try_from_val(env, &get("new_base_rate")).unwrap(),
+                i128::try_from_val(env, &get("new_slope1")).unwrap(),
+                i128::try_from_val(env, &get("new_slope2")).unwrap(),
+                i128::try_from_val(env, &get("new_optimal_utilization")).unwrap(),
+            ));
+        }
+        result
+    }
+
+    s.contract_client.set_pool_risk_params(
+        &admin,
+        &s.pool_id,
+        &750_000_000_000_000_000_i128,
+        &800_000_000_000_000_000_i128,
+        &50_000_000_000_000_000_i128,
+        &2000_u32,
+    );
+    let events = pool_updated_events(&s.env, &s.contract_id);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events.get(0).unwrap(),
+        (
+            s.pool_id.clone(),
+            String::from_str(&s.env, "reserve_factor"),
+            1000_i128,
+            2000_i128
+        )
+    );
 
     s.contract_client.set_pool_risk_params(
         &admin,
@@ -6326,8 +6539,40 @@ fn test_pool_risk_and_model_setters_emit_events() {
         &700_000_000_000_000_000_i128,
         &850_000_000_000_000_000_i128,
         &60_000_000_000_000_000_i128,
-        &2000_u32,
+        &1500_u32,
     );
+    let events = pool_updated_events(&s.env, &s.contract_id);
+    assert_eq!(events.len(), 4);
+    let expected = soroban_sdk::vec![
+        &s.env,
+        (
+            s.pool_id.clone(),
+            String::from_str(&s.env, "collateral_factor"),
+            750_000_000_000_000_000_i128,
+            700_000_000_000_000_000_i128
+        ),
+        (
+            s.pool_id.clone(),
+            String::from_str(&s.env, "liquidation_threshold"),
+            800_000_000_000_000_000_i128,
+            850_000_000_000_000_000_i128
+        ),
+        (
+            s.pool_id.clone(),
+            String::from_str(&s.env, "liquidation_penalty"),
+            50_000_000_000_000_000_i128,
+            60_000_000_000_000_000_i128
+        ),
+        (
+            s.pool_id.clone(),
+            String::from_str(&s.env, "reserve_factor"),
+            2000_i128,
+            1500_i128
+        ),
+    ];
+    for (index, event) in expected.iter().enumerate() {
+        assert_eq!(events.get(index as u32).unwrap(), event);
+    }
 
     let model = InterestRateModel {
         base_rate: 10_000_000_000_000_000,
@@ -6337,12 +6582,29 @@ fn test_pool_risk_and_model_setters_emit_events() {
     };
     s.contract_client
         .set_interest_rate_model(&admin, &s.pool_id, &model);
+    let events = interest_rate_model_updated_events(&s.env, &s.contract_id);
+    assert_eq!(events.len(), 1);
+    let default = InterestRateModel::default();
+    assert_eq!(
+        events.get(0).unwrap(),
+        (
+            s.pool_id.clone(),
+            default.base_rate,
+            default.slope1,
+            default.slope2,
+            default.optimal_utilization,
+            model.base_rate,
+            model.slope1,
+            model.slope2,
+            model.optimal_utilization,
+        )
+    );
 
     let pool = s.contract_client.get_pool(&s.pool_id);
     assert_eq!(pool.collateral_factor, 700_000_000_000_000_000);
     assert_eq!(pool.liquidation_threshold, 850_000_000_000_000_000);
     assert_eq!(pool.liquidation_penalty, 60_000_000_000_000_000);
-    assert_eq!(pool.reserve_factor, 2000);
+    assert_eq!(pool.reserve_factor, 1500);
     let stored = s.contract_client.get_interest_rate_model(&s.pool_id);
     assert_eq!(stored.base_rate, model.base_rate);
 }

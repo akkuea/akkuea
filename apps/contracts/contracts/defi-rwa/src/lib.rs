@@ -667,9 +667,9 @@ impl PropertyTokenContract {
         liquidation_penalty: i128,
         close_factor: i128,
         reserve_factor: u32,
-    ) {
+    ) -> Result<(), ContractError> {
         ttl::extend_instance(&env);
-        require_admin(&env, &admin);
+        require_lending_admin(&env, &admin)?;
         PauseControl::require_not_paused(&env).unwrap_or_else(|e| panic_with_error!(&env, e));
         if PoolStorage::exists(&env, &pool_id) {
             panic!("pool already exists");
@@ -1506,6 +1506,108 @@ impl PropertyTokenContract {
         PoolStorage::get_min_position_debt(&env, &pool_id)
     }
 
+    /// Update risk parameters for an existing pool.
+    ///
+    /// Accrues interest with the old reserve factor before applying changes.
+    pub fn set_pool_risk_params(
+        env: Env,
+        caller: Address,
+        pool_id: String,
+        collateral_factor: i128,
+        liquidation_threshold: i128,
+        liquidation_penalty: i128,
+        reserve_factor: u32,
+    ) -> Result<(), ContractError> {
+        require_lending_admin(&env, &caller)?;
+        let mut pool = PoolStorage::get(&env, &pool_id).ok_or(ContractError::PoolNotFound)?;
+        validate_risk_params(
+            collateral_factor,
+            liquidation_threshold,
+            liquidation_penalty,
+            pool.close_factor,
+            reserve_factor,
+        )?;
+
+        accrue_interest_internal(&env, &pool_id)?;
+
+        let old_collateral_factor = pool.collateral_factor;
+        let old_liquidation_threshold = pool.liquidation_threshold;
+        let old_liquidation_penalty = pool.liquidation_penalty;
+        let old_reserve_factor = pool.reserve_factor;
+
+        pool.collateral_factor = collateral_factor;
+        pool.liquidation_threshold = liquidation_threshold;
+        pool.liquidation_penalty = liquidation_penalty;
+        pool.reserve_factor = reserve_factor;
+        PoolStorage::set(&env, &pool);
+
+        if old_collateral_factor != collateral_factor {
+            LendingEvents::pool_updated(
+                &env,
+                pool_id.clone(),
+                String::from_str(&env, "collateral_factor"),
+                old_collateral_factor,
+                collateral_factor,
+            );
+        }
+        if old_liquidation_threshold != liquidation_threshold {
+            LendingEvents::pool_updated(
+                &env,
+                pool_id.clone(),
+                String::from_str(&env, "liquidation_threshold"),
+                old_liquidation_threshold,
+                liquidation_threshold,
+            );
+        }
+        if old_liquidation_penalty != liquidation_penalty {
+            LendingEvents::pool_updated(
+                &env,
+                pool_id.clone(),
+                String::from_str(&env, "liquidation_penalty"),
+                old_liquidation_penalty,
+                liquidation_penalty,
+            );
+        }
+        if old_reserve_factor != reserve_factor {
+            LendingEvents::pool_updated(
+                &env,
+                pool_id,
+                String::from_str(&env, "reserve_factor"),
+                old_reserve_factor as i128,
+                reserve_factor as i128,
+            );
+        }
+        Ok(())
+    }
+
+    /// Update the interest rate model for an existing pool.
+    ///
+    /// Accrues interest with the old model before applying changes.
+    pub fn set_interest_rate_model(
+        env: Env,
+        caller: Address,
+        pool_id: String,
+        model: InterestRateModel,
+    ) -> Result<(), ContractError> {
+        require_lending_admin(&env, &caller)?;
+        if !PoolStorage::exists(&env, &pool_id) {
+            return Err(ContractError::PoolNotFound);
+        }
+        validate_interest_rate_model(&model)?;
+
+        accrue_interest_internal(&env, &pool_id)?;
+        let old_model = InterestStorage::get_model(&env, &pool_id);
+        InterestStorage::set_model(&env, &pool_id, &model);
+        LendingEvents::interest_rate_model_updated(&env, pool_id, old_model, model);
+        Ok(())
+    }
+
+    /// Return the interest rate model for a pool.
+    pub fn get_interest_rate_model(env: Env, pool_id: String) -> InterestRateModel {
+        PoolStorage::get(&env, &pool_id).expect("pool not found");
+        InterestStorage::get_model(&env, &pool_id)
+    }
+
     /// Add `asset` to the collateral allowlist for `pool_id`.
     ///
     /// * `caller`  - Must be the contract admin.
@@ -1522,7 +1624,7 @@ impl PropertyTokenContract {
         asset: Address,
     ) -> Result<(), ContractError> {
         ttl::extend_instance(&env);
-        require_admin(&env, &caller);
+        require_lending_admin(&env, &caller)?;
         if !PoolStorage::exists(&env, &pool_id) {
             return Err(ContractError::PoolNotFound);
         }
@@ -1547,7 +1649,7 @@ impl PropertyTokenContract {
         asset: Address,
     ) -> Result<(), ContractError> {
         ttl::extend_instance(&env);
-        require_admin(&env, &caller);
+        require_lending_admin(&env, &caller)?;
         if !PoolStorage::exists(&env, &pool_id) {
             return Err(ContractError::PoolNotFound);
         }

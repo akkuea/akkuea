@@ -31,6 +31,7 @@ const bought = (id: string, buyer: string): GameEvent => ({
   ...base(id),
   type: "PropertyBought",
   buyer,
+  seller: OTHER_PLAYER,
   price: "1500",
 });
 

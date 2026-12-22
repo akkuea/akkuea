@@ -3,6 +3,7 @@ import type {
   GameEvent,
   PropertyBoughtEvent,
   PropertyListedEvent,
+  PropertyListingCancelledEvent,
   PropertyTransferredEvent,
   RentCollectedEvent,
 } from "@akkuea/shared";
@@ -45,7 +46,7 @@ function parseEvent(raw: SorobanRpc.Api.EventResponse): GameEvent | null {
   // scValToNative decodes the full 128-bit integer and the G/C strkey form of
   // an address; reading the raw XDR parts loses the high bits and yields
   // base64 XDR for addresses.
-  const str = (v: xdr.ScVal | null): string => {
+  const str = (v: xdr.ScVal | null | undefined): string => {
     if (!v) return "";
     const native: unknown = scValToNative(v);
     if (
@@ -58,42 +59,94 @@ function parseEvent(raw: SorobanRpc.Api.EventResponse): GameEvent | null {
     return "";
   };
 
+  // Read a map-valued event data payload into a native object.
+  const dataObj = (): Record<string, unknown> | null => {
+    try {
+      const native: unknown = scValToNative(raw.value);
+      if (native && typeof native === "object" && !Array.isArray(native)) {
+        return native as Record<string, unknown>;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  };
+
   switch (eventType) {
-    case "PropertyBought":
+    case "PropertyBought": {
+      // topics: [PropertyBought, tileId, buyer, seller], data: price (i128)
       return {
         ...base,
         type: "PropertyBought",
         tileId: str(topics[1]),
         buyer: str(topics[2]),
-        price: str(topics[3]),
+        seller: str(topics[3]),
+        price: str(raw.value),
       } satisfies PropertyBoughtEvent;
+    }
 
-    case "PropertyListed":
+    case "PropertyListed": {
+      // topics: [PropertyListed, tileId, seller], data: price (i128)
       return {
         ...base,
         type: "PropertyListed",
         tileId: str(topics[1]),
         seller: str(topics[2]),
-        askPrice: str(topics[3]),
+        askPrice: str(raw.value),
       } satisfies PropertyListedEvent;
+    }
 
-    case "PropertyTransferred":
+    case "PropertyListingCancelled": {
+      // topics: [PropertyListingCancelled, tileId, seller], data: void
       return {
         ...base,
-        type: "PropertyTransferred",
+        type: "PropertyListingCancelled",
         tileId: str(topics[1]),
-        from: str(topics[2]),
-        to: str(topics[3]),
-      } satisfies PropertyTransferredEvent;
+        seller: str(topics[2]),
+      } satisfies PropertyListingCancelledEvent;
+    }
 
-    case "RentCollected":
+    case "claimed": {
+      // game-engine: topics: [claimed, caller(owner), property_id(tileId)], data: income
       return {
         ...base,
         type: "RentCollected",
-        tileId: str(topics[1]),
-        owner: str(topics[2]),
-        amount: str(topics[3]),
+        tileId: str(topics[2]),
+        owner: str(topics[1]),
+        amount: str(raw.value),
       } satisfies RentCollectedEvent;
+    }
+
+    case "transfer_event": {
+      // game-property-nft: topics: [transfer_event], data: {from, to, id}
+      const obj = dataObj();
+      const tileId = obj && obj.id !== undefined ? String(obj.id) : "";
+      const fromVal = obj ? obj.from : null;
+      const toVal = obj ? obj.to : null;
+      const from =
+        fromVal === null || fromVal === undefined
+          ? ""
+          : typeof fromVal === "string" ||
+              typeof fromVal === "number" ||
+              typeof fromVal === "bigint"
+            ? String(fromVal)
+            : "";
+      const to =
+        toVal === null || toVal === undefined
+          ? ""
+          : typeof toVal === "string" ||
+              typeof toVal === "number" ||
+              typeof toVal === "bigint"
+            ? String(toVal)
+            : "";
+      return {
+        ...base,
+        type: "PropertyTransferred",
+        tileId,
+        from,
+        to,
+      } satisfies PropertyTransferredEvent;
+    }
 
     default:
       return null;

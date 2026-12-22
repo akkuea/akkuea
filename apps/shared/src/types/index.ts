@@ -86,6 +86,7 @@ export type {
   PaginatedGameEvents,
   PropertyBoughtEvent,
   PropertyListedEvent,
+  PropertyListingCancelledEvent,
   PropertyTransferredEvent,
   RentCollectedEvent,
 } from "./game-events.js";

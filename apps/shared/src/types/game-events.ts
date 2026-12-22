@@ -1,4 +1,4 @@
-/** Typed Soroban game events emitted by the four Akkuea Land contracts. */
+/** Typed Soroban game events emitted by the Akkuea Land contracts. */
 
 export interface BaseGameEvent {
   /** Ledger sequence number the event was emitted in. */
@@ -19,6 +19,7 @@ export interface PropertyBoughtEvent extends BaseGameEvent {
   type: "PropertyBought";
   tileId: string;
   buyer: string;
+  seller: string;
   price: string; // stroops as string to avoid BigInt serialisation issues
 }
 
@@ -27,6 +28,12 @@ export interface PropertyListedEvent extends BaseGameEvent {
   tileId: string;
   seller: string;
   askPrice: string;
+}
+
+export interface PropertyListingCancelledEvent extends BaseGameEvent {
+  type: "PropertyListingCancelled";
+  tileId: string;
+  seller: string;
 }
 
 export interface PropertyTransferredEvent extends BaseGameEvent {
@@ -46,6 +53,7 @@ export interface RentCollectedEvent extends BaseGameEvent {
 export type GameEvent =
   | PropertyBoughtEvent
   | PropertyListedEvent
+  | PropertyListingCancelledEvent
   | PropertyTransferredEvent
   | RentCollectedEvent;
 

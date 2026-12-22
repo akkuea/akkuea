@@ -14,6 +14,7 @@ import { CreatePoolDto } from '../dto/lending.dto';
 import { positionService } from '../services/PositionService';
 import { isLiquidatorAuthorized } from '../utils/liquidatorAuth';
 import { contractIdSchema } from '@akkuea/shared';
+import { internalKeyAuth } from './internalOperations';
 
 const poolQuerySchema = paginationQuerySchema.extend({
   asset: z.string().optional(),

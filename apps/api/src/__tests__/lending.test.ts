@@ -33,6 +33,18 @@ process.env.STELLAR_ADMIN_SECRET = `S${'A'.repeat(55)}`;
 const TEST_WALLET = 'GCO5CVUVFNX4KZQMYCALTJ5QSG6USOVLFQ74AQCCX7TGJKBNZ33KC5ZC'; // Unique wallet for lending tests
 const VALID_CONTRACT_ID = StrKey.encodeContract(Buffer.alloc(32));
 const MALFORMED_CONTRACT_ID = VALID_CONTRACT_ID.slice(0, -1) + 'A';
+const TEST_CONTRACT_ID = 'CBFQV2RY5VHVFU3HT2I72FLXWY5YNZC37LWJSOZQCX45B76NBO4YZHM4';
+
+const validPoolBody = {
+  name: 'USDC Lending Pool',
+  asset: 'USDC',
+  assetAddress: TEST_CONTRACT_ID,
+  collateralFactor: '0.75',
+  liquidationThreshold: '0.80',
+  liquidationPenalty: '0.05',
+  closeFactor: '0.5',
+  reserveFactor: 1000,
+};
 
 describe('Lending DTO Validation', () => {
   describe('CreatePoolDto', () => {

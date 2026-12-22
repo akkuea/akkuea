@@ -38,6 +38,8 @@ const REFRESHED_BALANCE = "1234";
 // ── Module mocks - must be declared before importing the module under test ──
 
 // Mock the soroban-tx helpers so no network calls are made
+const mockFetchLandBalance = vi.fn().mockResolvedValue(REFRESHED_BALANCE);
+
 mock.module("@/lib/soroban-tx", () => ({
   buildBuyFromTreasuryXdr: vi.fn().mockResolvedValue(MOCK_UNSIGNED_XDR),
   buildBuyFromPlayerXdr: vi.fn().mockResolvedValue(MOCK_UNSIGNED_XDR),
@@ -47,6 +49,7 @@ mock.module("@/lib/soroban-tx", () => ({
   buildClaimIncomeXdr: vi.fn().mockResolvedValue(MOCK_UNSIGNED_XDR),
   submitSorobanTx: vi.fn().mockResolvedValue(MOCK_TX_HASH),
   waitForSorobanTx: vi.fn().mockResolvedValue("success"),
+  fetchLandBalance: mockFetchLandBalance,
   propertyIdToU32: (propertyId: string) => {
     const match = /^prop-(\d+)-(\d+)$/.exec(propertyId);
     if (match) return Number(match[1]) * 20 + Number(match[2]);

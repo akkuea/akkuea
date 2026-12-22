@@ -1,22 +1,14 @@
 "use client";
 
 import { z } from "zod";
-import { contractIdSchema } from "@akkuea/shared";
+import { collateralAssetSchema, type CollateralAsset } from "@akkuea/shared";
 
-export interface CollateralAsset {
-  symbol: string;
-  contractId: string;
-}
-
-const collateralAssetEntrySchema = z.object({
-  symbol: z.string().min(1, "Asset symbol is required").max(20),
-  contractId: contractIdSchema,
-});
+export type { CollateralAsset };
 
 function parseCollateralAssets(value: string | undefined): CollateralAsset[] {
   if (!value) return [];
   try {
-    return z.array(collateralAssetEntrySchema).parse(JSON.parse(value));
+    return z.array(collateralAssetSchema).parse(JSON.parse(value));
   } catch {
     return [];
   }

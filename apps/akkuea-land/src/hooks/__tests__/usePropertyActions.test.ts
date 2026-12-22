@@ -15,15 +15,7 @@
 // and axe.run calls must use the same realm or axe rejects the container.
 import { ensureSharedDom } from "@/test/setupJsdom";
 
-import {
-  describe,
-  it,
-  expect,
-  vi,
-  mock,
-  beforeEach,
-  afterEach,
-} from "bun:test";
+import { describe, it, expect, vi, beforeEach, afterEach } from "bun:test";
 
 // ── Shared mock data ─────────────────────────────────────────────────────────
 
@@ -40,7 +32,7 @@ const REFRESHED_BALANCE = "1234";
 // Mock the soroban-tx helpers so no network calls are made
 const mockFetchLandBalance = vi.fn().mockResolvedValue(REFRESHED_BALANCE);
 
-mock.module("@/lib/soroban-tx", () => ({
+vi.mock("@/lib/soroban-tx", () => ({
   buildBuyFromTreasuryXdr: vi.fn().mockResolvedValue(MOCK_UNSIGNED_XDR),
   buildBuyFromPlayerXdr: vi.fn().mockResolvedValue(MOCK_UNSIGNED_XDR),
   buildImprovePropertyXdr: vi.fn().mockResolvedValue(MOCK_UNSIGNED_XDR),
@@ -50,12 +42,6 @@ mock.module("@/lib/soroban-tx", () => ({
   submitSorobanTx: vi.fn().mockResolvedValue(MOCK_TX_HASH),
   waitForSorobanTx: vi.fn().mockResolvedValue("success"),
   fetchLandBalance: mockFetchLandBalance,
-  propertyIdToU32: (propertyId: string) => {
-    const match = /^prop-(\d+)-(\d+)$/.exec(propertyId);
-    if (match) return Number(match[1]) * 20 + Number(match[2]);
-    if (/^\d+$/.test(propertyId)) return Number(propertyId);
-    throw new Error(`Invalid property ID: ${propertyId}`);
-  },
   NETWORK_PASSPHRASE: "Test SDF Network ; September 2015",
   TREASURY_ADDRESS: TREASURY,
 }));
@@ -64,13 +50,16 @@ mock.module("@/lib/soroban-tx", () => ({
 const mockSignTransaction = vi
   .fn()
   .mockResolvedValue({ signedTxXdr: MOCK_SIGNED_XDR });
+
 const mockGetWalletKit = vi.fn(() => ({
   signTransaction: mockSignTransaction,
 }));
+
 const mockInitializeWalletKit = vi.fn();
 const mockResetWalletKit = vi.fn();
 
-mock.module("@/lib/walletKit", () => ({
+vi.mock("@/lib/walletKit", () => ({
+  connectWalletKit: vi.fn(),
   getWalletKit: mockGetWalletKit,
   initializeWalletKit: mockInitializeWalletKit,
   resetWalletKit: mockResetWalletKit,

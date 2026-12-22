@@ -15,7 +15,7 @@
 // and axe.run calls must use the same realm or axe rejects the container.
 import { ensureSharedDom } from "@/test/setupJsdom";
 
-import { describe, it, expect, vi, mock, beforeEach } from "bun:test";
+import { describe, it, expect, vi, beforeEach } from "bun:test";
 
 // ── Shared mock data ─────────────────────────────────────────────────────────
 
@@ -29,7 +29,7 @@ const mockConnectWalletKit = vi.fn();
 const mockGetWalletKit = vi.fn();
 const mockResetWalletKit = vi.fn();
 
-mock.module("@/lib/walletKit", () => ({
+vi.mock("@/lib/walletKit", () => ({
   connectWalletKit: mockConnectWalletKit,
   getWalletKit: mockGetWalletKit,
   resetWalletKit: mockResetWalletKit,
@@ -39,7 +39,7 @@ const mockFetchLandBalance = vi.fn();
 const mockSubmitSorobanTx = vi.fn();
 const mockWaitForSorobanTx = vi.fn();
 
-mock.module("@/lib/soroban-tx", () => ({
+vi.mock("@/lib/soroban-tx", () => ({
   fetchLandBalance: mockFetchLandBalance,
   submitSorobanTx: mockSubmitSorobanTx,
   waitForSorobanTx: mockWaitForSorobanTx,

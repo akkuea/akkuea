@@ -40,7 +40,7 @@ const CONNECTED_ADDRESS =
 const MOCK_UNSIGNED_XDR = "AAAA_UNSIGNED_XDR_BASE64==";
 
 const mockBuildFaucetClaimXdr = vi.fn().mockResolvedValue(MOCK_UNSIGNED_XDR);
-mock.module("@/lib/soroban-tx", () => ({
+vi.mock("@/lib/soroban-tx", () => ({
   buildFaucetClaimXdr: mockBuildFaucetClaimXdr,
 }));
 
@@ -54,7 +54,7 @@ const mockUseGameWallet = vi.fn(
     signAndSubmitTx: mockSignAndSubmitTx,
   }),
 );
-mock.module("@/hooks/useGameWallet", () => ({
+vi.mock("@/hooks/useGameWallet", () => ({
   useGameWallet: mockUseGameWallet,
 }));
 

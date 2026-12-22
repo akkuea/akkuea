@@ -11,3 +11,7 @@
 
 GHSA-mrhx-c7xc-m3w5  # zod (high) - can exhaust memory while validating oversized constrained collections - patched only in 4.6.6; zod 3 is direct in api, shared, webapp and land and transitive via privy, scalar, reown and eslint-plugin-react-hooks; remove once the zod 4 migration (#1290) and those dependencies move off zod 3
 GHSA-qr28-fpjm-wq7f  # decode-uri-component (high) - quadratic DoS decoding percent-encoded runs - patched only in ESM-only 0.5.1; transitive via @privy-io/react-auth 2 -> @walletconnect/utils 2.21 -> query-string 7.1.3 (CJS require, override breaks it); remove with the Privy 3 upgrade
+
+GHSA-42h4-gpjh-8xhf  # domutils (high) - transitive via @storybook/nextjs -> html-webpack-plugin -> pretty-error -> renderkid -> htmlparser2; remove when storybook/html-webpack-plugin stack is upgraded
+GHSA-67qx-9g9r-35qr  # domutils (high) - transitive via @storybook/nextjs -> html-webpack-plugin -> pretty-error -> renderkid -> htmlparser2; remove when storybook/html-webpack-plugin stack is upgraded
+GHSA-mc5p-3gj7-h877  # es-toolkit (high) - transitive via recharts and walletconnect stacks; remove when upstream dependencies move to a patched es-toolkit version

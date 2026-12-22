@@ -66,10 +66,7 @@ export class DefiLendingContractClient {
     );
   }
 
-  createPool(
-    args: CreatePoolArgs,
-    options?: MethodOptions,
-  ): Promise<AssembledTransaction<null>> {
+  createPool(args: CreatePoolArgs, options?: MethodOptions) {
     return this.client.create_pool(
       {
         admin: args.admin,

@@ -267,6 +267,9 @@ fn mint_tokens(setup: &TestSetup, to: &Address, amount: i128) {
 
 struct BorrowTestSetup<'a> {
     env: Env,
+    #[allow(dead_code)]
+    admin: Address,
+    #[allow(dead_code)]
     contract_id: Address,
     contract_client: PropertyTokenContractClient<'a>,
     borrower: Address,
@@ -345,6 +348,7 @@ fn setup_borrow_test() -> BorrowTestSetup<'static> {
 
     BorrowTestSetup {
         env,
+        admin,
         contract_id,
         contract_client,
         borrower,
@@ -384,23 +388,27 @@ fn test_create_pool_duplicate() {
 }
 
 #[test]
-#[should_panic(expected = "only admin")]
 fn test_create_pool_unauthorized() {
     let s = setup();
     let non_admin = Address::generate(&s.env);
     let pool_id = String::from_str(&s.env, "BAD-POOL");
-    s.contract_client.create_pool(
-        &non_admin,
-        &pool_id,
-        &String::from_str(&s.env, "Bad Pool"),
-        &String::from_str(&s.env, "BAD"),
-        &s.token_address,
-        &750_000_000_000_000_000_i128,
-        &800_000_000_000_000_000_i128,
-        &50_000_000_000_000_000_i128,
-        &500_000_000_000_000_000_i128,
-        &1000_u32,
-    );
+    let err = s
+        .contract_client
+        .try_create_pool(
+            &non_admin,
+            &pool_id,
+            &String::from_str(&s.env, "Bad Pool"),
+            &String::from_str(&s.env, "BAD"),
+            &s.token_address,
+            &750_000_000_000_000_000_i128,
+            &800_000_000_000_000_000_i128,
+            &50_000_000_000_000_000_i128,
+            &500_000_000_000_000_000_i128,
+            &1000_u32,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::Unauthorized);
 }
 
 // ─── Deposit ───────────────────────────────────

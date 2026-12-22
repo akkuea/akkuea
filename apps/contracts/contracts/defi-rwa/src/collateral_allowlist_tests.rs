@@ -413,21 +413,27 @@ fn duplicate_add_and_missing_remove_are_noops_and_events_match() {
 }
 
 #[test]
-#[should_panic(expected = "only admin")]
 fn non_admin_cannot_allow_pool_collateral() {
     let s = setup();
     let stranger = Address::generate(&s.env);
-    s.client
-        .allow_pool_collateral(&stranger, &s.pool_id, &s.collateral);
+    let err = s
+        .client
+        .try_allow_pool_collateral(&stranger, &s.pool_id, &s.collateral)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::Unauthorized);
 }
 
 #[test]
-#[should_panic(expected = "only admin")]
 fn non_admin_cannot_disallow_pool_collateral() {
     let s = setup();
     let stranger = Address::generate(&s.env);
-    s.client
-        .disallow_pool_collateral(&stranger, &s.pool_id, &s.collateral);
+    let err = s
+        .client
+        .try_disallow_pool_collateral(&stranger, &s.pool_id, &s.collateral)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ContractError::Unauthorized);
 }
 
 #[test]

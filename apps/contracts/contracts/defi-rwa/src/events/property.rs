@@ -27,6 +27,32 @@ pub struct ShareTransfer {
     pub amount: i128,
 }
 
+/// Emitted when shares are minted
+#[contractevent]
+pub struct SharesMinted {
+    pub property_id: String,
+    pub to: Address,
+    pub amount: i128,
+    pub total_shares: i128,
+}
+
+/// Emitted when shares are burned
+#[contractevent]
+pub struct SharesBurned {
+    pub property_id: String,
+    pub from: Address,
+    pub amount: i128,
+    pub total_shares: i128,
+}
+
+/// Emitted when a property is activated or deactivated
+#[contractevent]
+pub struct PropertyStatusChanged {
+    pub property_id: String,
+    pub active: bool,
+    pub by: Address,
+}
+
 /// Emitted when shares are purchased from pool
 #[contractevent]
 pub struct SharePurchase {
@@ -108,6 +134,50 @@ impl PropertyEvents {
             from,
             to,
             amount,
+        }
+        .publish(env);
+    }
+
+    /// Emitted when shares are minted
+    pub fn shares_minted(
+        env: &Env,
+        property_id: String,
+        to: Address,
+        amount: i128,
+        total_shares: i128,
+    ) {
+        SharesMinted {
+            property_id,
+            to,
+            amount,
+            total_shares,
+        }
+        .publish(env);
+    }
+
+    /// Emitted when shares are burned
+    pub fn shares_burned(
+        env: &Env,
+        property_id: String,
+        from: Address,
+        amount: i128,
+        total_shares: i128,
+    ) {
+        SharesBurned {
+            property_id,
+            from,
+            amount,
+            total_shares,
+        }
+        .publish(env);
+    }
+
+    /// Emitted when a property is activated or deactivated
+    pub fn property_status_changed(env: &Env, property_id: String, active: bool, by: Address) {
+        PropertyStatusChanged {
+            property_id,
+            active,
+            by,
         }
         .publish(env);
     }

@@ -130,9 +130,9 @@ describe("Lending API", () => {
     it("borrows from pool", async () => {
       const borrowPayload = {
         userAddress: VALID_STELLAR_ADDRESS,
-        collateralAmount: 10000,
+        collateralAmount: "10000",
         collateralAsset: VALID_STELLAR_ADDRESS,
-        borrowAmount: 5000,
+        borrowAmount: "5000",
       };
 
       const mockResponse = createBorrowPosition({

@@ -18,6 +18,26 @@ import {
 
 export type PurchaseNetwork = "testnet" | "mainnet";
 
+export type PurchaseInclusionStatus = "SUCCESS" | "FAILED" | "UNKNOWN";
+
+/**
+ * Thrown when a transaction was submitted and has a hash, but it is not yet
+ * included on-chain. Carries the original hash so the caller can retry
+ * confirmation instead of preparing and submitting a new purchase.
+ */
+export class PurchaseNotConfirmedError extends Error {
+  readonly hash: string;
+
+  constructor(hash: string, message?: string) {
+    super(
+      message ??
+        `The network has not included transaction ${hash} yet. Wait for it to confirm, then try again.`,
+    );
+    this.name = "PurchaseNotConfirmedError";
+    this.hash = hash;
+  }
+}
+
 /** How many times submission is polled for inclusion before giving up. */
 const GET_TRANSACTION_ATTEMPTS = 10;
 const GET_TRANSACTION_DELAY_MS = 1000;
@@ -98,10 +118,24 @@ export async function submitSignedPurchase(
     );
   }
   if (outcome === "UNKNOWN") {
-    throw new Error(
-      `The network has not included transaction ${hash} yet. Wait for it to confirm, then try again.`,
-    );
+    throw new PurchaseNotConfirmedError(hash);
   }
 
   return { hash };
+}
+
+/**
+ * Re-checks whether an already-submitted purchase transaction is included
+ * on-chain. Used before retrying confirmation for a known hash; it never
+ * prepares, signs or submits a new transaction.
+ */
+export async function checkPurchaseTransactionInclusion(
+  hash: string,
+  network: PurchaseNetwork,
+): Promise<PurchaseInclusionStatus> {
+  const rpcUrl = purchaseRpcUrl(network);
+  const server = new SorobanRpc.Server(rpcUrl, {
+    allowHttp: rpcUrl.startsWith("http://"),
+  });
+  return waitForTransaction(server, hash);
 }

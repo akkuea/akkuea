@@ -13,7 +13,7 @@ import { ApiError } from '../errors/ApiError';
 import { CreatePoolDto, LiquidateDto, ContractPoolLinkDto } from '../dto/lending.dto';
 import { positionService } from '../services/PositionService';
 import { isLiquidatorAuthorized } from '../utils/liquidatorAuth';
-import { isInternalOperationsAuthorized } from '../utils/internalOperationsAuth';
+import { contractIdSchema } from '@akkuea/shared';
 import { internalKeyAuth } from './internalOperations';
 
 const poolQuerySchema = paginationQuerySchema.extend({
@@ -86,7 +86,7 @@ const withdrawSchema = z.object({
 const borrowSchema = z.object({
   borrowAmount: z.string().regex(/^\d+(\.\d+)?$/, 'Must be a positive decimal string'),
   collateralAmount: z.string().regex(/^\d+(\.\d+)?$/, 'Must be a positive decimal string'),
-  collateralAsset: stellarAddressSchema,
+  collateralAsset: contractIdSchema,
 });
 
 const repaySchema = z.object({
@@ -235,6 +235,7 @@ export const lendingRoutes = new Elysia({ prefix: '/lending' })
   )
 
   // POST /pools/:id/deposit - Deposit into pool (auth required)
+  .use(idempotency)
   .group('', (app) =>
     app
       .use(validate({ body: depositSchema }))
@@ -263,7 +264,6 @@ export const lendingRoutes = new Elysia({ prefix: '/lending' })
   )
 
   // POST /pools/:id/borrow - Borrow from pool (auth required)
-  .use(idempotency)
   .group('', (app) =>
     app
       .use(validate({ body: borrowSchema }))
@@ -279,7 +279,6 @@ export const lendingRoutes = new Elysia({ prefix: '/lending' })
   )
 
   // POST /pools/:id/repay - Repay loan (auth required)
-  .use(idempotency)
   .group('', (app) =>
     app
       .use(validate({ body: repaySchema }))

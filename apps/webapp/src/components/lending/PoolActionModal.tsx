@@ -12,13 +12,14 @@ import {
 } from "lucide-react";
 import type { LendingPool } from "@akkuea/shared";
 import { Modal, Badge, Button, Toggle } from "@/components/ui";
-import { Form, FormInput } from "@/components/forms";
+import { Form, FormInput, FormSelect } from "@/components/forms";
 import {
   createLendingActionSchema,
   type LendingActionFormValues,
 } from "@/schemas/forms";
 import { lendingApi } from "@/services/api";
 import { formatAssetAmount } from "@/lib/utils";
+import { getCollateralAssets } from "@/lib/collateral-assets";
 import type { OptimisticAction } from "@/hooks/useLendingPools";
 
 export type PoolAction = "supply" | "borrow" | "withdraw" | "repay";
@@ -166,6 +167,8 @@ export function PoolActionModal({
   const [txHash, setTxHash] = useState<string | null>(null);
   const [pendingTx, setPendingTx] = useState(false);
   const [txError, setTxError] = useState<string | null>(null);
+  /** Honest success state: set once the API records the position. */
+  const [submitted, setSubmitted] = useState(false);
 
   /** The pending auto-close after a success, so it can be cancelled */
   const autoCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -206,7 +209,7 @@ export function PoolActionModal({
       case "withdraw":
         return "Withdrawal submitted successfully.";
       case "borrow":
-        return "Borrow submitted successfully.";
+        return "Position recorded";
       case "repay":
         return "Repayment submitted successfully.";
     }
@@ -219,12 +222,19 @@ export function PoolActionModal({
   const maxAmount = getActionLimit(action, pool, userDeposit, userDebt);
   const formattedLimit =
     maxAmount === null ? null : formatAssetAmount(maxAmount, pool.asset);
-  const canSubmit = Boolean(userAddress);
+  const allCollateralAssets = getCollateralAssets();
+  const collateralAssets = allCollateralAssets.filter(
+    (asset) => asset.contractId !== pool.assetAddress,
+  );
+  const canSubmit =
+    Boolean(userAddress) &&
+    (action !== "borrow" || collateralAssets.length > 0);
 
   const handleClose = () => {
     clearAutoClose();
     sessionRef.current += 1;
     setTxHash(null);
+    setSubmitted(false);
     setTxError(null);
     setPendingTx(false);
     onClose();
@@ -240,6 +250,7 @@ export function PoolActionModal({
     const amount = parseFloat(values.amount);
     const session = sessionRef.current;
     let snapshotId: string | null = null;
+    let response: unknown = null;
 
     try {
       // 1. Apply optimistic update immediately so the UI reflects the change
@@ -262,11 +273,11 @@ export function PoolActionModal({
       } else if (action === "withdraw") {
         await lendingApi.withdraw(pool.id, { userAddress, amount });
       } else if (action === "borrow") {
-        await lendingApi.borrow(pool.id, {
+        response = await lendingApi.borrow(pool.id, {
           userAddress,
-          collateralAmount: amount,
-          collateralAsset: pool.assetAddress,
-          borrowAmount: amount,
+          collateralAmount: values.collateralAmount as string,
+          collateralAsset: values.collateralAsset as string,
+          borrowAmount: values.amount,
         });
       } else {
         await lendingApi.repay(pool.id, { userAddress, amount });
@@ -283,9 +294,15 @@ export function PoolActionModal({
       // whatever is open now alone.
       if (session !== sessionRef.current) return;
 
-      setTxHash(`submitted-${Date.now()}`);
+      setPendingTx(false);
+      setSubmitted(true);
+      const realHash =
+        response != null && typeof response === "object"
+          ? ((response as { txHash?: string | null }).txHash ?? null)
+          : null;
+      setTxHash(realHash);
 
-      // Auto-close after showing the hash
+      // Auto-close after showing the success state
       clearAutoClose();
       autoCloseTimerRef.current = setTimeout(() => {
         autoCloseTimerRef.current = null;
@@ -364,8 +381,8 @@ export function PoolActionModal({
             Try Again
           </Button>
         </div>
-      ) : txHash ? (
-        /* Success state - show TX hash */
+      ) : submitted ? (
+        /* Success state - position recorded honestly; real hash only if present */
         <div className="flex flex-col items-center gap-4 py-6 text-center">
           <div className="w-14 h-14 rounded-full bg-[#00ff88]/10 border border-[#00ff88]/30 flex items-center justify-center">
             <CheckCircle2 className="w-7 h-7 text-[#00ff88]" />
@@ -375,10 +392,12 @@ export function PoolActionModal({
               Action submitted
             </p>
             <p className="text-xs text-neutral-500 mb-3">{successMessage}</p>
-            <span className="inline-flex items-center gap-1.5 text-xs text-[#ff3e00] font-mono">
-              {shortenTxHash(txHash)}
-              <ExternalLink className="w-3 h-3" aria-hidden="true" />
-            </span>
+            {txHash && (
+              <span className="inline-flex items-center gap-1.5 text-xs text-[#ff3e00] font-mono">
+                {shortenTxHash(txHash)}
+                <ExternalLink className="w-3 h-3" aria-hidden="true" />
+              </span>
+            )}
           </div>
         </div>
       ) : (
@@ -390,6 +409,7 @@ export function PoolActionModal({
               formattedLimit === null
                 ? undefined
                 : cfg.limitMessage(formattedLimit),
+            isBorrow: action === "borrow",
           })}
           defaultValues={{ amount: "", zkPrivacy: false }}
           successMessage={successMessage}
@@ -408,6 +428,16 @@ export function PoolActionModal({
                     Connect your wallet before submitting this action.
                   </div>
                 ) : null}
+
+                {action === "borrow" && collateralAssets.length === 0 && (
+                  <div
+                    className="rounded-lg border border-[#ff3e00]/40 bg-[#7c2d12]/80 p-4 text-sm text-white"
+                    role="alert"
+                  >
+                    Borrowing is unavailable for this pool. No eligible
+                    collateral assets are configured.
+                  </div>
+                )}
 
                 <div
                   className="flex items-center gap-3 p-4 bg-[#1a1a1a] border border-[#262626] rounded-lg"
@@ -431,6 +461,12 @@ export function PoolActionModal({
                   </Badge>
                 </div>
 
+                {action === "borrow" && (
+                  <p className="text-xs text-neutral-400 text-center">
+                    Collateral factor: {pool.collateralFactor}%
+                  </p>
+                )}
+
                 {/* Amount input */}
                 <FormInput<LendingActionFormValues>
                   name="amount"
@@ -446,6 +482,37 @@ export function PoolActionModal({
                   disabled={formState.isSubmitting}
                   aria-label={`Enter amount in ${pool.asset}`}
                 />
+
+                {action === "borrow" && (
+                  <>
+                    <FormSelect<LendingActionFormValues>
+                      name="collateralAsset"
+                      label="Collateral asset"
+                      hint="The token contract used as collateral. The pool's own asset is excluded."
+                      disabled={formState.isSubmitting}
+                    >
+                      <option value="" selected disabled hidden>
+                        Select a collateral asset
+                      </option>
+                      {collateralAssets.map((asset) => (
+                        <option key={asset.contractId} value={asset.contractId}>
+                          {asset.symbol}
+                        </option>
+                      ))}
+                    </FormSelect>
+                    <FormInput<LendingActionFormValues>
+                      name="collateralAmount"
+                      label="Collateral amount"
+                      type="number"
+                      placeholder="0.00"
+                      leftIcon={
+                        <Coins className="w-4 h-4" aria-hidden="true" />
+                      }
+                      disabled={formState.isSubmitting}
+                      aria-label="Enter collateral amount"
+                    />
+                  </>
+                )}
 
                 {/* ZK Privacy Toggle */}
                 <div className="p-4 bg-[#0a0a0a] border border-[#262626] rounded-lg">

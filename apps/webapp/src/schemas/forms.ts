@@ -116,26 +116,37 @@ export function createLendingActionSchema(args: {
   asset: string;
   /** Shown when the amount is above `maxAmount` */
   maxMessage?: string;
+  /** When true, the borrow collateral asset and amount fields are required */
+  isBorrow: boolean;
 }) {
   const amount = positiveNumberString("Amount");
-  if (args.maxAmount === null) {
-    return z.object({
-      amount,
-      zkPrivacy: z.boolean().default(false),
-    });
-  }
+  const max = args.maxAmount ?? 0;
+  const amountField =
+    args.maxAmount === null
+      ? amount
+      : amount.refine(
+          (v: string) => Number(v) <= max,
+          args.maxMessage ?? `Amount cannot exceed available ${args.asset}`,
+        );
 
-  const max = Number.isFinite(args.maxAmount) ? args.maxAmount : 0;
-  return z.object({
-    amount: amount.refine(
-      (v: string) => Number(v) <= max,
-      args.maxMessage ?? `Amount cannot exceed available ${args.asset}`,
-    ),
+  const base = z.object({
+    amount: amountField,
     zkPrivacy: z.boolean().default(false),
   });
+
+  if (!args.isBorrow) return base;
+
+  return base.and(
+    z.object({
+      collateralAsset: nonEmpty("Collateral asset"),
+      collateralAmount: positiveNumberString("Collateral amount"),
+    }),
+  );
 }
 
 export type LendingActionFormValues = {
   amount: string;
   zkPrivacy: boolean;
+  collateralAsset?: string;
+  collateralAmount?: string;
 };

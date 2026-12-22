@@ -293,10 +293,6 @@ export class LendingController {
       throw new ApiError(404, 'NOT_FOUND', `Active pool with id ${poolId} not found`);
     }
 
-    if (parseFloat(pool.availableLiquidity) < parseFloat(amount)) {
-      throw new ApiError(400, 'INSUFFICIENT_LIQUIDITY', 'Insufficient liquidity in pool');
-    }
-
     const position = await lendingRepository.withdraw(poolId, user.id, amount);
     if (!position) {
       throw new ApiError(404, 'NOT_FOUND', 'No deposit position found for this user in this pool');
@@ -330,6 +326,14 @@ export class LendingController {
     const pool = await lendingRepository.findActivePool(poolId);
     if (!pool) {
       throw new ApiError(404, 'NOT_FOUND', `Active pool with id ${poolId} not found`);
+    }
+
+    if (collateralAsset === pool.assetAddress) {
+      throw new ApiError(
+        400,
+        'VALIDATION_ERROR',
+        "Collateral asset cannot be the pool's own asset",
+      );
     }
 
     if (parseFloat(pool.availableLiquidity) < parseFloat(borrowAmount)) {

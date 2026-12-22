@@ -173,8 +173,8 @@
     {
       "idx": 24,
       "version": "7",
-      "when": 1797930152956,
-      "tag": "0024_add_lending_pools_contract_pool_id",
+      "when": 1797882120000,
+      "tag": "0024_unique_deposit_position",
       "breakpoints": true
     }
   ]

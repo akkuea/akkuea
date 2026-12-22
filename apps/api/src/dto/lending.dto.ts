@@ -1,16 +1,8 @@
 import { z } from 'zod';
-import { stellarAddressSchema, positiveAmountSchema } from '@akkuea/shared';
+import { contractIdSchema, positiveAmountSchema } from '@akkuea/shared';
 
 /** The contract stores risk parameters as i128 at PRECISION = 1e18. */
 const PRECISION = 10n ** 18n;
-
-/**
- * A Soroban token contract id, not an account address: create_pool calls
- * decimals() on the asset, which only a contract can answer.
- */
-const contractIdSchema = z
-  .string()
-  .regex(/^C[A-Z2-7]{55}$/, 'assetAddress must be a Soroban contract id');
 
 /**
  * Decimal fraction bounded by min and max. Either bound can be exclusive,
@@ -141,7 +133,7 @@ export const WithdrawDto = z.object({
 export const BorrowDto = z.object({
   borrowAmount: positiveAmountSchema,
   collateralAmount: positiveAmountSchema,
-  collateralAsset: stellarAddressSchema,
+  collateralAsset: contractIdSchema,
 });
 
 /**

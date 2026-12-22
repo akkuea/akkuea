@@ -13,6 +13,7 @@ import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode } from "react";
 import type { LendingPool } from "@akkuea/shared";
 import { createLendingPool } from "@akkuea/shared";
 import { lendingApi } from "@/services/api";
+import { StrKey } from "@stellar/stellar-sdk";
 
 mock.module("framer-motion", () => {
   const passthroughDiv = ({
@@ -71,6 +72,7 @@ const { AUTO_CLOSE_DELAY_MS, PoolActionModal } =
 type PoolActionModalProps = import("../PoolActionModal").PoolActionModalProps;
 
 const WALLET = "GDB6EXAMPLEWALLETADDRESS1234567890123456789012345678901234";
+const VALID_CONTRACT_ID = StrKey.encodeContract(Buffer.alloc(32));
 
 const XLM_POOL = createLendingPool({
   name: "XLM Native Pool",
@@ -188,6 +190,18 @@ function enterAmount(view: View, asset: string, value: string) {
   fireEvent.blur(input);
 }
 
+function selectCollateralAsset(view: View, contractId: string) {
+  const select = view.getByLabelText("Collateral asset") as HTMLSelectElement;
+  fireEvent.change(select, { target: { value: contractId } });
+  fireEvent.blur(select);
+}
+
+function enterCollateralAmount(view: View, value: string) {
+  const input = view.getByLabelText("Collateral amount");
+  fireEvent.change(input, { target: { value } });
+  fireEvent.blur(input);
+}
+
 function submitForm(view: View) {
   const form = view.getByRole("dialog").querySelector("form");
   if (!form) throw new Error("the action form is not rendered");
@@ -199,6 +213,7 @@ type ApiMock = typeof deposit;
 /**
  * Submits the form and checks the amount reaches the API. Validation runs on
  * the form's own submit path, so a rejected amount never gets this far.
+ * Returns the payload sent to the API so callers can assert the exact values.
  */
 async function expectAccepted(view: View, api: ApiMock, amount: number) {
   submitForm(view);
@@ -207,10 +222,17 @@ async function expectAccepted(view: View, api: ApiMock, amount: number) {
   });
   const [, payload] = api.mock.calls[0] as unknown as [
     string,
-    { amount?: number; borrowAmount?: number },
+    {
+      amount?: string | number;
+      borrowAmount?: string | number;
+      collateralAmount?: string;
+      collateralAsset?: string;
+    },
   ];
-  expect(payload.amount ?? payload.borrowAmount).toBe(amount);
+  const sent = payload.amount ?? payload.borrowAmount;
+  expect(Number(sent)).toBe(amount);
   expect(view.queryByText(/Amount cannot exceed/i)).toBeNull();
+  return payload;
 }
 
 /** Checks the limit message shows and that submitting never calls the API. */
@@ -236,6 +258,9 @@ async function submitSuccessfully(view: View, asset: string, value: string) {
 }
 
 beforeEach(() => {
+  process.env.NEXT_PUBLIC_COLLATERAL_ASSETS = JSON.stringify([
+    { symbol: "USDC", contractId: VALID_CONTRACT_ID },
+  ]);
   for (const fn of [deposit, withdraw, borrow, repay]) {
     fn.mockReset();
     fn.mockImplementation(async () => ({}));
@@ -319,6 +344,9 @@ describe("PoolActionModal limits", () => {
       userDeposit: 1_000_000,
     });
 
+    selectCollateralAsset(view, VALID_CONTRACT_ID);
+    enterCollateralAmount(view, "800");
+
     enterAmount(view, "XLM", "701");
     await expectRejected(
       view,
@@ -327,7 +355,79 @@ describe("PoolActionModal limits", () => {
     );
 
     enterAmount(view, "XLM", "700");
-    await expectAccepted(view, borrow, 700);
+    const payload = await expectAccepted(view, borrow, 700);
+    expect(payload.borrowAmount).toBe("700");
+    expect(payload.collateralAmount).toBe("800");
+    expect(payload.collateralAsset).toBe(VALID_CONTRACT_ID);
+  });
+
+  it("borrow sends the exact borrow amount string unchanged", async () => {
+    const view = renderModal({
+      action: "borrow",
+      pool: { ...XLM_POOL, availableLiquidity: "700" },
+      userDeposit: 1_000_000,
+    });
+
+    selectCollateralAsset(view, VALID_CONTRACT_ID);
+    enterCollateralAmount(view, "800");
+    enterAmount(view, "XLM", "0.1234567");
+
+    const payload = await expectAccepted(view, borrow, 0.1234567);
+    expect(payload.borrowAmount).toBe("0.1234567");
+    expect(payload.collateralAmount).toBe("800");
+    expect(payload.collateralAsset).toBe(VALID_CONTRACT_ID);
+  });
+
+  it("borrow shows the pool's collateral factor as the borrowing limit", () => {
+    const view = renderModal({ action: "borrow" });
+    expect(view.queryByText("Collateral factor: 75%")).not.toBeNull();
+  });
+
+  it("borrow blocks submit with a field error when no collateral asset is chosen", async () => {
+    const view = renderModal({
+      action: "borrow",
+      pool: { ...XLM_POOL, availableLiquidity: "700" },
+      userDeposit: 1_000_000,
+    });
+    enterCollateralAmount(view, "800");
+    enterAmount(view, "XLM", "100");
+    submitForm(view);
+    await waitFor(() => {
+      expect(view.queryByText(/Collateral asset is required/i)).not.toBeNull();
+    });
+    expect(borrow).not.toHaveBeenCalled();
+  });
+
+  it("borrow blocks submit with a field error when no collateral amount is entered", async () => {
+    const view = renderModal({
+      action: "borrow",
+      pool: { ...XLM_POOL, availableLiquidity: "700" },
+      userDeposit: 1_000_000,
+    });
+    selectCollateralAsset(view, VALID_CONTRACT_ID);
+    enterAmount(view, "XLM", "100");
+    submitForm(view);
+    await waitFor(() => {
+      expect(view.queryByText(/Collateral amount is required/i)).not.toBeNull();
+    });
+    expect(borrow).not.toHaveBeenCalled();
+  });
+
+  it("borrow shows an honest success state with no made-up transaction hash", async () => {
+    const view = renderModal({
+      action: "borrow",
+      pool: { ...XLM_POOL, availableLiquidity: "700" },
+      userDeposit: 1_000_000,
+    });
+
+    selectCollateralAsset(view, VALID_CONTRACT_ID);
+    enterCollateralAmount(view, "800");
+    enterAmount(view, "XLM", "100");
+    await expectAccepted(view, borrow, 100);
+
+    expect(view.queryByText("Position recorded")).not.toBeNull();
+    expect(view.queryByText(/submitted-/)).toBeNull();
+    expect(view.queryByText(/^[0-9a-f]{8}\.\.\.[0-9a-f]{8}$/i)).toBeNull();
   });
 
   it("supply is allowed when the pool has no available liquidity", async () => {

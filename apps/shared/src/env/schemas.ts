@@ -1,5 +1,9 @@
 import { z } from "zod";
 import { StrKey } from "@stellar/stellar-sdk";
+import {
+  collateralAssetSchema,
+  type CollateralAsset,
+} from "../schemas/index.js";
 
 export const isStellarPublicKey = (val: string): boolean => {
   try {
@@ -602,6 +606,23 @@ export const webappEnvSchema = z.object({
     .min(1, "OPERATIONS_ALLOWED_WALLETS is required"),
   NEXT_PUBLIC_LENDING_SSE_URL: urlSchema.optional().or(z.literal("")),
   NEXT_PUBLIC_USE_MOCK: booleanSchema,
+  NEXT_PUBLIC_COLLATERAL_ASSETS: z
+    .string()
+    .optional()
+    .transform((val, ctx): CollateralAsset[] => {
+      if (!val) return [];
+      try {
+        return z.array(collateralAssetSchema).parse(JSON.parse(val));
+      } catch {
+        ctx.addIssue({
+          code: "custom",
+          message:
+            "NEXT_PUBLIC_COLLATERAL_ASSETS must be a JSON array of { symbol: string, contractId: string }",
+          input: val,
+        });
+        return z.NEVER;
+      }
+    }),
   NEXT_PUBLIC_PRIVY_APP_ID: z.string().optional(),
   PRIVY_APP_SECRET: z.string().optional(),
   NEXT_PUBLIC_POLLAR_KEY: z.string().optional(),

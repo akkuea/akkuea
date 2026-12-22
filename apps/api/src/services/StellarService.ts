@@ -1354,6 +1354,19 @@ export class StellarService {
           amount: this.asBigInt(args[2]),
           paymentToken: this.asAddress(args[3]),
         });
+      case 'create_pool':
+        return lendingClient.createPool({
+          admin: this.asAddress(args[0]),
+          poolId: this.asString(args[1]),
+          name: this.asString(args[2]),
+          asset: this.asString(args[3]),
+          assetAddress: this.asAddress(args[4]),
+          collateralFactor: this.asBigInt(args[5]),
+          liquidationThreshold: this.asBigInt(args[6]),
+          liquidationPenalty: this.asBigInt(args[7]),
+          closeFactor: this.asBigInt(args[8]),
+          reserveFactor: this.asNumber(args[9]),
+        });
       // create_pool is not routed through the generated client: its
       // createPool has no close_factor argument, so it is built with explicit
       // ScVals in createLendingPool.

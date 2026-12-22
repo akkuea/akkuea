@@ -16,7 +16,7 @@ import {
 import type { DbTransaction } from '../db/types';
 import { BaseRepository } from './BaseRepository';
 import { computeRepayment } from '../utils/repayment';
-import { logger } from '../utils/logger';
+import { logger } from '../services/logger';
 
 export interface LendingPoolFilter {
   asset?: string;
@@ -45,8 +45,8 @@ export interface BorrowPositionWithPool extends BorrowPosition {
 
 export interface LiquidationBadDebt {
   amount: string;
-  coveredByReserves: boolean;
-  socialized: boolean;
+  coveredByReserves: string;
+  socialized: string;
 }
 
 export interface ReconcileLiquidationInput {
@@ -127,6 +127,69 @@ function toFixed7(baseUnits: bigint, decimals: number): string {
 function clampSubtract(a: bigint, b: bigint): bigint {
   const result = a - b;
   return result < 0n ? 0n : result;
+}
+
+/**
+ * Compute utilization rate as a percentage string with 2 decimals (matching
+ * `decimal(5, 2)`) using exact BigInt arithmetic.
+ */
+function computeUtilizationRate(totalBorrows: bigint, totalDeposits: bigint): string {
+  if (totalDeposits <= 0n) return '0.00';
+  const scaled = (totalBorrows * 10000n) / totalDeposits;
+  const clamped = scaled > 99999n ? 99999n : scaled;
+  const whole = clamped / 100n;
+  const fraction = (clamped % 100n).toString().padStart(2, '0');
+  return `${whole.toString()}.${fraction}`;
+}
+
+export interface PartialLiquidationStateInput {
+  dbPrincipal: bigint;
+  dbAccruedInterest: bigint;
+  dbCollateral: bigint;
+  debtRepaid: bigint;
+  collateralSeized: bigint;
+}
+
+export interface PartialLiquidationStateResult {
+  newPrincipal: bigint;
+  newAccruedInterest: bigint;
+  newCollateral: bigint;
+  debtRemoved: bigint;
+  reconciled: boolean;
+}
+
+/**
+ * Apply a partial on-chain liquidation to database position amounts using exact
+ * BigInt arithmetic. `debtRepaid` is applied once (accrued interest first, then
+ * principal) so remaining debt equals `max(dbTotalDebt - debtRepaid, 0)`.
+ * `reconciled` is set only when on-chain `debtRepaid > dbTotalDebt` or
+ * `collateralSeized > dbCollateral`.
+ */
+export function computePartialLiquidation(
+  input: PartialLiquidationStateInput,
+): PartialLiquidationStateResult {
+  const { dbPrincipal, dbAccruedInterest, dbCollateral, debtRepaid, collateralSeized } = input;
+  const dbTotalDebt = dbPrincipal + dbAccruedInterest;
+
+  const interestRepaid = debtRepaid < dbAccruedInterest ? debtRepaid : dbAccruedInterest;
+  const remainingAfterInterest = debtRepaid - interestRepaid;
+  const principalRepaid =
+    remainingAfterInterest < dbPrincipal ? remainingAfterInterest : dbPrincipal;
+
+  const newAccruedInterest = dbAccruedInterest - interestRepaid;
+  const newPrincipal = dbPrincipal - principalRepaid;
+  const newCollateral = clampSubtract(dbCollateral, collateralSeized);
+
+  const reconciled = debtRepaid > dbTotalDebt || collateralSeized > dbCollateral;
+  const debtRemoved = dbTotalDebt - (newPrincipal + newAccruedInterest);
+
+  return {
+    newPrincipal,
+    newAccruedInterest,
+    newCollateral,
+    debtRemoved,
+    reconciled,
+  };
 }
 
 export class LendingRepository extends BaseRepository<
@@ -395,19 +458,25 @@ export class LendingRepository extends BaseRepository<
         .for('update')
         .limit(1);
 
+      if (!pool) {
+        throw new Error(`Lending pool ${poolId} not found`);
+      }
+
       // Insert the transaction row first. The unique index on `hash` guarantees that a
       // concurrent confirmation of the same txHash fails here and is handled as a duplicate.
       const insertedRows = await tx
         .insert(transactions)
         .values({
-          userId: borrowerId,
-          poolId,
-          transactionType: 'liquidation',
-          amount: debtRepaidStr,
-          status: 'confirmed',
+          type: 'liquidation',
           hash: txHash,
+          fromUserId: borrowerId,
+          amount: debtRepaidStr,
+          asset: pool.assetAddress,
+          status: 'confirmed',
           metadata: {
             liquidation: true,
+            poolId,
+            borrowerId,
             closed,
             debtRepaid: debtRepaidStr,
             collateralSeized: collateralSeizedStr,
@@ -462,6 +531,8 @@ export class LendingRepository extends BaseRepository<
           .set({
             metadata: {
               liquidation: true,
+              poolId,
+              borrowerId,
               unmatched: true,
               closed,
               debtRepaid: debtRepaidStr,
@@ -502,75 +573,61 @@ export class LendingRepository extends BaseRepository<
 
       if (closed) {
         // Full close (normal or bad-debt): delete the position. On-chain accrued debt normally
-        // exceeds the stored database debt, so clamp the subtraction at zero.
+        // exceeds the stored database debt, so clamp the subtraction at zero without setting
+        // `reconciled`. Only `debtRepaid` is credited to `availableLiquidity`.
         await tx.delete(borrowPositions).where(eq(borrowPositions.id, position.id));
 
         const newTotalBorrows = clampSubtract(
-          decimalStringToBaseUnits(pool?.totalBorrows ?? '0', decimals),
+          decimalStringToBaseUnits(pool.totalBorrows, decimals),
           dbTotalDebt,
         );
         const newAvailableLiquidity =
-          decimalStringToBaseUnits(pool?.availableLiquidity ?? '0', decimals) + debtRepaid;
-        const totalDeposits = decimalStringToBaseUnits(pool?.totalDeposits ?? '0', decimals);
-
-        const totalBorrowsStr = toFixed7(newTotalBorrows, decimals);
-        const availableLiquidityStr = toFixed7(newAvailableLiquidity, decimals);
-        const utilizationRateStr =
-          totalDeposits === 0n
-            ? '0.0000'
-            : ((Number(newTotalBorrows) / Number(totalDeposits)) * 100).toFixed(4);
+          decimalStringToBaseUnits(pool.availableLiquidity, decimals) + debtRepaid;
+        const totalDeposits = decimalStringToBaseUnits(pool.totalDeposits, decimals);
 
         await tx
           .update(lendingPools)
           .set({
-            totalBorrows: totalBorrowsStr,
-            availableLiquidity: availableLiquidityStr,
-            utilizationRate: utilizationRateStr,
+            totalBorrows: toFixed7(newTotalBorrows, decimals),
+            availableLiquidity: toFixed7(newAvailableLiquidity, decimals),
+            utilizationRate: computeUtilizationRate(newTotalBorrows, totalDeposits),
           })
           .where(eq(lendingPools.id, poolId));
       } else {
-        // Partial liquidation: reduce debt and collateral by the verified event amounts,
-        // clamping at zero and flagging reconciliation when DB values were smaller.
-        const principalReduction = debtRepaid;
-        const newPrincipal = clampSubtract(dbPrincipal, principalReduction);
-        if (dbPrincipal < principalReduction) reconciled = true;
-
-        const interestReduction = clampSubtract(dbAccruedInterest, debtRepaid - dbPrincipal);
-        const newAccruedInterest = clampSubtract(dbAccruedInterest, interestReduction);
-
-        const newCollateral = clampSubtract(dbCollateral, collateralSeized);
-        if (dbCollateral < collateralSeized) reconciled = true;
+        // Partial liquidation: apply debtRepaid once (interest first, then principal),
+        // clamping at zero and flagging reconciliation only when DB values were smaller.
+        const partial = computePartialLiquidation({
+          dbPrincipal,
+          dbAccruedInterest,
+          dbCollateral,
+          debtRepaid,
+          collateralSeized,
+        });
+        reconciled = partial.reconciled;
 
         await tx
           .update(borrowPositions)
           .set({
-            principal: toFixed7(newPrincipal, decimals),
-            accruedInterest: toFixed7(newAccruedInterest, decimals),
-            collateralAmount: toFixed7(newCollateral, decimals),
+            principal: toFixed7(partial.newPrincipal, decimals),
+            accruedInterest: toFixed7(partial.newAccruedInterest, decimals),
+            collateralAmount: toFixed7(partial.newCollateral, decimals),
           })
           .where(eq(borrowPositions.id, position.id));
 
         const newTotalBorrows = clampSubtract(
-          decimalStringToBaseUnits(pool?.totalBorrows ?? '0', decimals),
-          dbTotalDebt - (newPrincipal + newAccruedInterest),
+          decimalStringToBaseUnits(pool.totalBorrows, decimals),
+          partial.debtRemoved,
         );
         const newAvailableLiquidity =
-          decimalStringToBaseUnits(pool?.availableLiquidity ?? '0', decimals) + debtRepaid;
-        const totalDeposits = decimalStringToBaseUnits(pool?.totalDeposits ?? '0', decimals);
-
-        const totalBorrowsStr = toFixed7(newTotalBorrows, decimals);
-        const availableLiquidityStr = toFixed7(newAvailableLiquidity, decimals);
-        const utilizationRateStr =
-          totalDeposits === 0n
-            ? '0.0000'
-            : ((Number(newTotalBorrows) / Number(totalDeposits)) * 100).toFixed(4);
+          decimalStringToBaseUnits(pool.availableLiquidity, decimals) + debtRepaid;
+        const totalDeposits = decimalStringToBaseUnits(pool.totalDeposits, decimals);
 
         await tx
           .update(lendingPools)
           .set({
-            totalBorrows: totalBorrowsStr,
-            availableLiquidity: availableLiquidityStr,
-            utilizationRate: utilizationRateStr,
+            totalBorrows: toFixed7(newTotalBorrows, decimals),
+            availableLiquidity: toFixed7(newAvailableLiquidity, decimals),
+            utilizationRate: computeUtilizationRate(newTotalBorrows, totalDeposits),
           })
           .where(eq(lendingPools.id, poolId));
       }
@@ -580,6 +637,8 @@ export class LendingRepository extends BaseRepository<
         .set({
           metadata: {
             liquidation: true,
+            poolId,
+            borrowerId,
             closed,
             reconciled,
             debtRepaid: debtRepaidStr,
@@ -606,14 +665,20 @@ export class LendingRepository extends BaseRepository<
     });
   }
 
+  async findByContractPoolId(contractPoolId: string): Promise<LendingPool | undefined> {
+    const results = await db
+      .select()
+      .from(lendingPools)
+      .where(eq(lendingPools.contractPoolId, contractPoolId))
+      .limit(1);
+    return results[0];
+  }
+
   /**
    * Link a legacy pool to its on-chain `pool_id`. Returns a conflict result when the pool is
    * already linked to a different id or when the id is already linked to another pool.
    */
-  async linkContractPool(
-    poolId: string,
-    contractPoolId: string,
-  ): Promise<LinkContractPoolResult> {
+  async linkContractPool(poolId: string, contractPoolId: string): Promise<LinkContractPoolResult> {
     return await db.transaction(async (tx: DbTransaction) => {
       const [pool] = await tx
         .select()

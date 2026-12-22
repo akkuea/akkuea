@@ -169,6 +169,13 @@
       "when": 1797820637259,
       "tag": "0023_kyc_document_type_other_and_unique",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1797930152956,
+      "tag": "0024_add_lending_pools_contract_pool_id",
+      "breakpoints": true
     }
   ]
 }

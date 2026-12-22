@@ -637,7 +637,10 @@ export class StellarService {
       );
     }
 
-    const { sourceAccount, call } = this.parseLiquidateCall(response.envelopeXdr, expectedContractId);
+    const { sourceAccount, call } = this.parseLiquidateCall(
+      response.envelopeXdr,
+      expectedContractId,
+    );
     const events = this.extractContractEvents(response);
     const liquidation = this.parseLiquidationEvent(events, expectedContractId);
     if (!liquidation) {
@@ -657,7 +660,12 @@ export class StellarService {
     }
 
     const returnedPosition = this.parseLiquidateReturnValue(response);
-    const badDebt = this.parseBadDebtEvent(events, expectedContractId, expectedPoolId, expectedBorrower);
+    const badDebt = this.parseBadDebtEvent(
+      events,
+      expectedContractId,
+      expectedPoolId,
+      expectedBorrower,
+    );
 
     return {
       txHash: response.txHash,
@@ -696,12 +704,7 @@ export class StellarService {
       networkPassphrase: this.networkPassphrase,
     })
       .addOperation(
-        toOperation(
-          contract.call(
-            'get_pool',
-            nativeToScVal(contractPoolId, { type: 'string' }),
-          ),
-        ),
+        toOperation(contract.call('get_pool', nativeToScVal(contractPoolId, { type: 'string' }))),
       )
       .setTimeout(30)
       .build();
@@ -743,9 +746,7 @@ export class StellarService {
 
     const [operation] = transaction.operations;
     if (operation?.type !== 'invokeHostFunction') {
-      throw ApiError.validation(
-        'A liquidation transaction must invoke the lending contract',
-      );
+      throw ApiError.validation('A liquidation transaction must invoke the lending contract');
     }
 
     const func = (operation as unknown as { func?: xdr.HostFunction }).func;
@@ -761,9 +762,7 @@ export class StellarService {
       );
     }
     if (functionName.toString() !== 'liquidate') {
-      throw ApiError.validation(
-        `Transaction calls ${functionName.toString()}, expected liquidate`,
-      );
+      throw ApiError.validation(`Transaction calls ${functionName.toString()}, expected liquidate`);
     }
     if (args.length !== 4) {
       throw ApiError.validation('liquidate must be called with exactly four arguments');
@@ -871,9 +870,9 @@ export class StellarService {
     const meta = response.resultMetaXdr;
     let retval: xdr.ScVal | undefined;
     if (meta.type === 'v3' && meta.v3.sorobanMeta) {
-      retval = meta.v3.sorobanMeta.returnValue();
+      retval = meta.v3.sorobanMeta.returnValue;
     } else if (meta.type === 'v4' && meta.v4.sorobanMeta) {
-      retval = meta.v4.sorobanMeta.returnValue();
+      retval = meta.v4.sorobanMeta.returnValue ?? undefined;
     }
     if (!retval || retval.type !== 'scvMap') {
       throw ApiError.validation('liquidate transaction returned no BorrowPosition');

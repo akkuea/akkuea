@@ -156,9 +156,7 @@ export const RepayDto = z.object({
  * Requires the hash of an already-submitted on-chain `liquidate` transaction.
  */
 export const LiquidateDto = z.object({
-  txHash: z
-    .string()
-    .regex(/^[0-9a-fA-F]{64}$/, 'txHash must be a 64-character hex string'),
+  txHash: z.string().regex(/^[0-9a-fA-F]{64}$/, 'txHash must be a 64-character hex string'),
 });
 
 /**

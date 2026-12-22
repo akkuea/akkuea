@@ -1,6 +1,7 @@
 import type { AuthContext } from '../middleware/auth';
 import { ApiError } from '../errors/ApiError';
-import { lendingRepository } from '../repositories/LendingRepository';
+import { lendingRepository, baseUnitsToDecimalString } from '../repositories/LendingRepository';
+import { userRepository } from '../repositories/UserRepository';
 
 import {
   CreatePoolDto,
@@ -9,12 +10,13 @@ import {
   WithdrawDto,
   BorrowDto,
   RepayDto,
+  LiquidateDto,
+  ContractPoolLinkDto,
 } from '../dto/lending.dto';
 import { positionService } from '../services/PositionService';
 import { NotificationService } from '../services/NotificationService';
 import { cacheService } from '../services/CacheService';
 import { auditService } from '../services/AuditService';
-import { RiskMonitoringController } from './RiskMonitoringController';
 import { stellarService } from '../services/StellarService';
 import { isLiquidatorAuthorized } from '../utils/liquidatorAuth';
 import { getDefiRwaContractId } from '../config/contracts';
@@ -399,12 +401,14 @@ export class LendingController {
     headers: Record<string, string | undefined>;
   }): Promise<Response> {
     const { id: poolId } = ctx.params;
-    const body = (ctx.body ?? {}) as { contractPoolId?: unknown };
-    const contractPoolId = body.contractPoolId;
 
-    if (typeof contractPoolId !== 'string' || contractPoolId.trim().length === 0) {
-      throw new ApiError(400, 'VALIDATION_ERROR', 'contractPoolId must be a non-empty string');
+    const validationResult = ContractPoolLinkDto.safeParse(ctx.body);
+    if (!validationResult.success) {
+      throw new ApiError(400, 'VALIDATION_ERROR', 'Invalid contractPoolId', {
+        errors: validationResult.error.format(),
+      });
     }
+    const { contractPoolId } = validationResult.data;
 
     const pool = await lendingRepository.findById(poolId);
     if (!pool) {
@@ -437,7 +441,7 @@ export class LendingController {
       throw new ApiError(500, 'CONTRACT_NOT_CONFIGURED', 'defi-rwa contract is not configured');
     }
 
-    let onChainPool: { assetAddress?: string } | null = null;
+    let onChainPool: { assetAddress: string } | null = null;
     try {
       onChainPool = await stellarService.simulateGetPool(contractId, contractPoolId);
     } catch (err) {
@@ -464,9 +468,19 @@ export class LendingController {
       );
     }
 
-    const updated = await lendingRepository.setContractPoolId(poolId, contractPoolId);
-    await cacheService.invalidate(`${POOLS_CACHE_PREFIX}*`);
-    return this.jsonResponse(updated);
+    const linkResult = await lendingRepository.linkContractPool(poolId, contractPoolId);
+    if (linkResult.status === 'conflict') {
+      const message =
+        linkResult.reason === 'already_linked'
+          ? `Pool ${poolId} is already linked to another contract pool`
+          : `Contract pool ${contractPoolId} is already linked to another pool`;
+      throw new ApiError(409, 'CONTRACT_POOL_CONFLICT', message);
+    }
+
+    if (linkResult.status === 'updated') {
+      await cacheService.invalidate(`${POOLS_CACHE_PREFIX}*`);
+    }
+    return this.jsonResponse(linkResult.pool);
   }
 
   /**
@@ -485,18 +499,20 @@ export class LendingController {
     const { id: poolId, borrowerId } = ctx.params;
     const positionId = `${poolId}-${borrowerId}`;
 
-    const body = (ctx.body ?? {}) as { txHash?: unknown };
-    const txHash = body.txHash;
-    if (typeof txHash !== 'string' || !/^[0-9a-fA-F]{64}$/.test(txHash)) {
-      throw new ApiError(400, 'VALIDATION_ERROR', 'txHash must be a 64-character hex string');
+    const validationResult = LiquidateDto.safeParse(ctx.body);
+    if (!validationResult.success) {
+      throw new ApiError(400, 'VALIDATION_ERROR', 'txHash must be a 64-character hex string', {
+        errors: validationResult.error.format(),
+      });
     }
+    const { txHash } = validationResult.data;
 
     const pool = await lendingRepository.findById(poolId);
     if (!pool) {
       throw new ApiError(404, 'NOT_FOUND', `Pool with id ${poolId} not found`);
     }
 
-    const borrower = await lendingRepository.findUserById(borrowerId);
+    const borrower = await userRepository.findById(borrowerId);
     if (!borrower || !borrower.walletAddress) {
       throw new ApiError(404, 'NOT_FOUND', `Borrower ${borrowerId} not found`);
     }
@@ -510,12 +526,12 @@ export class LendingController {
 
     let verified;
     try {
-      verified = await stellarService.verifyLiquidationTransaction({
+      verified = await stellarService.verifyLiquidationTransaction(
         txHash,
         contractId,
-        poolId: onChainPoolId,
-        borrowerAddress: borrower.walletAddress,
-      });
+        onChainPoolId,
+        borrower.walletAddress,
+      );
     } catch (err) {
       throw new ApiError(
         400,
@@ -524,30 +540,30 @@ export class LendingController {
       );
     }
 
-    if (!verified) {
-      throw new ApiError(
-        400,
-        'INVALID_LIQUIDATION_TRANSACTION',
-        'Transaction is not a successful liquidation for this pool and borrower',
-      );
-    }
+    const decimals = 7;
+    const badDebt = verified.badDebt
+      ? {
+          amount: baseUnitsToDecimalString(verified.badDebt.amount, decimals),
+          coveredByReserves: baseUnitsToDecimalString(verified.badDebt.coveredByReserves, decimals),
+          socialized: baseUnitsToDecimalString(verified.badDebt.socialized, decimals),
+        }
+      : undefined;
 
     const result = await lendingRepository.reconcileLiquidation({
       txHash,
       poolId,
       borrowerId,
-      debtRepaid: verified.debtRepaid,
-      collateralSeized: verified.collateralSeized,
-      closed: verified.closed,
-      remainingPrincipal: verified.remainingPrincipal,
-      remainingCollateral: verified.remainingCollateral,
-      badDebt: verified.badDebt,
+      returnedPosition: {
+        principal: verified.returnedPosition.principal,
+        collateralAmount: verified.returnedPosition.collateralAmount,
+      },
+      debtRepaid: verified.liquidation.debtRepaid,
+      collateralSeized: verified.liquidation.collateralSeized,
+      badDebt,
+      decimals,
     });
 
     if (result.unmatched) {
-      console.warn(
-        `[liquidation] Unmatched liquidation tx ${txHash} for pool ${poolId} borrower ${borrowerId}`,
-      );
       throw new ApiError(
         409,
         'POSITION_NOT_FOUND',
@@ -555,15 +571,15 @@ export class LendingController {
       );
     }
 
-    await cacheService.invalidate(`${POOLS_CACHE_PREFIX}*`);
+    if (result.applied) {
+      await cacheService.invalidate(`${POOLS_CACHE_PREFIX}*`);
 
-    if (!result.duplicate) {
       const notificationService = new NotificationService();
       await notificationService.notifyLiquidationExecuted(
         borrowerId,
         positionId,
-        Number(verified.debtRepaid) / 1e7,
-        Number(verified.collateralSeized) / 1e7,
+        Number(result.debtRepaid),
+        Number(result.collateralSeized),
         'IN_APP',
       );
     }
@@ -573,10 +589,10 @@ export class LendingController {
       poolId,
       borrowerId,
       txHash,
-      debtRepaid: verified.debtRepaid.toString(),
-      collateralSeized: verified.collateralSeized.toString(),
-      closed: verified.closed,
-      ...(verified.badDebt ? { badDebt: verified.badDebt } : {}),
+      debtRepaid: result.debtRepaid,
+      collateralSeized: result.collateralSeized,
+      closed: result.closed,
+      ...(result.badDebt ? { badDebt: result.badDebt } : {}),
       ...(result.reconciled ? { reconciled: true } : {}),
     });
   }

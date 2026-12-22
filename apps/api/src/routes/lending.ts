@@ -10,9 +10,11 @@ import {
 } from '../middleware';
 import { LendingController } from '../controllers/LendingController';
 import { ApiError } from '../errors/ApiError';
-import { CreatePoolDto } from '../dto/lending.dto';
+import { CreatePoolDto, LiquidateDto, ContractPoolLinkDto } from '../dto/lending.dto';
 import { positionService } from '../services/PositionService';
 import { isLiquidatorAuthorized } from '../utils/liquidatorAuth';
+import { isInternalOperationsAuthorized } from '../utils/internalOperationsAuth';
+import { contractIdSchema } from '@akkuea/shared';
 import { internalKeyAuth } from './internalOperations';
 
 const poolQuerySchema = paginationQuerySchema.extend({
@@ -37,6 +39,22 @@ const poolUserParamsSchema = z.object({
 const liquidationParamsSchema = z.object({
   id: z.uuid('Invalid pool UUID format'),
   borrowerId: z.uuid('Invalid borrower UUID format'),
+});
+
+// `as: 'scoped'` is required for the same reason as `liquidatorAuth` below:
+// a default-scope hook would not apply to routes registered inside the group.
+const internalOperationsAuth = new Elysia({
+  name: 'internal-operations-auth',
+}).onBeforeHandle({ as: 'scoped' }, ({ headers, set }) => {
+  if (!isInternalOperationsAuthorized(headers as Record<string, string | undefined>)) {
+    set.status = 403;
+    return {
+      success: false,
+      error: 'FORBIDDEN',
+      message: 'Internal operations access required',
+      timestamp: new Date().toISOString(),
+    };
+  }
 });
 
 // `as: 'scoped'` is required: a default-scope (`'local'`) hook only applies
@@ -69,7 +87,7 @@ const withdrawSchema = z.object({
 const borrowSchema = z.object({
   borrowAmount: z.string().regex(/^\d+(\.\d+)?$/, 'Must be a positive decimal string'),
   collateralAmount: z.string().regex(/^\d+(\.\d+)?$/, 'Must be a positive decimal string'),
-  collateralAsset: stellarAddressSchema,
+  collateralAsset: contractIdSchema,
 });
 
 const repaySchema = z.object({
@@ -218,6 +236,7 @@ export const lendingRoutes = new Elysia({ prefix: '/lending' })
   )
 
   // POST /pools/:id/deposit - Deposit into pool (auth required)
+  .use(idempotency)
   .group('', (app) =>
     app
       .use(validate({ body: depositSchema }))
@@ -246,7 +265,6 @@ export const lendingRoutes = new Elysia({ prefix: '/lending' })
   )
 
   // POST /pools/:id/borrow - Borrow from pool (auth required)
-  .use(idempotency)
   .group('', (app) =>
     app
       .use(validate({ body: borrowSchema }))
@@ -262,7 +280,6 @@ export const lendingRoutes = new Elysia({ prefix: '/lending' })
   )
 
   // POST /pools/:id/repay - Repay loan (auth required)
-  .use(idempotency)
   .group('', (app) =>
     app
       .use(validate({ body: repaySchema }))
@@ -276,21 +293,39 @@ export const lendingRoutes = new Elysia({ prefix: '/lending' })
       }),
   )
 
-  // POST /pools/:id/positions/:borrowerId/liquidate - Execute liquidation (liquidator role required)
-  .use(liquidatorAuth)
+  // POST /pools/:id/positions/:borrowerId/liquidate - Confirm an on-chain liquidation
+  // (liquidator role required). The API never builds, signs or submits the transaction;
+  // it only reconciles database state against a verified Soroban transaction.
   .group('', (app) =>
     app
-      .use(validate({ params: liquidationParamsSchema }))
+      .use(liquidatorAuth)
+      .use(validate({ params: liquidationParamsSchema, body: LiquidateDto }))
       .post(
         '/pools/:id/positions/:borrowerId/liquidate',
         async (ctx) => LendingController.liquidate(ctx),
         {
           detail: {
-            summary: 'Liquidate position',
+            summary: 'Confirm liquidation',
             description:
-              'Execute liquidation on an undercollateralized position (requires liquidator role)',
+              'Reconcile database state with a confirmed on-chain liquidation transaction (requires liquidator role)',
             tags: ['Lending'],
           },
         },
       ),
+  )
+
+  // PUT /pools/:id/contract-pool - Link a legacy pool to its on-chain pool id
+  // (internal operations only).
+  .group('', (app) =>
+    app
+      .use(internalOperationsAuth)
+      .use(validate({ params: poolIdParamSchema, body: ContractPoolLinkDto }))
+      .put('/pools/:id/contract-pool', async (ctx) => LendingController.linkContractPool(ctx), {
+        detail: {
+          summary: 'Link legacy pool to on-chain pool id',
+          description:
+            'Set the on-chain pool_id for a legacy pool whose on-chain id differs from its UUID (requires internal operations access)',
+          tags: ['Lending'],
+        },
+      }),
   );

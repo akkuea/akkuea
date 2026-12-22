@@ -35,6 +35,7 @@ import {
 } from '../db/schema';
 import { users } from '../db/schema/users';
 import { eq, and } from 'drizzle-orm';
+import { StrKey } from '@stellar/stellar-sdk';
 import type { BorrowPosition } from '../db/schema/lending';
 
 // ---------------------------------------------------------------------------
@@ -52,12 +53,8 @@ const BUYER_ADDRESS_KYC_OK = 'GBUYERKYC2ETESTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 const BUYER_ADDRESS_NO_KYC = 'GNOKYCBUYR2ETESTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'; // 56
 const DEPOSITOR_ADDRESS = 'GDEPOSI2ETESTFLOWAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'; // 56
 
-/**
- * Valid 56-char G… Stellar address used as a stand-in for the collateral asset address.
- * (BorrowDto requires a G… address; the tokenization contract id is a C… address
- * which would fail validation, so we reuse the buyer's wallet address here.)
- */
-const COLLATERAL_ASSET_ADDRESS = BUYER_ADDRESS_KYC_OK;
+/** Valid 56-char C… Soroban contract ID used as the collateral asset address. */
+const COLLATERAL_ASSET_ADDRESS = StrKey.encodeContract(Buffer.alloc(32).fill(1));
 
 /** Deterministic tx hashes */
 const TOKENIZE_TX_HASH = 'a'.repeat(64);
@@ -436,7 +433,7 @@ describe.skipIf(skipIfNoDatabase)('E2E: tokenization → share purchase → coll
       expect(liquidityBefore).toBeGreaterThanOrEqual(300);
 
       // Buyer borrows 300 USDC, pledging their shares as collateral.
-      // collateralAsset must be a valid G… Stellar address per BorrowDto schema.
+      // collateralAsset must be a valid C… Soroban contract ID per BorrowDto schema.
       const response = await LendingController.borrow(
         makeAuthCtx(buyerKycOkId, BUYER_ADDRESS_KYC_OK, poolId, {
           borrowAmount: '300',

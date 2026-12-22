@@ -87,6 +87,7 @@ beforeEach(ensureSharedDom);
 // ── Fixtures ─────────────────────────────────────────────────────────────────
 
 const BUYER = "GCPRLG7MR6J4WL527RRZ6S55GDZQ7ZDIUB6EQTRX77ETVGFH6FFM2F4M";
+const SELLER = "GDSELLERADDRESSFORFIXTURESONLYXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
 
 const boughtEvent: GameEvent = {
   id: "1000-txhash-0",
@@ -96,6 +97,7 @@ const boughtEvent: GameEvent = {
   type: "PropertyBought",
   tileId: "prop-3-7",
   buyer: BUYER,
+  seller: SELLER,
   price: "1500",
 };
 

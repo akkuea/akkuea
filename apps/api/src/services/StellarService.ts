@@ -114,8 +114,55 @@ export interface VerifiedPurchaseTransaction {
   sharePurchase: SharePurchaseEvent;
 }
 
+/** The `Liquidation` event the contract emits on a successful liquidation. */
+export interface LiquidationEvent {
+  poolId: string;
+  borrower: string;
+  liquidator: string;
+  debtRepaid: bigint;
+  collateralSeized: bigint;
+  penalty: bigint;
+}
+
+/** The `BadDebtWrittenOffEvent` emitted when collateral runs out before debt. */
+export interface BadDebtEvent {
+  poolId: string;
+  borrower: string;
+  amount: bigint;
+  coveredByReserves: bigint;
+  socialized: bigint;
+}
+
+/** The `BorrowPosition` returned by the contract's `liquidate` call. */
+export interface LiquidateReturnedPosition {
+  principal: bigint;
+  accruedInterest: bigint;
+  collateralAmount: bigint;
+}
+
+/** Everything confirmed about a submitted `liquidate` transaction. */
+export interface VerifiedLiquidationTransaction {
+  txHash: string;
+  sourceAccount: string;
+  contractId: string;
+  functionName: string;
+  call: {
+    liquidator: string;
+    poolId: string;
+    borrower: string;
+    debtToCover: bigint;
+  };
+  liquidation: LiquidationEvent;
+  returnedPosition: LiquidateReturnedPosition;
+  badDebt: BadDebtEvent | null;
+}
+
 /** Event name that identifies the `SharePurchase` event (snake_case topic 0). */
 const SHARE_PURCHASE_EVENT = 'share_purchase';
+/** Event name that identifies the `Liquidation` event (snake_case topic 0). */
+const LIQUIDATION_EVENT = 'liquidation';
+/** Event name that identifies the `BadDebtWrittenOffEvent` (snake_case topic 0). */
+const BAD_DEBT_EVENT = 'bad_debt';
 const WHITELIST_TRANSACTION_TIMEOUT_MS = 60_000;
 const WHITELIST_TRANSACTION_POLL_INTERVAL_MS = 1_000;
 
@@ -560,6 +607,286 @@ export class StellarService {
   }
 
   /**
+   * Loads a submitted liquidation transaction from Soroban RPC and verifies
+   * that it succeeded, invoked `liquidate` on the expected contract, emitted a
+   * `Liquidation` event for the expected pool and borrower, and decodes the
+   * returned `BorrowPosition` plus any `bad_debt` write-off event for the same
+   * `(pool_id, borrower)` pair. The API never builds or submits liquidations.
+   */
+  async verifyLiquidationTransaction(
+    txHash: string,
+    expectedContractId: string,
+    expectedPoolId: string,
+    expectedBorrower: string,
+  ): Promise<VerifiedLiquidationTransaction> {
+    if (!/^[0-9a-fA-F]{64}$/.test(txHash)) {
+      throw ApiError.badRequest('Transaction hash must be a 64-character hex string');
+    }
+    this.assertValidContractId(expectedContractId);
+
+    const response = await this.getSorobanRpcServer().getTransaction(txHash);
+    if (response.status === SorobanRpc.Api.GetTransactionStatus.NOT_FOUND) {
+      throw ApiError.notFound(`Transaction ${txHash} was not found on Soroban RPC`);
+    }
+    if (response.status !== SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
+      throw ApiError.validation(`Transaction ${txHash} did not succeed on-chain`);
+    }
+    if (response.feeBump) {
+      throw ApiError.validation(
+        `Transaction ${txHash} is a fee bump; only single transactions can be confirmed`,
+      );
+    }
+
+    const { sourceAccount, call } = this.parseLiquidateCall(
+      response.envelopeXdr,
+      expectedContractId,
+    );
+    const events = this.extractContractEvents(response);
+    const liquidation = this.parseLiquidationEvent(events, expectedContractId);
+    if (!liquidation) {
+      throw ApiError.validation(
+        `Transaction ${txHash} emitted no Liquidation event for contract ${expectedContractId}`,
+      );
+    }
+    if (liquidation.poolId !== expectedPoolId) {
+      throw ApiError.validation(
+        `Liquidation event pool_id ${liquidation.poolId} does not match expected pool ${expectedPoolId}`,
+      );
+    }
+    if (liquidation.borrower !== expectedBorrower) {
+      throw ApiError.validation(
+        `Liquidation event borrower ${liquidation.borrower} does not match expected borrower ${expectedBorrower}`,
+      );
+    }
+
+    const returnedPosition = this.parseLiquidateReturnValue(response);
+    const badDebt = this.parseBadDebtEvent(
+      events,
+      expectedContractId,
+      expectedPoolId,
+      expectedBorrower,
+    );
+
+    return {
+      txHash: response.txHash,
+      sourceAccount,
+      contractId: expectedContractId,
+      functionName: 'liquidate',
+      call,
+      liquidation,
+      returnedPosition,
+      badDebt,
+    };
+  }
+
+  /**
+   * Simulates `get_pool(contractPoolId)` on the lending contract and returns
+   * the pool's `asset_address`, or `null` when the pool does not exist. Used to
+   * validate legacy pool links before saving them.
+   */
+  async simulateGetPool(
+    contractId: string,
+    contractPoolId: string,
+  ): Promise<{ assetAddress: string } | null> {
+    this.assertValidContractId(contractId);
+
+    const rpcServer = this.getSorobanRpcServer();
+    const sourceAccount = process.env.STELLAR_ADMIN_PUBLIC_KEY;
+    if (!sourceAccount) {
+      throw ApiError.badRequest('Soroban simulation requires a configured source account');
+    }
+    this.assertValidAddress(sourceAccount);
+
+    const account = await rpcServer.getAccount(sourceAccount);
+    const contract = new Contract(contractId);
+    const transaction = new TransactionBuilder(account, {
+      fee: '100',
+      networkPassphrase: this.networkPassphrase,
+    })
+      .addOperation(
+        toOperation(contract.call('get_pool', nativeToScVal(contractPoolId, { type: 'string' }))),
+      )
+      .setTimeout(30)
+      .build();
+
+    const simulation = await rpcServer.simulateTransaction(transaction);
+    if (SorobanRpc.Api.isSimulationError(simulation)) {
+      return null;
+    }
+    const retval = simulation.result?.retval;
+    if (!retval || retval.type === 'scvVoid') {
+      return null;
+    }
+    if (retval.type !== 'scvMap') {
+      throw ApiError.validation('get_pool simulation returned an unexpected value');
+    }
+
+    const data = scValToNative(retval) as Record<string, unknown>;
+    const assetAddress = data.asset_address;
+    if (typeof assetAddress !== 'string' || assetAddress.length === 0) {
+      throw ApiError.validation('get_pool simulation returned no asset_address');
+    }
+    return { assetAddress };
+  }
+
+  /**
+   * Decodes the single `liquidate` invocation a confirmed transaction must
+   * contain. Anything else is rejected.
+   */
+  private parseLiquidateCall(
+    envelope: xdr.TransactionEnvelope,
+    expectedContractId: string,
+  ): { sourceAccount: string; call: VerifiedLiquidationTransaction['call'] } {
+    const transaction = new Transaction(envelope, this.networkPassphrase);
+    if (transaction.operations.length !== 1) {
+      throw ApiError.validation(
+        'A liquidation transaction must contain exactly one contract invocation',
+      );
+    }
+
+    const [operation] = transaction.operations;
+    if (operation?.type !== 'invokeHostFunction') {
+      throw ApiError.validation('A liquidation transaction must invoke the lending contract');
+    }
+
+    const func = (operation as unknown as { func?: xdr.HostFunction }).func;
+    if (!func || func.type !== 'hostFunctionTypeInvokeContract') {
+      throw ApiError.validation('A liquidation transaction must invoke a contract function');
+    }
+
+    const { contractAddress, functionName, args } = func.invokeContract;
+    const contractId = Address.fromScAddress(contractAddress).toString();
+    if (contractId !== expectedContractId) {
+      throw ApiError.validation(
+        `Transaction invokes contract ${contractId}, expected ${expectedContractId}`,
+      );
+    }
+    if (functionName.toString() !== 'liquidate') {
+      throw ApiError.validation(`Transaction calls ${functionName.toString()}, expected liquidate`);
+    }
+    if (args.length !== 4) {
+      throw ApiError.validation('liquidate must be called with exactly four arguments');
+    }
+    const [liquidatorArg, poolIdArg, borrowerArg, debtToCoverArg] = args;
+    if (!liquidatorArg || !poolIdArg || !borrowerArg || !debtToCoverArg) {
+      throw ApiError.validation('liquidate arguments are malformed');
+    }
+
+    return {
+      sourceAccount: transaction.source,
+      call: {
+        liquidator: this.asNativeAddress(liquidatorArg),
+        poolId: this.asNativeString(poolIdArg),
+        borrower: this.asNativeAddress(borrowerArg),
+        debtToCover: this.asNativeBigInt(debtToCoverArg),
+      },
+    };
+  }
+
+  /** Picks the `Liquidation` event out of a transaction's contract events. */
+  private parseLiquidationEvent(
+    events: RpcContractEvent[],
+    expectedContractId: string,
+  ): LiquidationEvent | null {
+    for (const event of events) {
+      const eventContractId = event.contractId
+        ? Address.contract(event.contractId.toBytes()).toString()
+        : null;
+      if (eventContractId !== expectedContractId) {
+        continue;
+      }
+      if (event.body.type !== 'v0') {
+        continue;
+      }
+      const [topic] = event.body.v0.topics;
+      if (topic?.type !== 'scvSymbol' || topic.value !== LIQUIDATION_EVENT) {
+        continue;
+      }
+      if (event.body.v0.data.type !== 'scvMap') {
+        continue;
+      }
+
+      const data = scValToNative(event.body.v0.data) as Record<string, unknown>;
+      return {
+        poolId: String(data.pool_id),
+        borrower: String(data.borrower),
+        liquidator: String(data.liquidator),
+        debtRepaid: this.asEventAmount(data.debt_repaid),
+        collateralSeized: this.asEventAmount(data.collateral_seized),
+        penalty: this.asEventAmount(data.penalty),
+      };
+    }
+
+    return null;
+  }
+
+  /** Picks the `bad_debt` event for the same pool and borrower, if present. */
+  private parseBadDebtEvent(
+    events: RpcContractEvent[],
+    expectedContractId: string,
+    expectedPoolId: string,
+    expectedBorrower: string,
+  ): BadDebtEvent | null {
+    for (const event of events) {
+      const eventContractId = event.contractId
+        ? Address.contract(event.contractId.toBytes()).toString()
+        : null;
+      if (eventContractId !== expectedContractId) {
+        continue;
+      }
+      if (event.body.type !== 'v0') {
+        continue;
+      }
+      const [topic] = event.body.v0.topics;
+      if (topic?.type !== 'scvSymbol' || topic.value !== BAD_DEBT_EVENT) {
+        continue;
+      }
+      if (event.body.v0.data.type !== 'scvMap') {
+        continue;
+      }
+
+      const data = scValToNative(event.body.v0.data) as Record<string, unknown>;
+      const poolId = String(data.pool_id);
+      const borrower = String(data.borrower);
+      if (poolId !== expectedPoolId || borrower !== expectedBorrower) {
+        continue;
+      }
+      return {
+        poolId,
+        borrower,
+        amount: this.asEventAmount(data.amount),
+        coveredByReserves: this.asEventAmount(data.covered_by_reserves),
+        socialized: this.asEventAmount(data.socialized),
+      };
+    }
+
+    return null;
+  }
+
+  /** Decodes the `BorrowPosition` returned by the `liquidate` call. */
+  private parseLiquidateReturnValue(
+    response: SorobanRpc.Api.GetSuccessfulTransactionResponse,
+  ): LiquidateReturnedPosition {
+    const meta = response.resultMetaXdr;
+    let retval: xdr.ScVal | undefined;
+    if (meta.type === 'v3' && meta.v3.sorobanMeta) {
+      retval = meta.v3.sorobanMeta.returnValue;
+    } else if (meta.type === 'v4' && meta.v4.sorobanMeta) {
+      retval = meta.v4.sorobanMeta.returnValue ?? undefined;
+    }
+    if (!retval || retval.type !== 'scvMap') {
+      throw ApiError.validation('liquidate transaction returned no BorrowPosition');
+    }
+
+    const data = scValToNative(retval) as Record<string, unknown>;
+    return {
+      principal: this.asEventAmount(data.principal),
+      accruedInterest: this.asEventAmount(data.accrued_interest),
+      collateralAmount: this.asEventAmount(data.collateral_amount),
+    };
+  }
+
+  /**
    * Decodes the single `purchase_shares` invocation a confirmed transaction
    * must contain. Anything else (no invoke operation, several operations, a
    * different contract or function, malformed arguments) is rejected.
@@ -695,6 +1022,14 @@ export class StellarService {
       return BigInt(native);
     }
     throw ApiError.validation('Expected an integer argument');
+  }
+
+  private asNativeString(value: xdr.ScVal): string {
+    const native = scValToNative(value);
+    if (typeof native === 'string') {
+      return native;
+    }
+    throw ApiError.validation('Expected a string argument');
   }
 
   private asEventAmount(value: unknown): bigint {
@@ -1018,6 +1353,19 @@ export class StellarService {
           propertyId: this.asBigInt(args[1]),
           amount: this.asBigInt(args[2]),
           paymentToken: this.asAddress(args[3]),
+        });
+      case 'create_pool':
+        return lendingClient.createPool({
+          admin: this.asAddress(args[0]),
+          poolId: this.asString(args[1]),
+          name: this.asString(args[2]),
+          asset: this.asString(args[3]),
+          assetAddress: this.asAddress(args[4]),
+          collateralFactor: this.asBigInt(args[5]),
+          liquidationThreshold: this.asBigInt(args[6]),
+          liquidationPenalty: this.asBigInt(args[7]),
+          closeFactor: this.asBigInt(args[8]),
+          reserveFactor: this.asNumber(args[9]),
         });
       // create_pool is not routed through the generated client: its
       // createPool has no close_factor argument, so it is built with explicit

@@ -1,7 +1,24 @@
 #![no_std]
 
+//! Game marketplace contract.
+//!
+//! # Events
+//!
+//! Each state-changing call emits one contract event. Topics are listed in
+//! order; the event data is either the single price value or void.
+//!
+//! - `PropertyListed`
+//!   - topics: `PropertyListed`, `property_id: u32`, `seller: Address`
+//!   - data: `price: i128`
+//! - `PropertyBought`
+//!   - topics: `PropertyBought`, `property_id: u32`, `buyer: Address`, `seller: Address`
+//!   - data: `price: i128`
+//! - `PropertyListingCancelled`
+//!   - topics: `PropertyListingCancelled`, `property_id: u32`, `seller: Address`
+//!   - data: void
+
 use soroban_sdk::{
-    contract, contractimpl, contracttype, panic_with_error, token, Address, Env, Vec,
+    contract, contractevent, contractimpl, contracttype, panic_with_error, token, Address, Env, Vec,
 };
 
 // ── Errors ────────────────────────────────────────────────────────────────────
@@ -52,6 +69,48 @@ enum DataKey {
     /// Persistent: the property id occupying index slot `u32`.
     IndexSlot(u32),
     Guard,
+}
+
+// ── Events ────────────────────────────────────────────────────────────────────
+
+/// Emitted when a property is listed for sale.
+///
+/// Topics: `(PropertyListed, property_id, seller)`. Data: `price`.
+#[contractevent(topics = ["PropertyListed"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PropertyListed {
+    #[topic]
+    pub property_id: u32,
+    #[topic]
+    pub seller: Address,
+    pub price: i128,
+}
+
+/// Emitted when a listed property is bought.
+///
+/// Topics: `(PropertyBought, property_id, buyer, seller)`. Data: `price`.
+#[contractevent(topics = ["PropertyBought"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PropertyBought {
+    #[topic]
+    pub property_id: u32,
+    #[topic]
+    pub buyer: Address,
+    #[topic]
+    pub seller: Address,
+    pub price: i128,
+}
+
+/// Emitted when a seller cancels a listing.
+///
+/// Topics: `(PropertyListingCancelled, property_id, seller)`. Data: void.
+#[contractevent(topics = ["PropertyListingCancelled"], data_format = "single-value")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PropertyListingCancelled {
+    #[topic]
+    pub property_id: u32,
+    #[topic]
+    pub seller: Address,
 }
 
 // ── TTL ───────────────────────────────────────────────────────────────────────
@@ -175,6 +234,7 @@ impl GameMarketplace {
 
         // Append to the index: the new listing takes the next free slot.
         let slot = Self::listing_count(&env);
+        let seller_for_event = seller.clone();
         let stored = StoredListing {
             listing: Listing {
                 seller,
@@ -196,6 +256,14 @@ impl GameMarketplace {
             .instance()
             .set(&DataKey::ListingCount, &(slot + 1));
         Self::extend_instance_ttl(&env);
+
+        // Emit PropertyListed event after successful state change.
+        PropertyListed {
+            property_id,
+            seller: seller_for_event,
+            price,
+        }
+        .publish(&env);
     }
 
     /// Purchase a listed property.
@@ -245,6 +313,15 @@ impl GameMarketplace {
         nft_client.transfer(&marketplace, &buyer, &property_id);
 
         Self::extend_instance_ttl(&env);
+
+        // Emit PropertyBought event after successful state change.
+        PropertyBought {
+            property_id,
+            buyer,
+            seller: listing.seller,
+            price: listing.price,
+        }
+        .publish(&env);
     }
 
     /// Cancel a listing and return the NFT to the seller.
@@ -276,6 +353,13 @@ impl GameMarketplace {
         nft_client.transfer(&marketplace, &seller, &property_id);
 
         Self::extend_instance_ttl(&env);
+
+        // Emit PropertyListingCancelled event after successful state change.
+        PropertyListingCancelled {
+            property_id,
+            seller,
+        }
+        .publish(&env);
     }
 
     /// Return a single listing.
@@ -402,10 +486,10 @@ mod tests {
     use soroban_sdk::{
         testutils::{
             storage::{Instance as _, Persistent as _},
-            Address as _, Ledger,
+            Address as _, Events as _, Ledger,
         },
         token::{StellarAssetClient, TokenClient},
-        Address, Env,
+        Address, Env, IntoVal, Symbol,
     };
 
     struct Setup<'a> {
@@ -1026,5 +1110,85 @@ mod tests {
         // Accrual restarts from the cancellation ledger at the kept level.
         set_sequence(&s.env, 6 * EPOCH_LENGTH);
         assert_eq!(accrued(&s, 41), BASE_RENTAL_RATE * num / den);
+    }
+
+    // ── events ───────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_list_emits_property_listed_event() {
+        let s = setup();
+        s.nft.approve(&s.treasury, &s.marketplace_id, &0);
+        s.marketplace.list(&s.treasury, &0, &1000);
+
+        assert_eq!(
+            s.env.events().all().filter_by_contract(&s.marketplace_id),
+            soroban_sdk::vec![
+                &s.env,
+                (
+                    s.marketplace_id.clone(),
+                    (
+                        Symbol::new(&s.env, "PropertyListed"),
+                        0_u32,
+                        s.treasury.clone()
+                    )
+                        .into_val(&s.env),
+                    1000_i128.into_val(&s.env),
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn test_buy_emits_property_bought_event() {
+        let s = setup();
+        let buyer = Address::generate(&s.env);
+        mint_land(&s, &buyer, 2000);
+
+        s.nft.approve(&s.treasury, &s.marketplace_id, &1);
+        s.marketplace.list(&s.treasury, &1, &500);
+        s.marketplace.buy(&buyer, &1);
+
+        assert_eq!(
+            s.env.events().all().filter_by_contract(&s.marketplace_id),
+            soroban_sdk::vec![
+                &s.env,
+                (
+                    s.marketplace_id.clone(),
+                    (
+                        Symbol::new(&s.env, "PropertyBought"),
+                        1_u32,
+                        buyer.clone(),
+                        s.treasury.clone()
+                    )
+                        .into_val(&s.env),
+                    500_i128.into_val(&s.env),
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn test_cancel_emits_property_listing_cancelled_event() {
+        let s = setup();
+        s.nft.approve(&s.treasury, &s.marketplace_id, &2);
+        s.marketplace.list(&s.treasury, &2, &300);
+        s.marketplace.cancel(&s.treasury, &2);
+
+        assert_eq!(
+            s.env.events().all().filter_by_contract(&s.marketplace_id),
+            soroban_sdk::vec![
+                &s.env,
+                (
+                    s.marketplace_id.clone(),
+                    (
+                        Symbol::new(&s.env, "PropertyListingCancelled"),
+                        2_u32,
+                        s.treasury.clone()
+                    )
+                        .into_val(&s.env),
+                    ().into_val(&s.env),
+                )
+            ]
+        );
     }
 }

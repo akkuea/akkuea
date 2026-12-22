@@ -1,6 +1,8 @@
 // Common schemas
 export {
   stellarAddressSchema,
+  contractIdSchema,
+  collateralAssetSchema,
   positiveAmountSchema,
   nonNegativeAmountSchema,
   percentageSchema,
@@ -9,6 +11,7 @@ export {
   unixTimestampSchema,
   transactionHashSchema,
 } from "./common.schema.js";
+export type { CollateralAsset } from "./common.schema.js";
 
 // Property schemas and types
 export {

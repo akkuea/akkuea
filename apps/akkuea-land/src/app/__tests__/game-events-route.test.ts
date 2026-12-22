@@ -34,7 +34,7 @@ const CLOSED_AT = "2026-10-16T12:00:00Z";
 const getEventsSpy = spyOn(rpc.Server.prototype, "getEvents");
 const getLatestLedgerSpy = spyOn(rpc.Server.prototype, "getLatestLedger");
 
-function rentEvent(id: string): rpc.Api.EventResponse {
+function listedEvent(id: string): rpc.Api.EventResponse {
   return {
     id,
     type: "contract",
@@ -46,12 +46,11 @@ function rentEvent(id: string): rpc.Api.EventResponse {
     txHash: "ab".repeat(32),
     contractId: new Contract(CONTRACT_ID),
     topic: [
-      xdr.ScVal.scvSymbol("RentCollected"),
-      xdr.ScVal.scvString("prop-1"),
+      xdr.ScVal.scvSymbol("PropertyListed"),
+      nativeToScVal(1, { type: "u32" }),
       nativeToScVal(PLAYER, { type: "address" }),
-      nativeToScVal(BigInt(40), { type: "i128" }),
     ],
-    value: xdr.ScVal.scvVoid(),
+    value: nativeToScVal(BigInt(2500), { type: "i128" }),
   };
 }
 
@@ -138,7 +137,7 @@ describe("GET /api/game/events", () => {
   });
 
   it("polls the RPC once for several open streams and sends each event once", async () => {
-    respondWith(rentEvent("route-1-a"), rentEvent("route-1-b"));
+    respondWith(listedEvent("route-1-a"), listedEvent("route-1-b"));
 
     const streams = await Promise.all([connect(), connect(), connect()]);
     await Promise.all(streams.map((stream) => stream.read(2)));

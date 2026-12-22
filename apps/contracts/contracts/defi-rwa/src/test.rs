@@ -267,7 +267,9 @@ fn mint_tokens(setup: &TestSetup, to: &Address, amount: i128) {
 
 struct BorrowTestSetup<'a> {
     env: Env,
+    #[allow(dead_code)]
     admin: Address,
+    #[allow(dead_code)]
     contract_id: Address,
     contract_client: PropertyTokenContractClient<'a>,
     borrower: Address,

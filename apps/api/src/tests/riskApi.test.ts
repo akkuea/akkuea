@@ -177,31 +177,51 @@ describe('Liquidation endpoint auth', () => {
     expect(response.status).toBe(403);
   });
 
-  test('Rejects liquidation when the position is unpriced', async () => {
+  test('Rejects missing or malformed txHash with 400 and does not call getLiquidationReadiness', async () => {
     const previousKey = process.env.LIQUIDATOR_API_KEY;
     const originalReadiness = RiskMonitoringController.getLiquidationReadiness;
+    let readinessCalled = false;
     process.env.LIQUIDATOR_API_KEY = 'test-liquidator-key';
-    RiskMonitoringController.getLiquidationReadiness = async () => ({
-      positionId: `${VALID_POOL_ID}-${VALID_BORROWER_ID}`,
-      isLiquidatable: false,
-      collateralToSeize: 0,
-      debtToCover: 0,
-      estimatedProceeds: 0,
-      reason: 'Pool asset price is stale',
-    });
+    RiskMonitoringController.getLiquidationReadiness = async () => {
+      readinessCalled = true;
+      return {
+        positionId: `${VALID_POOL_ID}-${VALID_BORROWER_ID}`,
+        isLiquidatable: false,
+        collateralToSeize: 0,
+        debtToCover: 0,
+        estimatedProceeds: 0,
+        reason: 'Pool asset price is stale',
+      };
+    };
 
     try {
       const url = `http://localhost/lending/pools/${VALID_POOL_ID}/positions/${VALID_BORROWER_ID}/liquidate`;
-      const response = await app.handle(
+
+      const missingBodyResponse = await app.handle(
         new Request(url, {
           method: 'POST',
           headers: { 'x-api-key': 'test-liquidator-key' },
         }),
       );
+      expect(missingBodyResponse.status).toBe(400);
+      const missingBodyData = (await missingBodyResponse.json()) as { error: string };
+      expect(missingBodyData.error).toBe('VALIDATION_ERROR');
 
-      expect(response.status).toBe(400);
-      const data = (await response.json()) as { message: string };
-      expect(data.message).toBe('Pool asset price is stale');
+      const malformedHashResponse = await app.handle(
+        new Request(url, {
+          method: 'POST',
+          headers: {
+            'x-api-key': 'test-liquidator-key',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ txHash: 'not-a-64-char-hex-hash' }),
+        }),
+      );
+      expect(malformedHashResponse.status).toBe(400);
+      const malformedHashData = (await malformedHashResponse.json()) as { error: string };
+      expect(malformedHashData.error).toBe('VALIDATION_ERROR');
+
+      expect(readinessCalled).toBe(false);
     } finally {
       RiskMonitoringController.getLiquidationReadiness = originalReadiness;
       if (previousKey === undefined) {

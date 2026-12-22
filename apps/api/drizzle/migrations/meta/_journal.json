@@ -176,6 +176,13 @@
       "when": 1797882120000,
       "tag": "0024_unique_deposit_position",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1797934282466,
+      "tag": "0025_add_lending_pools_contract_pool_id",
+      "breakpoints": true
     }
   ]
 }

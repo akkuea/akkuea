@@ -8,6 +8,12 @@
 # Follow-up: dependency upgrade track.
 # 2026-10-29: added GHSA-qr28-fpjm-wq7f (decode-uri-component). Fixed only in ESM-only 0.5.1,
 # unreachable from query-string 7 under walletconnect 2.21. Follow-up: Privy 3 upgrade.
+# 2026-12-23: added GHSA-42h4-gpjh-8xhf, GHSA-67qx-9g9r-35qr (domutils) and GHSA-mc5p-3gj7-h877
+# (es-toolkit). Transitive-only findings in webapp/land dependency stacks; no direct workspace
+# dependency owns the vulnerable ranges. Follow-up: dependency upgrade track.
 
 GHSA-mrhx-c7xc-m3w5  # zod (high) - can exhaust memory while validating oversized constrained collections - patched only in 4.6.6; zod 3 is direct in api, shared, webapp and land and transitive via privy, scalar, reown and eslint-plugin-react-hooks; remove once the zod 4 migration (#1290) and those dependencies move off zod 3
 GHSA-qr28-fpjm-wq7f  # decode-uri-component (high) - quadratic DoS decoding percent-encoded runs - patched only in ESM-only 0.5.1; transitive via @privy-io/react-auth 2 -> @walletconnect/utils 2.21 -> query-string 7.1.3 (CJS require, override breaks it); remove with the Privy 3 upgrade
+GHSA-42h4-gpjh-8xhf  # domutils (high) - removeSubsets() can cause excessive CPU use on deeply nested/wide docs - transitive via @akkuea/webapp storybook webpack stack (html-webpack-plugin -> pretty-error -> renderkid -> htmlparser2 -> domutils 2.8.0); remove when deps move off domutils <=4.0.2
+GHSA-67qx-9g9r-35qr  # domutils (high) - getFeed() can multiply media objects for nested feed items - same transitive path as GHSA-42h4-gpjh-8xhf; remove with domutils upgrade
+GHSA-mc5p-3gj7-h877  # es-toolkit (high) - compat template compiles attacker-controlled options into executable source - transitive via webapp recharts and webapp/land walletconnect/reown stacks (es-toolkit 1.33.0-1.54.0); remove when deps move to patched >=1.53.1

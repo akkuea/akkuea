@@ -30,6 +30,7 @@ const VALID_API_ENV = {
   PORT: "3001",
   NODE_ENV: "development",
   LOG_LEVEL: "info",
+  JWT_SECRET: "0123456789abcdef0123456789abcdef",
   WEBHOOK_SECRET: "0123456789abcdef0123456789abcdef",
   OPERATIONS_BACKEND_CREDENTIAL: "0123456789abcdef0123456789abcdef",
   OPERATIONS_ALLOWED_WALLETS: "*",
@@ -95,6 +96,51 @@ describe("Environment Validation Module", () => {
         const error = err as EnvValidationError;
         expect(error.message).toContain("DATABASE_URL");
         expect(error.message).toContain("docs/ENV_SETUP.md");
+      }
+    });
+
+    it("fails when JWT_SECRET is missing", () => {
+      const invalidEnv = { ...VALID_API_ENV };
+      delete (invalidEnv as Record<string, string | undefined>).JWT_SECRET;
+
+      expect(() => validateApiEnv(invalidEnv)).toThrow(EnvValidationError);
+      try {
+        validateApiEnv(invalidEnv);
+      } catch (err) {
+        const error = err as EnvValidationError;
+        expect(error.message).toContain("JWT_SECRET");
+      }
+    });
+
+    it("fails when JWT_SECRET is shorter than 32 characters", () => {
+      const invalidEnv = {
+        ...VALID_API_ENV,
+        JWT_SECRET: "too-short-secret-key",
+      };
+
+      expect(() => validateApiEnv(invalidEnv)).toThrow(EnvValidationError);
+      try {
+        validateApiEnv(invalidEnv);
+      } catch (err) {
+        const error = err as EnvValidationError;
+        expect(error.message).toContain("JWT_SECRET");
+        expect(error.message).toContain("32");
+      }
+    });
+
+    it("fails when JWT_SECRET is set to the old default placeholder", () => {
+      const invalidEnv = {
+        ...VALID_API_ENV,
+        JWT_SECRET: "super-secret-default-key-for-dev",
+      };
+
+      expect(() => validateApiEnv(invalidEnv)).toThrow(EnvValidationError);
+      try {
+        validateApiEnv(invalidEnv);
+      } catch (err) {
+        const error = err as EnvValidationError;
+        expect(error.message).toContain("JWT_SECRET");
+        expect(error.message).toContain("placeholder");
       }
     });
 

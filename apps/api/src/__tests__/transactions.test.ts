@@ -1,3 +1,4 @@
+import { getTestJwtSecret } from '../test-helpers/jwt';
 import { describe, expect, it, beforeAll, afterAll } from 'bun:test';
 import { Elysia } from 'elysia';
 import jwt from 'jsonwebtoken';
@@ -9,7 +10,7 @@ import { db } from '../db';
 import { transactions, users, type User } from '../db/schema';
 
 const skipIfNoDatabase = !process.env.DATABASE_URL;
-const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-default-key-for-dev';
+const JWT_SECRET = getTestJwtSecret();
 const WALLET_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const HEX = '0123456789abcdef';
 

@@ -17,6 +17,7 @@ import {
   createNodeContractSigner,
   DefiLendingContractClient,
   RealEstateTokenContractClient,
+  WhitelistError,
 } from '@akkuea/shared';
 import { ApiError } from '../errors/ApiError';
 import { getRealEstateTokenContractId } from '../config/contracts';
@@ -61,6 +62,34 @@ export interface PreparePurchaseSharesParams {
   paymentToken: string;
 }
 
+export interface CreateLendingPoolParams {
+  contractId: string;
+  adminPublicKey: string;
+  adminSecret: string;
+  /** Database pool UUID, used as the contract's pool_id. */
+  poolId: string;
+  name: string;
+  asset: string;
+  /** Token contract the pool lends (a C... contract id). */
+  assetAddress: string;
+  /** Risk parameters already scaled to the contract's PRECISION. */
+  collateralFactor: bigint;
+  liquidationThreshold: bigint;
+  liquidationPenalty: bigint;
+  closeFactor: bigint;
+  reserveFactor: number;
+}
+
+export interface SubmittedPoolCreation {
+  txHash: string;
+  /**
+   * Soroban RPC's verdict on the transaction. `unknown` means the wait ended
+   * before the transaction was included, so create_pool may still land and the
+   * caller must not report a failure.
+   */
+  status: 'success' | 'failed' | 'unknown';
+}
+
 /** The `SharePurchase` event the contract emits on a successful purchase. */
 export interface SharePurchaseEvent {
   propertyId: string;
@@ -85,8 +114,57 @@ export interface VerifiedPurchaseTransaction {
   sharePurchase: SharePurchaseEvent;
 }
 
+/** The `Liquidation` event the contract emits on a successful liquidation. */
+export interface LiquidationEvent {
+  poolId: string;
+  borrower: string;
+  liquidator: string;
+  debtRepaid: bigint;
+  collateralSeized: bigint;
+  penalty: bigint;
+}
+
+/** The `BadDebtWrittenOffEvent` emitted when collateral runs out before debt. */
+export interface BadDebtEvent {
+  poolId: string;
+  borrower: string;
+  amount: bigint;
+  coveredByReserves: bigint;
+  socialized: bigint;
+}
+
+/** The `BorrowPosition` returned by the contract's `liquidate` call. */
+export interface LiquidateReturnedPosition {
+  principal: bigint;
+  accruedInterest: bigint;
+  collateralAmount: bigint;
+}
+
+/** Everything confirmed about a submitted `liquidate` transaction. */
+export interface VerifiedLiquidationTransaction {
+  txHash: string;
+  sourceAccount: string;
+  contractId: string;
+  functionName: string;
+  call: {
+    liquidator: string;
+    poolId: string;
+    borrower: string;
+    debtToCover: bigint;
+  };
+  liquidation: LiquidationEvent;
+  returnedPosition: LiquidateReturnedPosition;
+  badDebt: BadDebtEvent | null;
+}
+
 /** Event name that identifies the `SharePurchase` event (snake_case topic 0). */
 const SHARE_PURCHASE_EVENT = 'share_purchase';
+/** Event name that identifies the `Liquidation` event (snake_case topic 0). */
+const LIQUIDATION_EVENT = 'liquidation';
+/** Event name that identifies the `BadDebtWrittenOffEvent` (snake_case topic 0). */
+const BAD_DEBT_EVENT = 'bad_debt';
+const WHITELIST_TRANSACTION_TIMEOUT_MS = 60_000;
+const WHITELIST_TRANSACTION_POLL_INTERVAL_MS = 1_000;
 
 /** Contract events as parsed by the Soroban RPC client from `getTransaction`. */
 type RpcContractEvent =
@@ -111,7 +189,7 @@ export class StellarService {
     this.sorobanRpcServer = sorobanRpcServer ?? null;
   }
 
-  /** Lazily built Soroban RPC client, used to verify submitted purchases. */
+  /** Lazily built Soroban RPC client, used for submitted transaction flows. */
   private getSorobanRpcServer(): InstanceType<typeof SorobanRpc.Server> {
     if (!this.sorobanRpcServer) {
       this.sorobanRpcServer = new SorobanRpc.Server(this.sorobanRpcUrl, {
@@ -311,6 +389,133 @@ export class StellarService {
   }
 
   /**
+   * Read-only check whether a property id is already listed on `defi-rwa`.
+   * `defi-rwa` exposes no property getter, so read the persistent
+   * `StorageKey::Property(id)` contract data entry directly.
+   */
+  async isPropertyListedOnChain(params: {
+    contractId: string;
+    sorobanPropertyId: number;
+  }): Promise<boolean> {
+    this.assertValidContractId(params.contractId);
+
+    try {
+      const ledgerKey = xdr.LedgerKey.contractData(
+        new xdr.LedgerKeyContractData({
+          contract: new Contract(params.contractId).address().toScAddress(),
+          key: xdr.ScVal.scvVec([
+            xdr.ScVal.scvSymbol('Property'),
+            nativeToScVal(BigInt(params.sorobanPropertyId), { type: 'u64' }),
+          ]),
+          durability: xdr.ContractDataDurability.persistent,
+        }),
+      );
+      const response = await this.getSorobanRpcServer().getLedgerEntries(ledgerKey);
+      return response.entries.length > 0;
+    } catch (error) {
+      throw ApiError.internal(
+        this.describeError(error, 'Failed to inspect on-chain property listing state'),
+      );
+    }
+  }
+
+  /**
+   * Creates a lending pool on chain with an admin-signed `create_pool`. The
+   * generated client cannot be used for this call because its create_pool has
+   * no close_factor argument, so the call is built with explicit ScVals.
+   *
+   * A create_pool that the contract accepted is not lost to a timeout: the
+   * transaction is submitted, then polled on Soroban RPC, so an unknown result
+   * is reported as unconfirmed instead of a failure.
+   */
+  async createLendingPool(params: CreateLendingPoolParams): Promise<SubmittedPoolCreation> {
+    this.assertValidContractId(params.contractId);
+    this.assertValidAddress(params.adminPublicKey);
+    this.assertValidContractId(params.assetAddress);
+
+    const rpc = this.getSorobanRpcServer();
+    const source = await rpc.getAccount(params.adminPublicKey);
+    const contract = new Contract(params.contractId);
+
+    const transaction = new TransactionBuilder(source, {
+      fee: '100',
+      networkPassphrase: this.networkPassphrase,
+    })
+      .addOperation(
+        toOperation(
+          contract.call(
+            'create_pool',
+            nativeToScVal(params.adminPublicKey, { type: 'address' }),
+            nativeToScVal(params.poolId, { type: 'string' }),
+            nativeToScVal(params.name, { type: 'string' }),
+            nativeToScVal(params.asset, { type: 'string' }),
+            nativeToScVal(params.assetAddress, { type: 'address' }),
+            nativeToScVal(params.collateralFactor, { type: 'i128' }),
+            nativeToScVal(params.liquidationThreshold, { type: 'i128' }),
+            nativeToScVal(params.liquidationPenalty, { type: 'i128' }),
+            nativeToScVal(params.closeFactor, { type: 'i128' }),
+            nativeToScVal(params.reserveFactor, { type: 'u32' }),
+          ),
+        ),
+      )
+      .setTimeout(30)
+      .build();
+
+    const prepared = await rpc.prepareTransaction(transaction);
+    prepared.sign(Keypair.fromSecret(params.adminSecret));
+
+    const sent = await rpc.sendTransaction(prepared);
+    if (sent.status === 'ERROR') {
+      throw ApiError.badRequest('Soroban rejected the create_pool transaction');
+    }
+
+    return { txHash: sent.hash, status: await this.pollPoolCreation(sent.hash, rpc) };
+  }
+
+  /**
+   * Polls Soroban RPC for the verdict on a submitted create_pool. Returns
+   * `unknown` when the wait ends before the transaction is included, so the
+   * caller can avoid reporting a failure for a call that may still land.
+   */
+  private async pollPoolCreation(
+    hash: string,
+    rpc: InstanceType<typeof SorobanRpc.Server>,
+  ): Promise<'success' | 'failed' | 'unknown'> {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const result = await rpc.getTransaction(hash);
+      if (result.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
+        return 'success';
+      }
+      if (result.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
+        return 'failed';
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    return 'unknown';
+  }
+
+  /**
+   * Reads a submitted transaction from Soroban RPC and reports its verdict.
+   * `pending` covers both "not yet included" and "not found" so a caller can
+   * retry rather than treating a slow network as a failure. Used to confirm a
+   * create_pool that was still pending when it was submitted.
+   */
+  async getSorobanTransactionOutcome(txHash: string): Promise<'success' | 'failed' | 'pending'> {
+    if (!/^[0-9a-fA-F]{64}$/.test(txHash)) {
+      throw ApiError.badRequest('Transaction hash must be a 64-character hex string');
+    }
+
+    const response = await this.getSorobanRpcServer().getTransaction(txHash);
+    if (response.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
+      return 'success';
+    }
+    if (response.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
+      return 'failed';
+    }
+    return 'pending';
+  }
+
+  /**
    * Builds a simulated, unsigned `purchase_shares` transaction with the buyer
    * as its source. The buyer signs it with their wallet and submits it; the API
    * never signs purchases itself.
@@ -398,6 +603,286 @@ export class StellarService {
       functionName: 'purchase_shares',
       call,
       sharePurchase,
+    };
+  }
+
+  /**
+   * Loads a submitted liquidation transaction from Soroban RPC and verifies
+   * that it succeeded, invoked `liquidate` on the expected contract, emitted a
+   * `Liquidation` event for the expected pool and borrower, and decodes the
+   * returned `BorrowPosition` plus any `bad_debt` write-off event for the same
+   * `(pool_id, borrower)` pair. The API never builds or submits liquidations.
+   */
+  async verifyLiquidationTransaction(
+    txHash: string,
+    expectedContractId: string,
+    expectedPoolId: string,
+    expectedBorrower: string,
+  ): Promise<VerifiedLiquidationTransaction> {
+    if (!/^[0-9a-fA-F]{64}$/.test(txHash)) {
+      throw ApiError.badRequest('Transaction hash must be a 64-character hex string');
+    }
+    this.assertValidContractId(expectedContractId);
+
+    const response = await this.getSorobanRpcServer().getTransaction(txHash);
+    if (response.status === SorobanRpc.Api.GetTransactionStatus.NOT_FOUND) {
+      throw ApiError.notFound(`Transaction ${txHash} was not found on Soroban RPC`);
+    }
+    if (response.status !== SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
+      throw ApiError.validation(`Transaction ${txHash} did not succeed on-chain`);
+    }
+    if (response.feeBump) {
+      throw ApiError.validation(
+        `Transaction ${txHash} is a fee bump; only single transactions can be confirmed`,
+      );
+    }
+
+    const { sourceAccount, call } = this.parseLiquidateCall(
+      response.envelopeXdr,
+      expectedContractId,
+    );
+    const events = this.extractContractEvents(response);
+    const liquidation = this.parseLiquidationEvent(events, expectedContractId);
+    if (!liquidation) {
+      throw ApiError.validation(
+        `Transaction ${txHash} emitted no Liquidation event for contract ${expectedContractId}`,
+      );
+    }
+    if (liquidation.poolId !== expectedPoolId) {
+      throw ApiError.validation(
+        `Liquidation event pool_id ${liquidation.poolId} does not match expected pool ${expectedPoolId}`,
+      );
+    }
+    if (liquidation.borrower !== expectedBorrower) {
+      throw ApiError.validation(
+        `Liquidation event borrower ${liquidation.borrower} does not match expected borrower ${expectedBorrower}`,
+      );
+    }
+
+    const returnedPosition = this.parseLiquidateReturnValue(response);
+    const badDebt = this.parseBadDebtEvent(
+      events,
+      expectedContractId,
+      expectedPoolId,
+      expectedBorrower,
+    );
+
+    return {
+      txHash: response.txHash,
+      sourceAccount,
+      contractId: expectedContractId,
+      functionName: 'liquidate',
+      call,
+      liquidation,
+      returnedPosition,
+      badDebt,
+    };
+  }
+
+  /**
+   * Simulates `get_pool(contractPoolId)` on the lending contract and returns
+   * the pool's `asset_address`, or `null` when the pool does not exist. Used to
+   * validate legacy pool links before saving them.
+   */
+  async simulateGetPool(
+    contractId: string,
+    contractPoolId: string,
+  ): Promise<{ assetAddress: string } | null> {
+    this.assertValidContractId(contractId);
+
+    const rpcServer = this.getSorobanRpcServer();
+    const sourceAccount = process.env.STELLAR_ADMIN_PUBLIC_KEY;
+    if (!sourceAccount) {
+      throw ApiError.badRequest('Soroban simulation requires a configured source account');
+    }
+    this.assertValidAddress(sourceAccount);
+
+    const account = await rpcServer.getAccount(sourceAccount);
+    const contract = new Contract(contractId);
+    const transaction = new TransactionBuilder(account, {
+      fee: '100',
+      networkPassphrase: this.networkPassphrase,
+    })
+      .addOperation(
+        toOperation(contract.call('get_pool', nativeToScVal(contractPoolId, { type: 'string' }))),
+      )
+      .setTimeout(30)
+      .build();
+
+    const simulation = await rpcServer.simulateTransaction(transaction);
+    if (SorobanRpc.Api.isSimulationError(simulation)) {
+      return null;
+    }
+    const retval = simulation.result?.retval;
+    if (!retval || retval.type === 'scvVoid') {
+      return null;
+    }
+    if (retval.type !== 'scvMap') {
+      throw ApiError.validation('get_pool simulation returned an unexpected value');
+    }
+
+    const data = scValToNative(retval) as Record<string, unknown>;
+    const assetAddress = data.asset_address;
+    if (typeof assetAddress !== 'string' || assetAddress.length === 0) {
+      throw ApiError.validation('get_pool simulation returned no asset_address');
+    }
+    return { assetAddress };
+  }
+
+  /**
+   * Decodes the single `liquidate` invocation a confirmed transaction must
+   * contain. Anything else is rejected.
+   */
+  private parseLiquidateCall(
+    envelope: xdr.TransactionEnvelope,
+    expectedContractId: string,
+  ): { sourceAccount: string; call: VerifiedLiquidationTransaction['call'] } {
+    const transaction = new Transaction(envelope, this.networkPassphrase);
+    if (transaction.operations.length !== 1) {
+      throw ApiError.validation(
+        'A liquidation transaction must contain exactly one contract invocation',
+      );
+    }
+
+    const [operation] = transaction.operations;
+    if (operation?.type !== 'invokeHostFunction') {
+      throw ApiError.validation('A liquidation transaction must invoke the lending contract');
+    }
+
+    const func = (operation as unknown as { func?: xdr.HostFunction }).func;
+    if (!func || func.type !== 'hostFunctionTypeInvokeContract') {
+      throw ApiError.validation('A liquidation transaction must invoke a contract function');
+    }
+
+    const { contractAddress, functionName, args } = func.invokeContract;
+    const contractId = Address.fromScAddress(contractAddress).toString();
+    if (contractId !== expectedContractId) {
+      throw ApiError.validation(
+        `Transaction invokes contract ${contractId}, expected ${expectedContractId}`,
+      );
+    }
+    if (functionName.toString() !== 'liquidate') {
+      throw ApiError.validation(`Transaction calls ${functionName.toString()}, expected liquidate`);
+    }
+    if (args.length !== 4) {
+      throw ApiError.validation('liquidate must be called with exactly four arguments');
+    }
+    const [liquidatorArg, poolIdArg, borrowerArg, debtToCoverArg] = args;
+    if (!liquidatorArg || !poolIdArg || !borrowerArg || !debtToCoverArg) {
+      throw ApiError.validation('liquidate arguments are malformed');
+    }
+
+    return {
+      sourceAccount: transaction.source,
+      call: {
+        liquidator: this.asNativeAddress(liquidatorArg),
+        poolId: this.asNativeString(poolIdArg),
+        borrower: this.asNativeAddress(borrowerArg),
+        debtToCover: this.asNativeBigInt(debtToCoverArg),
+      },
+    };
+  }
+
+  /** Picks the `Liquidation` event out of a transaction's contract events. */
+  private parseLiquidationEvent(
+    events: RpcContractEvent[],
+    expectedContractId: string,
+  ): LiquidationEvent | null {
+    for (const event of events) {
+      const eventContractId = event.contractId
+        ? Address.contract(event.contractId.toBytes()).toString()
+        : null;
+      if (eventContractId !== expectedContractId) {
+        continue;
+      }
+      if (event.body.type !== 'v0') {
+        continue;
+      }
+      const [topic] = event.body.v0.topics;
+      if (topic?.type !== 'scvSymbol' || topic.value !== LIQUIDATION_EVENT) {
+        continue;
+      }
+      if (event.body.v0.data.type !== 'scvMap') {
+        continue;
+      }
+
+      const data = scValToNative(event.body.v0.data) as Record<string, unknown>;
+      return {
+        poolId: String(data.pool_id),
+        borrower: String(data.borrower),
+        liquidator: String(data.liquidator),
+        debtRepaid: this.asEventAmount(data.debt_repaid),
+        collateralSeized: this.asEventAmount(data.collateral_seized),
+        penalty: this.asEventAmount(data.penalty),
+      };
+    }
+
+    return null;
+  }
+
+  /** Picks the `bad_debt` event for the same pool and borrower, if present. */
+  private parseBadDebtEvent(
+    events: RpcContractEvent[],
+    expectedContractId: string,
+    expectedPoolId: string,
+    expectedBorrower: string,
+  ): BadDebtEvent | null {
+    for (const event of events) {
+      const eventContractId = event.contractId
+        ? Address.contract(event.contractId.toBytes()).toString()
+        : null;
+      if (eventContractId !== expectedContractId) {
+        continue;
+      }
+      if (event.body.type !== 'v0') {
+        continue;
+      }
+      const [topic] = event.body.v0.topics;
+      if (topic?.type !== 'scvSymbol' || topic.value !== BAD_DEBT_EVENT) {
+        continue;
+      }
+      if (event.body.v0.data.type !== 'scvMap') {
+        continue;
+      }
+
+      const data = scValToNative(event.body.v0.data) as Record<string, unknown>;
+      const poolId = String(data.pool_id);
+      const borrower = String(data.borrower);
+      if (poolId !== expectedPoolId || borrower !== expectedBorrower) {
+        continue;
+      }
+      return {
+        poolId,
+        borrower,
+        amount: this.asEventAmount(data.amount),
+        coveredByReserves: this.asEventAmount(data.covered_by_reserves),
+        socialized: this.asEventAmount(data.socialized),
+      };
+    }
+
+    return null;
+  }
+
+  /** Decodes the `BorrowPosition` returned by the `liquidate` call. */
+  private parseLiquidateReturnValue(
+    response: SorobanRpc.Api.GetSuccessfulTransactionResponse,
+  ): LiquidateReturnedPosition {
+    const meta = response.resultMetaXdr;
+    let retval: xdr.ScVal | undefined;
+    if (meta.type === 'v3' && meta.v3.sorobanMeta) {
+      retval = meta.v3.sorobanMeta.returnValue;
+    } else if (meta.type === 'v4' && meta.v4.sorobanMeta) {
+      retval = meta.v4.sorobanMeta.returnValue ?? undefined;
+    }
+    if (!retval || retval.type !== 'scvMap') {
+      throw ApiError.validation('liquidate transaction returned no BorrowPosition');
+    }
+
+    const data = scValToNative(retval) as Record<string, unknown>;
+    return {
+      principal: this.asEventAmount(data.principal),
+      accruedInterest: this.asEventAmount(data.accrued_interest),
+      collateralAmount: this.asEventAmount(data.collateral_amount),
     };
   }
 
@@ -539,6 +1024,14 @@ export class StellarService {
     throw ApiError.validation('Expected an integer argument');
   }
 
+  private asNativeString(value: xdr.ScVal): string {
+    const native = scValToNative(value);
+    if (typeof native === 'string') {
+      return native;
+    }
+    throw ApiError.validation('Expected a string argument');
+  }
+
   private asEventAmount(value: unknown): bigint {
     if (typeof value === 'bigint') {
       return value;
@@ -569,23 +1062,141 @@ export class StellarService {
     adminSecret: string,
     walletAddress: string,
   ): Promise<string> {
+    return this.submitWhitelistMutation(
+      contractId,
+      adminPublicKey,
+      adminSecret,
+      walletAddress,
+      'approve',
+    );
+  }
+
+  async submitWhitelistRevoke(
+    contractId: string,
+    adminPublicKey: string,
+    adminSecret: string,
+    walletAddress: string,
+  ): Promise<string> {
+    return this.submitWhitelistMutation(
+      contractId,
+      adminPublicKey,
+      adminSecret,
+      walletAddress,
+      'revoke',
+    );
+  }
+
+  private async submitWhitelistMutation(
+    contractId: string,
+    adminPublicKey: string,
+    adminSecret: string,
+    walletAddress: string,
+    method: 'approve' | 'revoke',
+  ): Promise<string> {
     this.assertValidContractId(contractId);
     this.assertValidAddress(adminPublicKey);
     this.assertValidAddress(walletAddress);
 
-    const adminScVal = nativeToScVal(adminPublicKey, { type: 'address' });
-    const walletScVal = nativeToScVal(walletAddress, { type: 'address' });
-
-    const unsignedXdr = await this.callContractLegacy(
-      contractId,
-      'approve',
-      [adminScVal, walletScVal],
-      adminPublicKey,
-    );
-    const transaction = TransactionBuilder.fromXDR(unsignedXdr, this.networkPassphrase);
     const signer = Keypair.fromSecret(adminSecret);
-    transaction.sign(signer);
-    return this.submitTransaction(transaction.toXDR());
+    if (signer.publicKey() !== adminPublicKey) {
+      throw ApiError.internal('Configured admin secret does not match the admin public key');
+    }
+
+    try {
+      const rpcServer = this.getSorobanRpcServer();
+      const account = await rpcServer.getAccount(adminPublicKey);
+      const contract = new Contract(contractId);
+      const transaction = new TransactionBuilder(account, {
+        fee: '100',
+        networkPassphrase: this.networkPassphrase,
+      })
+        .addOperation(
+          toOperation(
+            contract.call(
+              method,
+              nativeToScVal(adminPublicKey, { type: 'address' }),
+              nativeToScVal(walletAddress, { type: 'address' }),
+            ),
+          ),
+        )
+        .setTimeout(30)
+        .build();
+
+      let preparedTransaction: Transaction;
+      try {
+        preparedTransaction = await rpcServer.prepareTransaction(transaction);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const contractErrorCode = message.match(/Error\(Contract,\s*#?(\d+)\)/)?.[1];
+        const contractError = contractErrorCode
+          ? Object.entries(WhitelistError).find(([code]) => code === contractErrorCode)?.[1].message
+          : undefined;
+        const detail = contractError
+          ? `${contractError} (contract error ${contractErrorCode})`
+          : message;
+        throw new ApiError(
+          502,
+          'WHITELIST_SIMULATION_FAILED',
+          `Whitelist ${method} simulation failed: ${detail}`,
+        );
+      }
+
+      preparedTransaction.sign(signer);
+      const submission = await rpcServer.sendTransaction(preparedTransaction);
+      if (submission.status === 'ERROR') {
+        throw new ApiError(
+          502,
+          'WHITELIST_SUBMISSION_FAILED',
+          `Soroban RPC rejected the whitelist ${method} transaction`,
+        );
+      }
+      if (submission.status !== 'PENDING' && submission.status !== 'DUPLICATE') {
+        throw new ApiError(
+          503,
+          'WHITELIST_SUBMISSION_UNAVAILABLE',
+          `Soroban RPC could not accept the whitelist ${method} transaction`,
+        );
+      }
+
+      const deadline = Date.now() + WHITELIST_TRANSACTION_TIMEOUT_MS;
+      while (Date.now() < deadline) {
+        const result = await rpcServer.getTransaction(submission.hash);
+        if (result.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS) {
+          return result.txHash;
+        }
+        if (result.status === SorobanRpc.Api.GetTransactionStatus.FAILED) {
+          throw new ApiError(
+            502,
+            'WHITELIST_TRANSACTION_FAILED',
+            `Soroban whitelist ${method} transaction ${submission.hash} failed`,
+          );
+        }
+
+        const remainingTime = deadline - Date.now();
+        if (remainingTime > 0) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, Math.min(WHITELIST_TRANSACTION_POLL_INTERVAL_MS, remainingTime)),
+          );
+        }
+      }
+
+      throw new ApiError(
+        504,
+        'WHITELIST_TRANSACTION_TIMEOUT',
+        `Soroban whitelist ${method} transaction ${submission.hash} was not confirmed before timeout`,
+      );
+    } catch (error) {
+      if (error instanceof ApiError) {
+        throw error;
+      }
+      throw new ApiError(
+        503,
+        'WHITELIST_RPC_UNAVAILABLE',
+        `Soroban RPC failed during whitelist ${method}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
   }
 
   createKeypair(): { publicKey: string; secretKey: string } {
@@ -721,7 +1332,6 @@ export class StellarService {
           amount: this.asBigInt(args[3]),
         });
       // SEP-41 token transfer allowance, not the pilot-whitelist approve.
-      // Pilot-whitelist approvals bypass this switch and use the legacy XDR path.
       case 'approve':
         return tokenClient.approve({
           owner: this.asAddress(args[0]),
@@ -754,8 +1364,12 @@ export class StellarService {
           collateralFactor: this.asBigInt(args[5]),
           liquidationThreshold: this.asBigInt(args[6]),
           liquidationPenalty: this.asBigInt(args[7]),
-          reserveFactor: this.asNumber(args[8]),
+          closeFactor: this.asBigInt(args[8]),
+          reserveFactor: this.asNumber(args[9]),
         });
+      // create_pool is not routed through the generated client: its
+      // createPool has no close_factor argument, so it is built with explicit
+      // ScVals in createLendingPool.
       case 'deposit':
         return lendingClient.deposit({
           actor: this.asAddress(args[0]),

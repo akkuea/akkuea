@@ -8,6 +8,7 @@ import {
   hashEvidenceFile,
   type EvidenceDigest,
 } from "@/services/pilot/evidenceHash";
+import { parseEvidenceLink } from "@/services/pilot/evidenceLink";
 import {
   prepareRecordEvidence,
   summarizeRecordEvidence,
@@ -29,7 +30,11 @@ type Step =
   | { name: "compose" }
   | { name: "preparing" }
   | { name: "prepared"; payloadJson: string; summary: RecordEvidenceSummary }
-  | { name: "finalizing"; payloadJson: string }
+  | {
+      name: "finalizing";
+      payloadJson: string;
+      summary: RecordEvidenceSummary;
+    }
   | { name: "done"; hash: string };
 
 /**
@@ -64,11 +69,20 @@ export function RecordEvidenceCosignPanel({
     return BigInt(Math.round(value * 10 ** 7));
   }, [totalIncome]);
 
+  const parsedLink = useMemo(
+    () => parseEvidenceLink(evidenceLink),
+    [evidenceLink],
+  );
+  const linkError =
+    evidenceLink.length > 0 && !parsedLink
+      ? t("submission.invalidLink")
+      : undefined;
+
   const canPrepare =
     cycleId.trim().length > 0 &&
     digest !== null &&
     !isHashing &&
-    evidenceLink.trim().length > 0 &&
+    parsedLink !== null &&
     parsedIncome !== null;
 
   async function handleFileChange(selected: File | null) {
@@ -91,7 +105,7 @@ export function RecordEvidenceCosignPanel({
   }
 
   async function prepare() {
-    if (!canPrepare || !digest || parsedIncome === null) return;
+    if (!canPrepare || !digest || parsedIncome === null || !parsedLink) return;
     setError(null);
     setStep({ name: "preparing" });
     try {
@@ -100,7 +114,7 @@ export function RecordEvidenceCosignPanel({
         ally: allyAddress,
         cycleId: cycleId.trim(),
         evidenceHash: digest.bytes,
-        evidenceLink: evidenceLink.trim(),
+        evidenceLink: parsedLink.href,
         totalIncome: parsedIncome,
       });
       const summary = summarizeRecordEvidence(payloadJson);
@@ -111,12 +125,20 @@ export function RecordEvidenceCosignPanel({
     }
   }
 
-  async function finalize(payloadJson: string) {
+  async function finalize(candidatePayloadJson: string) {
+    if (step.name !== "prepared") return;
+    const preparedPayloadJson = step.payloadJson;
+    const preparedSummary = step.summary;
     setError(null);
-    setStep({ name: "finalizing", payloadJson });
+    setStep({
+      name: "finalizing",
+      payloadJson: preparedPayloadJson,
+      summary: preparedSummary,
+    });
     try {
       const { hash } = await finalizeAndSubmitRecordEvidence({
-        payloadJson,
+        payloadJson: candidatePayloadJson,
+        expectedPayloadJson: preparedPayloadJson,
         operatorAddress,
         signTransaction,
       });
@@ -125,8 +147,8 @@ export function RecordEvidenceCosignPanel({
     } catch (finalizeError) {
       setStep({
         name: "prepared",
-        payloadJson,
-        summary: summarizeRecordEvidence(payloadJson),
+        payloadJson: preparedPayloadJson,
+        summary: preparedSummary,
       });
       setError(describeError(finalizeError, t("queue.actionFailed")));
     }
@@ -213,6 +235,7 @@ export function RecordEvidenceCosignPanel({
             value={evidenceLink}
             disabled={step.name === "preparing"}
             hint={t("submission.linkHint")}
+            error={linkError}
             onChange={(event) => setEvidenceLink(event.target.value)}
           />
 
@@ -246,10 +269,7 @@ export function RecordEvidenceCosignPanel({
     );
   }
 
-  const summary =
-    step.name === "prepared"
-      ? step.summary
-      : summarizeRecordEvidence(step.payloadJson);
+  const summary = step.summary;
   const payloadJson = step.payloadJson;
 
   return (
@@ -332,7 +352,11 @@ export function RecordEvidenceCosignPanel({
                 size="sm"
                 variant="secondary"
                 className="mt-2"
-                disabled={returnedPayload.trim().length === 0}
+                isLoading={step.name === "finalizing"}
+                disabled={
+                  step.name === "finalizing" ||
+                  returnedPayload.trim().length === 0
+                }
                 onClick={() => void finalize(returnedPayload.trim())}
               >
                 {t("cosign.checkResponseButton")}

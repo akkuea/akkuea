@@ -97,6 +97,25 @@ describe("API Client", () => {
 
       expect(calls[0].options.body).toBeUndefined();
     });
+
+    it("sends FormData unchanged without a JSON content type", async () => {
+      const { fetchMock, calls } = setupMockFetch({ status: 200, body: {} });
+      global.fetch = fetchMock;
+
+      const client = createApiClient({ baseUrl: "https://api.test.com" });
+      const formData = new FormData();
+      formData.append("documentType", "national_id");
+      formData.append(
+        "file",
+        new File(["id"], "national-id.png", { type: "image/png" }),
+      );
+
+      await client.post("/kyc/upload", formData);
+
+      expect(calls[0].options.body).toBe(formData);
+      const headers = calls[0].options.headers as Headers;
+      expect(headers.get("Content-Type")).toBeNull();
+    });
   });
 
   describe("PUT requests", () => {
@@ -321,6 +340,155 @@ describe("API Client", () => {
       }
       // Should have attempted multiple times (initial + retry)
       expect(callCount).toBeGreaterThan(1);
+    });
+  });
+
+  describe("Idempotency-Key", () => {
+    it("sends the same key on every retry of a POST", async () => {
+      const { fetchMock, calls } = setupMockFetch([
+        { status: 503, body: { message: "Unavailable" } },
+        { status: 503, body: { message: "Unavailable" } },
+        { status: 200, body: { success: true } },
+      ]);
+      global.fetch = fetchMock;
+
+      const client = createApiClient({ baseUrl: "https://api.test.com" });
+      const response = await client.post(
+        "/test",
+        { amount: 1 },
+        {
+          retries: 3,
+          retryDelay: 10,
+        },
+      );
+
+      expect(response.data).toEqual({ success: true });
+      expect(calls.length).toBe(3);
+      const keys = calls.map((call) =>
+        (call.options.headers as Headers).get("Idempotency-Key"),
+      );
+      expect(keys[0]).toBeTruthy();
+      expect((keys[0] as string).length).toBeLessThanOrEqual(198);
+      expect(keys[1]).toBe(keys[0]);
+      expect(keys[2]).toBe(keys[0]);
+    });
+
+    it("uses a different key for each separate POST", async () => {
+      const { fetchMock, calls } = setupMockFetch([
+        { status: 200, body: {} },
+        { status: 200, body: {} },
+      ]);
+      global.fetch = fetchMock;
+
+      const client = createApiClient({ baseUrl: "https://api.test.com" });
+      await client.post("/test", { amount: 1 });
+      await client.post("/test", { amount: 1 });
+
+      const firstKey = (calls[0].options.headers as Headers).get(
+        "Idempotency-Key",
+      );
+      const secondKey = (calls[1].options.headers as Headers).get(
+        "Idempotency-Key",
+      );
+      expect(firstKey).toBeTruthy();
+      expect(secondKey).toBeTruthy();
+      expect(firstKey).not.toBe(secondKey);
+    });
+
+    it("preserves a caller-supplied key", async () => {
+      const { fetchMock, calls } = setupMockFetch({ status: 200, body: {} });
+      global.fetch = fetchMock;
+
+      const client = createApiClient({ baseUrl: "https://api.test.com" });
+      await client.post(
+        "/test",
+        { amount: 1 },
+        { headers: { "Idempotency-Key": "caller-key-123" } },
+      );
+
+      const headers = calls[0].options.headers as Headers;
+      expect(headers.get("Idempotency-Key")).toBe("caller-key-123");
+    });
+
+    it("retries a 409 IDEMPOTENCY_CONFLICT on a retried attempt", async () => {
+      const { fetchMock, calls } = setupMockFetch([
+        { status: 200, body: {}, delay: 200 },
+        {
+          status: 409,
+          body: {
+            error: "IDEMPOTENCY_CONFLICT",
+            message:
+              "A request with this Idempotency-Key is already in progress.",
+          },
+        },
+        { status: 200, body: { success: true } },
+      ]);
+      global.fetch = fetchMock;
+
+      const client = createApiClient({ baseUrl: "https://api.test.com" });
+      const response = await client.post(
+        "/test",
+        { amount: 1 },
+        { timeout: 50, retries: 3, retryDelay: 10 },
+      );
+
+      expect(response.data).toEqual({ success: true });
+      expect(calls.length).toBe(3);
+      const keys = calls.map((call) =>
+        (call.options.headers as Headers).get("Idempotency-Key"),
+      );
+      expect(keys[0]).toBeTruthy();
+      expect(keys[1]).toBe(keys[0]);
+      expect(keys[2]).toBe(keys[0]);
+    });
+
+    it("does not retry a 409 IDEMPOTENCY_CONFLICT on the first attempt", async () => {
+      const { fetchMock, calls } = setupMockFetch({
+        status: 409,
+        body: {
+          error: "IDEMPOTENCY_CONFLICT",
+          message:
+            "A request with this Idempotency-Key is already in progress.",
+        },
+      });
+      global.fetch = fetchMock;
+
+      const client = createApiClient({ baseUrl: "https://api.test.com" });
+      await expect(
+        client.post("/test", { amount: 1 }, { retries: 3, retryDelay: 10 }),
+      ).rejects.toThrow(ApiRequestError);
+      expect(calls.length).toBe(1);
+    });
+
+    it("does not add a key to GET requests", async () => {
+      const { fetchMock, calls } = setupMockFetch({ status: 200, body: {} });
+      global.fetch = fetchMock;
+
+      const client = createApiClient({ baseUrl: "https://api.test.com" });
+      await client.get("/test");
+
+      const headers = calls[0].options.headers as Headers;
+      expect(headers.get("Idempotency-Key")).toBeNull();
+    });
+
+    it("adds a key to PUT, PATCH and DELETE requests", async () => {
+      const { fetchMock, calls } = setupMockFetch([
+        { status: 200, body: {} },
+        { status: 200, body: {} },
+        { status: 204, body: null },
+      ]);
+      global.fetch = fetchMock;
+
+      const client = createApiClient({ baseUrl: "https://api.test.com" });
+      await client.put("/test/1", {});
+      await client.patch("/test/1", {});
+      await client.delete("/test/1");
+
+      for (const call of calls) {
+        const key = (call.options.headers as Headers).get("Idempotency-Key");
+        expect(key).toBeTruthy();
+        expect((key as string).length).toBeLessThanOrEqual(198);
+      }
     });
   });
 

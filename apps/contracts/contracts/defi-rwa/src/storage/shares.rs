@@ -2,6 +2,7 @@ use crate::access::ContractError;
 use soroban_sdk::{Address, Env};
 
 use super::keys::StorageKey;
+use crate::ttl;
 
 /// Share balance tracking for property ownership
 ///
@@ -20,7 +21,10 @@ use super::keys::StorageKey;
 #[allow(dead_code)]
 pub fn get_balance(env: &Env, property_id: u64, owner: &Address) -> u64 {
     let key = StorageKey::ShareBalance(property_id, owner.clone());
-    env.storage().persistent().get(&key).unwrap_or(0)
+    let balance = env.storage().persistent().get(&key).unwrap_or(0);
+    // Ownership must survive ledger expiry, so a read re-arms the TTL too.
+    ttl::extend_persistent(env, &key);
+    balance
 }
 
 /// Sets the share balance for a specific owner and property
@@ -32,7 +36,9 @@ pub fn get_balance(env: &Env, property_id: u64, owner: &Address) -> u64 {
 /// * `balance` - New balance amount
 ///
 /// # Storage Optimization
-/// If balance is 0, the storage entry is removed to save costs
+/// If balance is 0, the storage entry is removed to save costs (and is not
+/// extended, since `extend_ttl` fails on a missing key). Otherwise the entry's
+/// TTL is extended.
 #[allow(dead_code)]
 pub fn set_balance(env: &Env, property_id: u64, owner: &Address, balance: u64) {
     let key = StorageKey::ShareBalance(property_id, owner.clone());
@@ -42,6 +48,7 @@ pub fn set_balance(env: &Env, property_id: u64, owner: &Address, balance: u64) {
         env.storage().persistent().remove(&key);
     } else {
         env.storage().persistent().set(&key, &balance);
+        ttl::extend_persistent(env, &key);
     }
 }
 
@@ -106,7 +113,9 @@ pub fn decrease_balance(
 #[allow(dead_code)]
 pub fn get_total_shares(env: &Env, property_id: u64) -> u64 {
     let key = StorageKey::TotalShares(property_id);
-    env.storage().persistent().get(&key).unwrap_or(0)
+    let total = env.storage().persistent().get(&key).unwrap_or(0);
+    ttl::extend_persistent(env, &key);
+    total
 }
 
 /// Sets the total shares for a property
@@ -119,6 +128,7 @@ pub fn get_total_shares(env: &Env, property_id: u64) -> u64 {
 pub fn set_total_shares(env: &Env, property_id: u64, total: u64) {
     let key = StorageKey::TotalShares(property_id);
     env.storage().persistent().set(&key, &total);
+    ttl::extend_persistent(env, &key);
 }
 
 /// Transfers shares from one owner to another
@@ -150,7 +160,9 @@ pub fn transfer_shares(
 #[allow(dead_code)]
 pub fn get_allowance(env: &Env, property_id: u64, owner: &Address, spender: &Address) -> u64 {
     let key = StorageKey::Allowance(property_id, owner.clone(), spender.clone());
-    env.storage().persistent().get(&key).unwrap_or(0)
+    let allowance = env.storage().persistent().get(&key).unwrap_or(0);
+    ttl::extend_persistent(env, &key);
+    allowance
 }
 
 /// Helper to set approved allowance
@@ -161,6 +173,7 @@ pub fn set_allowance(env: &Env, property_id: u64, owner: &Address, spender: &Add
         env.storage().persistent().remove(&key);
     } else {
         env.storage().persistent().set(&key, &amount);
+        ttl::extend_persistent(env, &key);
     }
 }
 

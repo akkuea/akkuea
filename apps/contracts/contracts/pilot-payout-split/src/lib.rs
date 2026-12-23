@@ -27,8 +27,9 @@
 #![allow(clippy::too_many_arguments)]
 
 use soroban_sdk::{
-    contract, contractclient, contractimpl, contracttype, panic_with_error, token, Address, Bytes,
-    Env, String, Vec,
+    auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation},
+    contract, contractclient, contractimpl, contracttype, panic_with_error, symbol_short, token,
+    Address, Bytes, Env, IntoVal, String, Vec,
 };
 
 mod errors;
@@ -44,6 +45,19 @@ pub const PLATFORM_FEE_PERCENT: i128 = 10;
 pub const PERCENT_DENOMINATOR: i128 = 100;
 pub const REQUIRED_EVIDENCE_HASH_BYTES: u32 = 32;
 
+/// Byte length of a cycle id. A cycle id is exactly `YYYY-MM` with a month
+/// from `01` to `12`, the only format the dashboard enumerates and reads.
+pub const CYCLE_ID_LEN: u32 = 7;
+
+/// Maximum byte length of an `evidence_link`. The link is written to contract
+/// storage and copied into an event, so it must be bounded.
+pub const MAX_EVIDENCE_LINK_LEN: u32 = 256;
+
+/// Maximum byte length of the `reason` passed to `review_evidence`,
+/// `flag_dispute` and `exit`. Each reason is written to contract storage and
+/// copied into an event, so it must be bounded.
+pub const MAX_REASON_LEN: u32 = 512;
+
 /// Scaling factor for the minimum USDC-to-EURC exchange-rate bound. Both USDC
 /// and EURC are 7-decimal Stellar assets, so `min_eurc_per_usdc` of 10_000_000
 /// means a 1:1 rate, 9_500_000 means at least 0.95 EURC per USDC, etc.
@@ -55,9 +69,11 @@ pub const SWAP_DEADLINE_SECS: u64 = 3600;
 
 /// Maximum number of positive-balance token holders supported by the
 /// distribution execution loop. Zero-balance entries are skipped and not counted.
-/// The instruction budget is heavily consumed by `require_auth` invoked implicitly
-/// during the `usdc.transfer` iteration and the explicit `contract_address.require_auth()`
-/// for EURC swap legs. We cap this to guarantee safe budget headroom.
+/// The instruction budget is heavily consumed by the per-holder `usdc.transfer`
+/// calls (each with its own `require_auth` on this contract) and, for each EURC
+/// swap leg, by the router pair lookup, the `authorize_as_current_contract`
+/// pre-authorization of the router's USDC pull, and the swap itself. We cap
+/// this to guarantee safe budget headroom.
 pub const MAX_HOLDERS: u32 = 10;
 
 #[contractclient(name = "IncomeTokenClient")]
@@ -74,9 +90,14 @@ pub trait Whitelist {
 
 /// Minimal client surface for the Soroswap AMM router (github.com/soroswap/core,
 /// `contracts/router`). Only the single-hop exact-input swap used for settlement
-/// is declared. Verification notes live in docs/strategy/decision-log.md.
+/// and the pair lookup needed to pre-authorize its input pull are declared.
+/// Verification notes live in docs/strategy/decision-log.md.
 #[contractclient(name = "SoroswapRouterClient")]
 pub trait SoroswapRouter {
+    /// Deterministic pair address for `token_a`/`token_b`, as computed by the
+    /// router from its factory (`router_pair_for` in `contracts/router/src/lib.rs`).
+    fn router_pair_for(env: Env, token_a: Address, token_b: Address) -> Address;
+
     fn swap_exact_tokens_for_tokens(
         env: Env,
         amount_in: i128,
@@ -94,6 +115,15 @@ pub trait SoroswapRouter {
 pub enum Currency {
     Usdc,
     Eurc,
+}
+
+/// Role whose address can be rotated by the admin through a two-step flow.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RotationRole {
+    Operator,
+    Ally,
+    PlatformFeeRecipient,
 }
 
 /// On-chain record of one rejected swap leg. Persisted per cycle so a rejected
@@ -116,6 +146,21 @@ pub struct EurcSwapPathStatus {
     pub swap_router: Address,
     pub usdc_token: Address,
     pub eurc_token: Address,
+}
+
+/// Current payout configuration, read from the existing address storage keys.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutSplitConfig {
+    pub admin: Address,
+    pub operator: Address,
+    pub ally: Address,
+    pub platform_fee_recipient: Address,
+    pub income_token: Address,
+    pub whitelist: Address,
+    pub usdc_token: Address,
+    pub eurc_token: Address,
+    pub swap_router: Address,
 }
 
 /// Human review lifecycle of a cycle's income evidence.
@@ -201,6 +246,10 @@ pub struct DistributionSummary {
     pub total_income: i128,
     pub platform_fee: i128,
     pub holder_amount: i128,
+    /// Number of holders with a positive balance that were part of the
+    /// cycle. Zero-balance entries on the income token's holder list are
+    /// not counted, and a holder whose share rounds to zero still counts
+    /// (and still gets a `HolderSettlement` with `amount: 0`).
     pub holder_count: u32,
     /// Sum of pro-rata shares fully delivered, whether paid in USDC directly
     /// or swapped into EURC. Rejected swap legs are not counted here.
@@ -301,12 +350,13 @@ pub struct PilotPayoutSplit;
 
 #[contractimpl]
 impl PilotPayoutSplit {
-    /// Initialize payout configuration, including the two required evidence approvers.
+    /// Initialize payout configuration atomically at deployment, including the
+    /// two required evidence approvers.
     ///
     /// `eurc_token` is the EURC asset contract offered as settlement alternative
     /// and `swap_router` the verified Soroswap AMM router used to convert USDC
     /// shares at payout time. Both are stored, never hardcoded.
-    pub fn initialize(
+    pub fn __constructor(
         env: Env,
         admin: Address,
         operator: Address,
@@ -319,9 +369,6 @@ impl PilotPayoutSplit {
         swap_router: Address,
     ) {
         extend_instance(&env);
-        if Storage::is_initialized(&env) {
-            panic_with_error!(&env, PayoutError::AlreadyInitialized);
-        }
 
         if operator == ally {
             panic_with_error!(&env, PayoutError::SignerCollision);
@@ -369,6 +416,7 @@ impl PilotPayoutSplit {
         Self::require_ally(&env, &ally);
         Self::require_not_exited(&env);
         Self::require_not_paused(&env);
+        Self::require_valid_cycle_id(&env, &cycle_id);
 
         if total_income <= 0 {
             panic_with_error!(&env, PayoutError::ZeroAmount);
@@ -381,6 +429,12 @@ impl PilotPayoutSplit {
         if evidence_link.is_empty() {
             panic_with_error!(&env, PayoutError::MissingEvidenceLink);
         }
+        Self::require_max_len(
+            &env,
+            &evidence_link,
+            MAX_EVIDENCE_LINK_LEN,
+            PayoutError::EvidenceLinkTooLong,
+        );
 
         if Storage::evidence(&env, &cycle_id).is_some() {
             panic_with_error!(&env, PayoutError::CycleAlreadyRecorded);
@@ -429,6 +483,7 @@ impl PilotPayoutSplit {
         Self::require_ally(&env, &ally);
         Self::require_not_exited(&env);
         Self::require_not_paused(&env);
+        Self::require_valid_cycle_id(&env, &cycle_id);
 
         if total_income <= 0 {
             panic_with_error!(&env, PayoutError::ZeroAmount);
@@ -441,6 +496,12 @@ impl PilotPayoutSplit {
         if evidence_link.is_empty() {
             panic_with_error!(&env, PayoutError::MissingEvidenceLink);
         }
+        Self::require_max_len(
+            &env,
+            &evidence_link,
+            MAX_EVIDENCE_LINK_LEN,
+            PayoutError::EvidenceLinkTooLong,
+        );
 
         let previous_status = Storage::evidence(&env, &cycle_id).map(|existing| {
             let resubmittable = !existing.distributed
@@ -532,6 +593,7 @@ impl PilotPayoutSplit {
         if !approved && reason.is_empty() {
             panic_with_error!(&env, PayoutError::MissingReviewReason);
         }
+        Self::require_max_len(&env, &reason, MAX_REASON_LEN, PayoutError::ReasonTooLong);
 
         let now = env.ledger().timestamp();
         record.status = if approved {
@@ -566,6 +628,7 @@ impl PilotPayoutSplit {
         if reason.is_empty() {
             panic_with_error!(&env, PayoutError::MissingReviewReason);
         }
+        Self::require_max_len(&env, &reason, MAX_REASON_LEN, PayoutError::ReasonTooLong);
 
         let mut record = Storage::evidence(&env, &cycle_id)
             .unwrap_or_else(|| panic_with_error!(&env, PayoutError::EvidenceNotFound));
@@ -606,8 +669,8 @@ impl PilotPayoutSplit {
     ///
     /// Rounding-dust policy: The 10% platform fee is calculated via integer division (truncating towards zero).
     /// The remainder (total_income - platform_fee) is the holder_amount. The pro-rata distributions are also
-    /// calculated via integer division. Any remaining dust from the pro-rata split is kept in the contract and
-    /// reported as `dust` in the `DistributionSummary`.
+    /// calculated via integer division. Any remaining dust from the pro-rata split is tracked in a running total
+    /// (`TotalDust`), reported as `dust` in the `DistributionSummary`, and releasable via `release_dust`.
     pub fn execute_distribution(
         env: Env,
         operator: Address,
@@ -677,9 +740,11 @@ impl PilotPayoutSplit {
         // income *on top of* every outstanding reserve is what guarantees a
         // withheld share can never be spent on someone else's payout.
         let reserved_before = Storage::total_withheld(&env);
+        let dust_before = Storage::total_dust(&env);
         let required_balance = record
             .total_income
             .checked_add(reserved_before)
+            .and_then(|value| value.checked_add(dust_before))
             .unwrap_or_else(|| panic_with_error!(&env, PayoutError::ArithmeticOverflow));
         if contract_balance < required_balance {
             panic_with_error!(&env, PayoutError::InsufficientPayoutBalance);
@@ -725,21 +790,23 @@ impl PilotPayoutSplit {
                 .and_then(|value| value.checked_div(total_supply))
                 .unwrap_or_else(|| panic_with_error!(&env, PayoutError::ArithmeticOverflow));
 
-            if payout > 0 {
-                let currency =
-                    Storage::currency_preference(&env, &holder).unwrap_or(Currency::Usdc);
-                if currency == Currency::Eurc {
-                    any_eurc = true;
-                }
-                computed_total = computed_total
-                    .checked_add(payout)
-                    .unwrap_or_else(|| panic_with_error!(&env, PayoutError::ArithmeticOverflow));
-                legs.push_back(PayoutLeg {
-                    holder,
-                    amount: payout,
-                    currency,
-                });
+            // Every positive-balance holder gets a leg, including one whose
+            // share floors to 0, so the delivery loop records a settlement
+            // for them instead of leaving them indistinguishable from an
+            // address that never held the token. A zero leg moves no funds
+            // and does not trigger the EURC price guard.
+            let currency = Storage::currency_preference(&env, &holder).unwrap_or(Currency::Usdc);
+            if payout > 0 && currency == Currency::Eurc {
+                any_eurc = true;
             }
+            computed_total = computed_total
+                .checked_add(payout)
+                .unwrap_or_else(|| panic_with_error!(&env, PayoutError::ArithmeticOverflow));
+            legs.push_back(PayoutLeg {
+                holder,
+                amount: payout,
+                currency,
+            });
         }
 
         // Price-guard precondition: a cycle that converts any share into EURC
@@ -781,6 +848,21 @@ impl PilotPayoutSplit {
             let leg = legs
                 .get(i)
                 .unwrap_or_else(|| panic_with_error!(&env, PayoutError::InternalInvariant));
+            if leg.amount == 0 {
+                // The holder was part of the cycle but their share rounded
+                // down to nothing (accounted for in `dust`). Record the
+                // settlement so they can see they were included; no
+                // transfer is attempted for a zero share.
+                settlements.push_back(HolderSettlement {
+                    holder: leg.holder.clone(),
+                    cycle_id: cycle_id.clone(),
+                    currency: leg.currency.clone(),
+                    amount: 0,
+                    usdc_share: 0,
+                    withheld: false,
+                });
+                continue;
+            }
             match leg.currency {
                 Currency::Usdc => {
                     usdc.transfer(&contract_address, &leg.holder, &leg.amount);
@@ -900,7 +982,7 @@ impl PilotPayoutSplit {
             total_income: record.total_income,
             platform_fee,
             holder_amount,
-            holder_count: holders.len(),
+            holder_count: paid_holders,
             distributed_total,
             dust,
             eurc_distributed_total,
@@ -924,6 +1006,9 @@ impl PilotPayoutSplit {
                 .unwrap_or_else(|| panic_with_error!(&env, PayoutError::ArithmeticOverflow));
             Storage::set_total_withheld(&env, reserved_after);
         }
+        if dust > 0 {
+            Storage::add_dust(&env, dust);
+        }
         events::emit_distribution_executed(&env, summary.clone());
         summary
     }
@@ -937,6 +1022,13 @@ impl PilotPayoutSplit {
     /// to this contract, and this contract forwards it to the holder. Any venue
     /// failure is caught through the generated `try_*` client and mapped onto
     /// the project's typed-error pattern instead of panicking.
+    ///
+    /// Authorization: the router's `to.require_auth()` is satisfied by invoker
+    /// authorization, because this contract calls the router directly. The
+    /// router's `token.transfer(to, pair, amount_in)` is one call deeper, so
+    /// this contract pre-authorizes exactly that transfer with
+    /// `authorize_as_current_contract`. The pair address comes from the
+    /// router's own `router_pair_for`; a failed lookup rejects only this leg.
     ///
     /// Returns the EURC delivered, or the rejecting `PayoutError` discriminant.
     fn run_eurc_swap_leg(
@@ -955,16 +1047,36 @@ impl PilotPayoutSplit {
         }
 
         let contract_address = env.current_contract_address();
-        // The venue pulls `path[0]` from this contract (`to`), so this contract
-        // must authorize the input transfer within its own invocation.
-        contract_address.require_auth();
+        let router = SoroswapRouterClient::new(env, swap_router_address);
+
+        // The deployed router transfers `path[0]` from `to` into the pair it
+        // derives with `soroswap_library::pair_for`; `router_pair_for` returns
+        // that same address. Any lookup failure rejects only this leg.
+        let pair = match router.try_router_pair_for(usdc_token_address, eurc_token_address) {
+            Ok(Ok(pair)) => pair,
+            _ => return Err(PayoutError::SwapFailed as u32),
+        };
+
+        // Pre-authorize exactly the router's input pull. A contract cannot
+        // `require_auth` on its own address, and invoker authorization only
+        // covers the router call itself, not the token call the router makes.
+        let mut auth_entries = Vec::new(env);
+        auth_entries.push_back(InvokerContractAuthEntry::Contract(SubContractInvocation {
+            context: ContractContext {
+                contract: usdc_token_address.clone(),
+                fn_name: symbol_short!("transfer"),
+                args: (contract_address.clone(), pair, amount_in).into_val(env),
+            },
+            sub_invocations: Vec::new(env),
+        }));
+        env.authorize_as_current_contract(auth_entries);
+
         let deadline = env.ledger().timestamp().saturating_add(SWAP_DEADLINE_SECS);
 
         let mut path = Vec::new(env);
         path.push_back(usdc_token_address.clone());
         path.push_back(eurc_token_address.clone());
 
-        let router = SoroswapRouterClient::new(env, swap_router_address);
         let attempted = router.try_swap_exact_tokens_for_tokens(
             &amount_in,
             &min_eurc_out,
@@ -1080,6 +1192,64 @@ impl PilotPayoutSplit {
         Storage::total_withheld(&env)
     }
 
+    /// Return the total unreleased rounding dust accumulated across all distribution cycles.
+    pub fn total_dust(env: Env) -> i128 {
+        Storage::total_dust(&env)
+    }
+
+    /// Release accumulated rounding dust to the stored platform fee recipient.
+    ///
+    /// Gated by the two-signer authorization (operator and ally) to maintain
+    /// mutual oversight on all fund movements. Pays directly to the stored
+    /// `PlatformFeeRecipient`, preventing recipient redirection.
+    ///
+    /// Deliberately NOT gated by `exit`: allows releasing accumulated dust even
+    /// after the pilot terminates, preventing terminal funds stranding.
+    ///
+    /// Checked arithmetic ensures the release amount cannot exceed `total_dust`,
+    /// cannot be released twice, and cannot encroach upon funds reserved in
+    /// `TotalWithheld`.
+    pub fn release_dust(env: Env, operator: Address, ally: Address, amount: i128) -> i128 {
+        extend_instance(&env);
+        operator.require_auth();
+        ally.require_auth();
+        Self::require_operator(&env, &operator);
+        Self::require_ally(&env, &ally);
+        Self::require_not_paused(&env);
+        let _guard = ExecutionGuard::acquire(&env).unwrap_or_else(|e| panic_with_error!(&env, e));
+
+        if amount <= 0 {
+            panic_with_error!(&env, PayoutError::ZeroAmount);
+        }
+
+        let accumulated = Storage::total_dust(&env);
+        if amount > accumulated {
+            panic_with_error!(&env, PayoutError::InsufficientDust);
+        }
+
+        let recipient = Storage::address(&env, &DataKey::PlatformFeeRecipient)
+            .unwrap_or_else(|| panic_with_error!(&env, PayoutError::NotInitialized));
+
+        let usdc_token_address = Storage::address(&env, &DataKey::UsdcToken)
+            .unwrap_or_else(|| panic_with_error!(&env, PayoutError::NotInitialized));
+        let usdc = token::Client::new(&env, &usdc_token_address);
+        let contract_address = env.current_contract_address();
+        let contract_balance = usdc.balance(&contract_address);
+
+        let total_withheld = Storage::total_withheld(&env);
+        let required_balance = amount
+            .checked_add(total_withheld)
+            .unwrap_or_else(|| panic_with_error!(&env, PayoutError::ArithmeticOverflow));
+        if contract_balance < required_balance {
+            panic_with_error!(&env, PayoutError::InsufficientPayoutBalance);
+        }
+
+        Storage::sub_dust(&env, amount);
+        usdc.transfer(&contract_address, &recipient, &amount);
+        events::emit_dust_released(&env, recipient, amount);
+        amount
+    }
+
     /// Release USDC this contract withheld after a failed EURC swap leg.
     ///
     /// Self-serve and paid in USDC: the withheld amount is the holder's own
@@ -1134,6 +1304,26 @@ impl PilotPayoutSplit {
     /// Return whether the contract is paused.
     pub fn is_paused(env: Env) -> bool {
         Storage::is_paused(&env)
+    }
+
+    /// Read the current configuration without authorization, including while
+    /// paused or after exit. Pending rotations do not change these addresses.
+    pub fn config(env: Env) -> PayoutSplitConfig {
+        let address = |key| {
+            Storage::address(&env, &key)
+                .unwrap_or_else(|| panic_with_error!(&env, PayoutError::NotInitialized))
+        };
+        PayoutSplitConfig {
+            admin: address(DataKey::Admin),
+            operator: address(DataKey::Operator),
+            ally: address(DataKey::Ally),
+            platform_fee_recipient: address(DataKey::PlatformFeeRecipient),
+            income_token: address(DataKey::IncomeToken),
+            whitelist: address(DataKey::Whitelist),
+            usdc_token: address(DataKey::UsdcToken),
+            eurc_token: address(DataKey::EurcToken),
+            swap_router: address(DataKey::SwapRouter),
+        }
     }
 
     /// Begin transferring admin to a new address.
@@ -1199,6 +1389,175 @@ impl PilotPayoutSplit {
         Storage::pending_admin(&env)
     }
 
+    /// Begin replacing the operator. The admin is the recovery authority, so
+    /// the current operator does not need to co-sign a lost-key recovery.
+    /// Rotation remains available while paused, but not after terminal exit.
+    pub fn rotate_operator_start(env: Env, admin: Address, new_operator: Address) {
+        extend_instance(&env);
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        Self::require_not_exited(&env);
+
+        let ally = Storage::address(&env, &DataKey::Ally)
+            .unwrap_or_else(|| panic_with_error!(&env, PayoutError::NotInitialized));
+        if new_operator == ally {
+            panic_with_error!(&env, PayoutError::SignerCollision);
+        }
+
+        let current = Storage::address(&env, &DataKey::Operator)
+            .unwrap_or_else(|| panic_with_error!(&env, PayoutError::NotInitialized));
+        Storage::set_pending_operator(&env, &new_operator);
+        events::emit_role_rotation_started(&env, RotationRole::Operator, current, new_operator);
+    }
+
+    /// Accept a pending operator replacement. Only the named replacement can
+    /// accept, preventing a mistyped address from taking the role.
+    pub fn rotate_operator_accept(env: Env, new_operator: Address) {
+        extend_instance(&env);
+        new_operator.require_auth();
+        Self::require_not_exited(&env);
+
+        if Storage::pending_operator(&env) != Some(new_operator.clone()) {
+            panic_with_error!(&env, PayoutError::NotPendingRole);
+        }
+        let ally = Storage::address(&env, &DataKey::Ally)
+            .unwrap_or_else(|| panic_with_error!(&env, PayoutError::NotInitialized));
+        if new_operator == ally {
+            panic_with_error!(&env, PayoutError::SignerCollision);
+        }
+        let previous = Storage::address(&env, &DataKey::Operator)
+            .unwrap_or_else(|| panic_with_error!(&env, PayoutError::NotInitialized));
+        Storage::set_address(&env, &DataKey::Operator, &new_operator);
+        Storage::clear_pending_operator(&env);
+        events::emit_role_rotation_accepted(&env, RotationRole::Operator, previous, new_operator);
+    }
+
+    /// Cancel a pending operator replacement. Only the current admin can
+    /// cancel, and cancellation remains available while the contract is
+    /// paused.
+    pub fn rotate_operator_cancel(env: Env, admin: Address) {
+        extend_instance(&env);
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        Self::require_not_exited(&env);
+        Storage::clear_pending_operator(&env);
+        events::emit_role_rotation_cancelled(&env, RotationRole::Operator, admin);
+    }
+
+    pub fn pending_operator(env: Env) -> Option<Address> {
+        Storage::pending_operator(&env)
+    }
+
+    /// Begin replacing the ally. The admin is the recovery authority, so the
+    /// current ally does not need to co-sign a lost-key recovery.
+    pub fn rotate_ally_start(env: Env, admin: Address, new_ally: Address) {
+        extend_instance(&env);
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        Self::require_not_exited(&env);
+
+        let operator = Storage::address(&env, &DataKey::Operator)
+            .unwrap_or_else(|| panic_with_error!(&env, PayoutError::NotInitialized));
+        if new_ally == operator {
+            panic_with_error!(&env, PayoutError::SignerCollision);
+        }
+
+        let current = Storage::address(&env, &DataKey::Ally)
+            .unwrap_or_else(|| panic_with_error!(&env, PayoutError::NotInitialized));
+        Storage::set_pending_ally(&env, &new_ally);
+        events::emit_role_rotation_started(&env, RotationRole::Ally, current, new_ally);
+    }
+
+    /// Accept a pending ally replacement. Only the named replacement can
+    /// accept, preventing a mistyped address from taking the role.
+    pub fn rotate_ally_accept(env: Env, new_ally: Address) {
+        extend_instance(&env);
+        new_ally.require_auth();
+        Self::require_not_exited(&env);
+
+        if Storage::pending_ally(&env) != Some(new_ally.clone()) {
+            panic_with_error!(&env, PayoutError::NotPendingRole);
+        }
+        let operator = Storage::address(&env, &DataKey::Operator)
+            .unwrap_or_else(|| panic_with_error!(&env, PayoutError::NotInitialized));
+        if new_ally == operator {
+            panic_with_error!(&env, PayoutError::SignerCollision);
+        }
+        let previous = Storage::address(&env, &DataKey::Ally)
+            .unwrap_or_else(|| panic_with_error!(&env, PayoutError::NotInitialized));
+        Storage::set_address(&env, &DataKey::Ally, &new_ally);
+        Storage::clear_pending_ally(&env);
+        events::emit_role_rotation_accepted(&env, RotationRole::Ally, previous, new_ally);
+    }
+
+    /// Cancel a pending ally replacement.
+    pub fn rotate_ally_cancel(env: Env, admin: Address) {
+        extend_instance(&env);
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        Self::require_not_exited(&env);
+        Storage::clear_pending_ally(&env);
+        events::emit_role_rotation_cancelled(&env, RotationRole::Ally, admin);
+    }
+
+    pub fn pending_ally(env: Env) -> Option<Address> {
+        Storage::pending_ally(&env)
+    }
+
+    /// Begin replacing the platform fee recipient. This uses the same
+    /// two-step flow as signer rotation so a typo cannot redirect fees.
+    pub fn rotate_fee_recipient_start(env: Env, admin: Address, new_recipient: Address) {
+        extend_instance(&env);
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        Self::require_not_exited(&env);
+
+        let current = Storage::address(&env, &DataKey::PlatformFeeRecipient)
+            .unwrap_or_else(|| panic_with_error!(&env, PayoutError::NotInitialized));
+        Storage::set_pending_platform_fee_recipient(&env, &new_recipient);
+        events::emit_role_rotation_started(
+            &env,
+            RotationRole::PlatformFeeRecipient,
+            current,
+            new_recipient,
+        );
+    }
+
+    /// Accept a pending platform fee recipient replacement.
+    pub fn rotate_fee_recipient_accept(env: Env, new_recipient: Address) {
+        extend_instance(&env);
+        new_recipient.require_auth();
+        Self::require_not_exited(&env);
+
+        if Storage::pending_platform_fee_recipient(&env) != Some(new_recipient.clone()) {
+            panic_with_error!(&env, PayoutError::NotPendingRole);
+        }
+        let previous = Storage::address(&env, &DataKey::PlatformFeeRecipient)
+            .unwrap_or_else(|| panic_with_error!(&env, PayoutError::NotInitialized));
+        Storage::set_address(&env, &DataKey::PlatformFeeRecipient, &new_recipient);
+        Storage::clear_pending_platform_fee_recipient(&env);
+        events::emit_role_rotation_accepted(
+            &env,
+            RotationRole::PlatformFeeRecipient,
+            previous,
+            new_recipient,
+        );
+    }
+
+    /// Cancel a pending platform fee recipient replacement.
+    pub fn rotate_fee_recipient_cancel(env: Env, admin: Address) {
+        extend_instance(&env);
+        admin.require_auth();
+        Self::require_admin(&env, &admin);
+        Self::require_not_exited(&env);
+        Storage::clear_pending_platform_fee_recipient(&env);
+        events::emit_role_rotation_cancelled(&env, RotationRole::PlatformFeeRecipient, admin);
+    }
+
+    pub fn pending_fee_recipient(env: Env) -> Option<Address> {
+        Storage::pending_platform_fee_recipient(&env)
+    }
+
     /// Permanently terminate the ally/property relationship.
     ///
     /// One-way and irreversible: once called, `record_evidence` and
@@ -1231,6 +1590,7 @@ impl PilotPayoutSplit {
         if reason.is_empty() {
             panic_with_error!(&env, PayoutError::MissingExitReason);
         }
+        Self::require_max_len(&env, &reason, MAX_REASON_LEN, PayoutError::ReasonTooLong);
 
         let record = ExitRecord {
             reason: reason.clone(),
@@ -1313,6 +1673,40 @@ impl PilotPayoutSplit {
             panic_with_error!(env, PayoutError::ContractExited);
         }
     }
+
+    /// Reject a `cycle_id` that is not exactly `YYYY-MM` with a month from
+    /// `01` to `12`. Applied only where a cycle is created, so reading,
+    /// reviewing or disputing a cycle that already exists is unaffected.
+    fn require_valid_cycle_id(env: &Env, cycle_id: &String) {
+        if cycle_id.len() != CYCLE_ID_LEN {
+            panic_with_error!(env, PayoutError::InvalidCycleId);
+        }
+        let mut buf = [0u8; CYCLE_ID_LEN as usize];
+        cycle_id.copy_into_slice(&mut buf);
+        let shape_ok = buf.iter().enumerate().all(|(i, byte)| {
+            if i == 4 {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        });
+        // Checked before the month is computed, so a non-digit byte can never
+        // underflow the subtraction below.
+        if !shape_ok {
+            panic_with_error!(env, PayoutError::InvalidCycleId);
+        }
+        let month = (buf[5] - b'0') * 10 + (buf[6] - b'0');
+        if !(1..=12).contains(&month) {
+            panic_with_error!(env, PayoutError::InvalidCycleId);
+        }
+    }
+
+    /// Reject a free-text argument longer than `max` bytes with `error`.
+    fn require_max_len(env: &Env, value: &String, max: u32, error: PayoutError) {
+        if value.len() > max {
+            panic_with_error!(env, error);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1347,8 +1741,25 @@ pub mod tests {
     pub enum MockRouterKey {
         Usdc,
         Eurc,
+        Pair,
         ReserveUsdc,
         ReserveEurc,
+    }
+
+    /// Test double for a Soroswap pair: it custodies the pool's tokens and,
+    /// like `SoroswapPair::swap`, pays the output out of its own balance.
+    #[contract]
+    pub struct MockSoroswapPair;
+
+    #[contractimpl]
+    impl MockSoroswapPair {
+        pub fn swap(env: Env, token_out: Address, amount_out: i128, to: Address) {
+            token::Client::new(&env, &token_out).transfer(
+                &env.current_contract_address(),
+                &to,
+                &amount_out,
+            );
+        }
     }
 
     /// Test double for the deployed Soroswap router, faithful to the audited
@@ -1357,15 +1768,17 @@ pub mod tests {
     /// - deadline expiry check (`>=`),
     /// - constant-product quote with the venue's 997/1000 fee,
     /// - `InsufficientOutputAmount` rejection BEFORE any token moves,
-    /// - input pulled from the `to` address, output delivered to `to`.
+    /// - `to.require_auth()`, then the input pulled from `to` into the pair
+    ///   returned by `router_pair_for`, output delivered by the pair to `to`.
     #[contract]
     pub struct MockSoroswapRouter;
 
     #[contractimpl]
     impl MockSoroswapRouter {
-        pub fn initialize(env: Env, usdc: Address, eurc: Address) {
+        pub fn initialize(env: Env, usdc: Address, eurc: Address, pair: Address) {
             env.storage().instance().set(&MockRouterKey::Usdc, &usdc);
             env.storage().instance().set(&MockRouterKey::Eurc, &eurc);
+            env.storage().instance().set(&MockRouterKey::Pair, &pair);
             env.storage()
                 .instance()
                 .set(&MockRouterKey::ReserveUsdc, &0i128);
@@ -1397,6 +1810,28 @@ pub mod tests {
             (usdc_reserve, eurc_reserve)
         }
 
+        pub fn router_pair_for(env: Env, token_a: Address, token_b: Address) -> Address {
+            let usdc: Address = env
+                .storage()
+                .instance()
+                .get(&MockRouterKey::Usdc)
+                .unwrap_or_else(|| panic_with_error!(&env, MockRouterError::NotInitialized));
+            let eurc: Address = env
+                .storage()
+                .instance()
+                .get(&MockRouterKey::Eurc)
+                .unwrap_or_else(|| panic_with_error!(&env, MockRouterError::NotInitialized));
+            let known =
+                (token_a == usdc && token_b == eurc) || (token_a == eurc && token_b == usdc);
+            if !known {
+                panic_with_error!(&env, MockRouterError::UnsupportedPath);
+            }
+            env.storage()
+                .instance()
+                .get(&MockRouterKey::Pair)
+                .unwrap_or_else(|| panic_with_error!(&env, MockRouterError::NotInitialized))
+        }
+
         pub fn swap_exact_tokens_for_tokens(
             env: Env,
             amount_in: i128,
@@ -1405,6 +1840,9 @@ pub mod tests {
             to: Address,
             deadline: u64,
         ) -> Vec<i128> {
+            // The deployed router requires the recipient's authorization
+            // before it moves the recipient's input tokens.
+            to.require_auth();
             if env.ledger().timestamp() >= deadline {
                 panic_with_error!(&env, MockRouterError::DeadlineExpired);
             }
@@ -1442,9 +1880,11 @@ pub mod tests {
                 panic_with_error!(&env, MockRouterError::InsufficientOutputAmount);
             }
 
-            let self_address = env.current_contract_address();
-            token::Client::new(&env, &usdc).transfer(&to, &self_address, &amount_in);
-            token::Client::new(&env, &eurc).transfer(&self_address, &to, &amount_out);
+            // As in the deployed router: transfer `path[0]` from `to` into the
+            // pair, then have the pair pay the output to `to`.
+            let pair = Self::router_pair_for(env.clone(), usdc.clone(), eurc.clone());
+            token::Client::new(&env, &usdc).transfer(&to, &pair, &amount_in);
+            MockSoroswapPairClient::new(&env, &pair).swap(&eurc, &amount_out, &to);
 
             Self::set_reserves(
                 env.clone(),
@@ -1474,6 +1914,7 @@ pub mod tests {
         pub(crate) eurc_id: Address,
         pub(crate) router: MockSoroswapRouterClient<'static>,
         pub(crate) router_id: Address,
+        pub(crate) pair_id: Address,
     }
 
     pub(crate) fn evidence_hash(env: &Env) -> Bytes {
@@ -1505,9 +1946,8 @@ pub mod tests {
         let fee_recipient = Address::generate(&env);
         let whitelist_admin = Address::generate(&env);
 
-        let whitelist_id = env.register(PilotWhitelist, ());
+        let whitelist_id = env.register(PilotWhitelist, (&whitelist_admin,));
         let whitelist = PilotWhitelistClient::new(&env, &whitelist_id);
-        whitelist.initialize(&whitelist_admin);
 
         let mut holders = Vec::new(&env);
         let mut amounts = Vec::new(&env);
@@ -1518,15 +1958,17 @@ pub mod tests {
             amounts.push_back(*amount);
         }
 
-        let income_token_id = env.register(PilotIncomeToken, ());
-        let token = PilotIncomeTokenClient::new(&env, &income_token_id);
-        token.initialize(
-            &admin,
-            &whitelist_id,
-            &String::from_str(&env, "Akkuea Pilot Income"),
-            &String::from_str(&env, "AKIN"),
-            &7,
+        let income_token_id = env.register(
+            PilotIncomeToken,
+            (
+                &admin,
+                &whitelist_id,
+                &String::from_str(&env, "Akkuea Pilot Income"),
+                &String::from_str(&env, "AKIN"),
+                &7u32,
+            ),
         );
+        let token = PilotIncomeTokenClient::new(&env, &income_token_id);
 
         // `mint_fixed_supply` itself rejects an empty holder set
         // (`IncomeTokenError::EmptyHolderSet`), so skip it entirely for the
@@ -1545,23 +1987,26 @@ pub mod tests {
         let eurc_contract = env.register_stellar_asset_contract_v2(eurc_admin);
         let eurc = StellarAssetClient::new(&env, &eurc_contract.address());
 
+        let pair_id = env.register(MockSoroswapPair, ());
         let router_id = env.register(MockSoroswapRouter, ());
         let router = MockSoroswapRouterClient::new(&env, &router_id);
-        router.initialize(&usdc_contract.address(), &eurc_contract.address());
+        router.initialize(&usdc_contract.address(), &eurc_contract.address(), &pair_id);
 
-        let payout_id = env.register(PilotPayoutSplit, ());
-        let payout = PilotPayoutSplitClient::new(&env, &payout_id);
-        payout.initialize(
-            &admin,
-            &operator,
-            &ally,
-            &fee_recipient,
-            &income_token_id,
-            &whitelist_id,
-            &usdc_contract.address(),
-            &eurc_contract.address(),
-            &router_id,
+        let payout_id = env.register(
+            PilotPayoutSplit,
+            (
+                &admin,
+                &operator,
+                &ally,
+                &fee_recipient,
+                &income_token_id,
+                &whitelist_id,
+                &usdc_contract.address(),
+                &eurc_contract.address(),
+                &router_id,
+            ),
         );
+        let payout = PilotPayoutSplitClient::new(&env, &payout_id);
 
         usdc.mint(&payout_id, &100_000);
 
@@ -1583,12 +2028,13 @@ pub mod tests {
             eurc_id: eurc_contract.address(),
             router,
             router_id,
+            pair_id,
         }
     }
 
     pub(crate) fn fund_pool(s: &Setup, usdc_reserve: i128, eurc_reserve: i128) {
-        s.usdc.mint(&s.router_id, &usdc_reserve);
-        s.eurc.mint(&s.router_id, &eurc_reserve);
+        s.usdc.mint(&s.pair_id, &usdc_reserve);
+        s.eurc.mint(&s.pair_id, &eurc_reserve);
         s.router.set_reserves(&usdc_reserve, &eurc_reserve);
     }
 
@@ -1681,6 +2127,170 @@ pub mod tests {
         let (pool_usdc, pool_eurc) = s.router.reserves();
         assert_eq!(pool_usdc, 104_500);
         assert_eq!(pool_eurc, 95_707);
+    }
+
+    /// Authorize only the operator's and the ally's root invocation of
+    /// `execute_distribution`, with real auth checking instead of
+    /// `mock_all_auths`. Every deeper authorization (the payout contract's own
+    /// transfers, the router's `to.require_auth()` and its USDC pull) must be
+    /// satisfied by the contract itself, as it would be on a real network.
+    fn authorize_only_operator_and_ally(s: &Setup, cycle_id: &String, min_rate: i128) {
+        let args: Vec<soroban_sdk::Val> = (
+            s.operator.clone(),
+            s.ally.clone(),
+            cycle_id.clone(),
+            min_rate,
+        )
+            .into_val(&s.env);
+        s.env.mock_auths(&[
+            MockAuth {
+                address: &s.operator,
+                invoke: &MockAuthInvoke {
+                    contract: &s.payout_id,
+                    fn_name: "execute_distribution",
+                    args: args.clone(),
+                    sub_invokes: &[],
+                },
+            },
+            MockAuth {
+                address: &s.ally,
+                invoke: &MockAuthInvoke {
+                    contract: &s.payout_id,
+                    fn_name: "execute_distribution",
+                    args,
+                    sub_invokes: &[],
+                },
+            },
+        ]);
+    }
+
+    #[test]
+    fn mixed_currency_distribution_settles_under_real_auth() {
+        let s = setup();
+        fund_pool(&s, 100_000, 100_000);
+        let eurc_holder = s.holders.get(4).unwrap();
+        s.payout
+            .set_currency_preference(&eurc_holder, &Currency::Eurc);
+        record_default(&s);
+
+        let cycle_id = cycle(&s.env, "2026-08");
+        authorize_only_operator_and_ally(&s, &cycle_id, TEST_MIN_RATE);
+        let summary = s
+            .payout
+            .try_execute_distribution(&s.operator, &s.ally, &cycle_id, &TEST_MIN_RATE)
+            .expect("distribution must succeed with only operator and ally auth")
+            .expect("returned summary must decode");
+
+        // The EURC leg settled through the router: 4_500 USDC in, 4_293 EURC
+        // out (same pool math as the mock_all_auths mixed-currency test).
+        assert_eq!(summary.swaps_failed, 0);
+        assert_eq!(summary.undistributed_failed_swaps, 0);
+        assert_eq!(summary.eurc_distributed_total, 4_293);
+        assert_eq!(summary.distributed_total, 9_000);
+        assert_eq!(summary.dust, 0);
+        assert!(s.payout.get_swap_failures(&cycle_id).is_empty());
+
+        assert_eq!(eurc_balance(&s, &eurc_holder), 4_293);
+        assert_eq!(s.usdc.balance(&eurc_holder), 0);
+        assert_eq!(s.usdc.balance(&s.holders.get(0).unwrap()), 450);
+        assert_eq!(s.usdc.balance(&s.holders.get(1).unwrap()), 900);
+        assert_eq!(s.usdc.balance(&s.holders.get(2).unwrap()), 1_350);
+        assert_eq!(s.usdc.balance(&s.holders.get(3).unwrap()), 1_800);
+        assert_eq!(s.usdc.balance(&s.fee_recipient), 1_000);
+
+        // The pre-authorized pull moved exactly the share into the pair.
+        assert_eq!(s.usdc.balance(&s.payout_id), 90_000);
+        assert_eq!(s.usdc.balance(&s.pair_id), 104_500);
+        assert_eq!(eurc_balance(&s, &s.pair_id), 95_707);
+        assert_eq!(eurc_balance(&s, &s.payout_id), 0);
+        assert_eq!(s.payout.total_withheld_balance(), 0);
+    }
+
+    #[test]
+    fn rejected_eurc_leg_is_withheld_under_real_auth() {
+        let s = setup();
+        fund_pool(&s, 100_000, 100_000);
+        let eurc_holder = s.holders.get(4).unwrap();
+        s.payout
+            .set_currency_preference(&eurc_holder, &Currency::Eurc);
+        record_default(&s);
+
+        // 0.99 EURC per USDC demands 4_455 EURC out, more than the 4_293 the
+        // pool can deliver: the router rejects the leg on slippage.
+        let strict_rate = 9_900_000i128;
+        let cycle_id = cycle(&s.env, "2026-08");
+        authorize_only_operator_and_ally(&s, &cycle_id, strict_rate);
+        let summary = s
+            .payout
+            .try_execute_distribution(&s.operator, &s.ally, &cycle_id, &strict_rate)
+            .expect("distribution must succeed despite the rejected leg")
+            .expect("returned summary must decode");
+
+        assert_eq!(summary.swaps_failed, 1);
+        assert_eq!(summary.eurc_distributed_total, 0);
+        assert_eq!(summary.undistributed_failed_swaps, 4_500);
+        assert_eq!(summary.distributed_total, 4_500);
+
+        let failures = s.payout.get_swap_failures(&cycle_id);
+        assert_eq!(failures.len(), 1);
+        let failure = failures.get(0).unwrap();
+        assert_eq!(failure.holder, eurc_holder);
+        assert_eq!(failure.amount_usdc, 4_500);
+        assert_eq!(failure.reason_code, PayoutError::SwapFailed as u32);
+
+        // The rejected share is withheld for its holder; nothing reached the pair.
+        assert_eq!(s.payout.get_withheld_balance(&eurc_holder), 4_500);
+        assert_eq!(eurc_balance(&s, &eurc_holder), 0);
+        assert_eq!(s.usdc.balance(&eurc_holder), 0);
+        assert_eq!(s.usdc.balance(&s.pair_id), 100_000);
+        assert_eq!(eurc_balance(&s, &s.pair_id), 100_000);
+
+        // Every other holder and the fee recipient are still paid exactly.
+        assert_eq!(s.usdc.balance(&s.holders.get(0).unwrap()), 450);
+        assert_eq!(s.usdc.balance(&s.holders.get(1).unwrap()), 900);
+        assert_eq!(s.usdc.balance(&s.holders.get(2).unwrap()), 1_350);
+        assert_eq!(s.usdc.balance(&s.holders.get(3).unwrap()), 1_800);
+        assert_eq!(s.usdc.balance(&s.fee_recipient), 1_000);
+        assert_eq!(s.usdc.balance(&s.payout_id), 94_500);
+    }
+
+    #[test]
+    fn failed_pair_lookup_is_withheld_under_real_auth() {
+        let s = setup();
+        fund_pool(&s, 100_000, 100_000);
+        let eurc_holder = s.holders.get(4).unwrap();
+        s.payout
+            .set_currency_preference(&eurc_holder, &Currency::Eurc);
+        record_default(&s);
+
+        // Make the router's pair lookup fail. The leg must be rejected before
+        // any authorization or token movement, without reverting the cycle.
+        s.env.as_contract(&s.router_id, || {
+            s.env.storage().instance().remove(&MockRouterKey::Pair);
+        });
+
+        let cycle_id = cycle(&s.env, "2026-08");
+        authorize_only_operator_and_ally(&s, &cycle_id, TEST_MIN_RATE);
+        let summary = s
+            .payout
+            .try_execute_distribution(&s.operator, &s.ally, &cycle_id, &TEST_MIN_RATE)
+            .expect("distribution must succeed despite the failed lookup")
+            .expect("returned summary must decode");
+
+        assert_eq!(summary.swaps_failed, 1);
+        assert_eq!(summary.undistributed_failed_swaps, 4_500);
+        assert_eq!(summary.distributed_total, 4_500);
+        let failures = s.payout.get_swap_failures(&cycle_id);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(
+            failures.get(0).unwrap().reason_code,
+            PayoutError::SwapFailed as u32
+        );
+        assert_eq!(s.payout.get_withheld_balance(&eurc_holder), 4_500);
+        assert_eq!(s.usdc.balance(&s.holders.get(0).unwrap()), 450);
+        assert_eq!(s.usdc.balance(&s.holders.get(3).unwrap()), 1_800);
+        assert_eq!(s.usdc.balance(&s.pair_id), 100_000);
+        assert_eq!(s.usdc.balance(&s.payout_id), 94_500);
     }
 
     #[test]
@@ -1917,16 +2527,90 @@ pub mod tests {
     }
 
     #[test]
-    fn eurc_swap_path_status_is_none_before_initialization() {
-        let env = Env::default();
-        let payout_id = env.register(PilotPayoutSplit, ());
-        let payout = PilotPayoutSplitClient::new(&env, &payout_id);
+    fn config_returns_every_constructor_address_without_auth() {
+        let s = setup();
+        s.env.mock_auths(&[]);
 
-        assert_eq!(payout.eurc_swap_path_status(), None);
+        let config = s.payout.config();
+        assert_eq!(config.admin, s.admin);
+        assert_eq!(config.operator, s.operator);
+        assert_eq!(config.ally, s.ally);
+        assert_eq!(config.platform_fee_recipient, s.fee_recipient);
+        assert_eq!(config.income_token, s.token.address);
+        assert_eq!(config.whitelist, s.whitelist.address);
+        assert_eq!(config.usdc_token, s.usdc_id);
+        assert_eq!(config.eurc_token, s.eurc_id);
+        assert_eq!(config.swap_router, s.router_id);
+        assert!(s.env.auths().is_empty());
     }
 
     #[test]
-    fn initialize_rejects_degenerate_swap_configuration() {
+    fn config_remains_readable_while_paused_and_after_exit() {
+        let s = setup();
+        let initial = s.payout.config();
+        s.payout.pause(&s.admin);
+        s.env.mock_auths(&[]);
+        assert_eq!(s.payout.config(), initial);
+        assert!(s.env.auths().is_empty());
+
+        s.env.mock_all_auths();
+        s.payout.exit(
+            &s.operator,
+            &s.ally,
+            &String::from_str(&s.env, "relationship ended"),
+        );
+        s.env.mock_auths(&[]);
+        assert_eq!(s.payout.config(), initial);
+        assert!(s.env.auths().is_empty());
+    }
+
+    #[test]
+    fn config_changes_only_when_admin_and_role_rotations_are_accepted() {
+        let s = setup();
+        let mut expected = s.payout.config();
+        let admin = Address::generate(&s.env);
+        s.payout.transfer_admin_start(&s.admin, &admin);
+        assert_eq!(s.payout.config(), expected);
+        s.payout.transfer_admin_accept(&admin);
+        expected.admin = admin.clone();
+        assert_eq!(s.payout.config(), expected);
+
+        let operator = Address::generate(&s.env);
+        s.payout.rotate_operator_start(&admin, &operator);
+        assert_eq!(s.payout.config(), expected);
+        s.payout.rotate_operator_accept(&operator);
+        expected.operator = operator;
+        assert_eq!(s.payout.config(), expected);
+
+        let ally = Address::generate(&s.env);
+        s.payout.rotate_ally_start(&admin, &ally);
+        assert_eq!(s.payout.config(), expected);
+        s.payout.rotate_ally_accept(&ally);
+        expected.ally = ally;
+        assert_eq!(s.payout.config(), expected);
+
+        let fee_recipient = Address::generate(&s.env);
+        s.payout.rotate_fee_recipient_start(&admin, &fee_recipient);
+        assert_eq!(s.payout.config(), expected);
+        s.payout.rotate_fee_recipient_accept(&fee_recipient);
+        expected.platform_fee_recipient = fee_recipient;
+        assert_eq!(s.payout.config(), expected);
+    }
+
+    #[test]
+    fn constructor_sets_admin_at_registration() {
+        let s = setup();
+        let stored_admin = s
+            .env
+            .as_contract(&s.payout_id, || Storage::address(&s.env, &DataKey::Admin));
+        assert_eq!(stored_admin, Some(s.admin.clone()));
+        s.payout.pause(&s.admin);
+        assert!(s.payout.is_paused());
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #20)")]
+    fn constructor_rejects_degenerate_swap_configuration() {
         let env = Env::default();
         let admin = Address::generate(&env);
         let operator = Address::generate(&env);
@@ -1935,27 +2619,22 @@ pub mod tests {
         let income_token = Address::generate(&env);
         let whitelist = Address::generate(&env);
         let usdc = Address::generate(&env);
-        let payout_id = env.register(PilotPayoutSplit, ());
-        let payout = PilotPayoutSplitClient::new(&env, &payout_id);
+        let router = Address::generate(&env);
 
         // EURC equal to USDC leaves the swap path meaningless.
-        let res = payout.try_initialize(
-            &admin,
-            &operator,
-            &ally,
-            &fee_recipient,
-            &income_token,
-            &whitelist,
-            &usdc,
-            &usdc,
-            &Address::generate(&env),
-        );
-
-        assert_eq!(
-            res,
-            Err(Ok(Error::from_contract_error(
-                PayoutError::RouterNotConfigured as u32
-            )))
+        env.register(
+            PilotPayoutSplit,
+            (
+                &admin,
+                &operator,
+                &ally,
+                &fee_recipient,
+                &income_token,
+                &whitelist,
+                &usdc,
+                &usdc,
+                &router,
+            ),
         );
     }
 
@@ -1988,7 +2667,7 @@ pub mod tests {
         let res = s.payout.try_record_evidence(
             &s.operator,
             &s.ally,
-            &cycle(&s.env, "bad-hash"),
+            &cycle(&s.env, "2026-01"),
             &short_hash(&s.env),
             &String::from_str(&s.env, "ipfs://evidence/bad"),
             &10_000,
@@ -2009,7 +2688,7 @@ pub mod tests {
         let res = s.payout.try_record_evidence(
             &s.operator,
             &s.ally,
-            &cycle(&s.env, "zero"),
+            &cycle(&s.env, "2026-02"),
             &evidence_hash(&s.env),
             &String::from_str(&s.env, "ipfs://evidence/zero"),
             &0,
@@ -2079,7 +2758,7 @@ pub mod tests {
         let record_res = s.payout.try_record_evidence(
             &s.operator,
             &s.ally,
-            &cycle(&s.env, "paused"),
+            &cycle(&s.env, "2026-03"),
             &evidence_hash(&s.env),
             &String::from_str(&s.env, "ipfs://evidence/paused"),
             &10_000,
@@ -2094,7 +2773,7 @@ pub mod tests {
         let execute_res = s.payout.try_execute_distribution(
             &s.operator,
             &s.ally,
-            &cycle(&s.env, "missing"),
+            &cycle(&s.env, "2026-04"),
             &TEST_MIN_RATE,
         );
         assert_eq!(
@@ -2153,20 +2832,21 @@ pub mod tests {
         let usdc = Address::generate(&env);
         let eurc = Address::generate(&env);
         let router = Address::generate(&env);
-        let payout_id = env.register(PilotPayoutSplit, ());
-        let payout = PilotPayoutSplitClient::new(&env, &payout_id);
-
-        payout.initialize(
-            &admin,
-            &operator,
-            &ally,
-            &fee_recipient,
-            &income_token,
-            &whitelist,
-            &usdc,
-            &eurc,
-            &router,
+        let payout_id = env.register(
+            PilotPayoutSplit,
+            (
+                &admin,
+                &operator,
+                &ally,
+                &fee_recipient,
+                &income_token,
+                &whitelist,
+                &usdc,
+                &eurc,
+                &router,
+            ),
         );
+        let payout = PilotPayoutSplitClient::new(&env, &payout_id);
 
         let reason = String::from_str(&env, "ally ceased operations");
         env.mock_auths(&[MockAuth {
@@ -2214,7 +2894,7 @@ pub mod tests {
         let res = s.payout.try_record_evidence(
             &s.operator,
             &s.ally,
-            &cycle(&s.env, "exited"),
+            &cycle(&s.env, "2026-05"),
             &evidence_hash(&s.env),
             &String::from_str(&s.env, "ipfs://evidence/exited"),
             &10_000,
@@ -2352,7 +3032,7 @@ pub mod tests {
         let res = s.payout.try_record_evidence(
             &s.operator,
             &s.ally,
-            &cycle(&s.env, "both"),
+            &cycle(&s.env, "2026-06"),
             &evidence_hash(&s.env),
             &String::from_str(&s.env, "ipfs://evidence/both"),
             &10_000,
@@ -2442,22 +3122,23 @@ pub mod tests {
         let usdc = Address::generate(&env);
         let eurc = Address::generate(&env);
         let router = Address::generate(&env);
-        let payout_id = env.register(PilotPayoutSplit, ());
+        let payout_id = env.register(
+            PilotPayoutSplit,
+            (
+                &admin,
+                &operator,
+                &ally,
+                &fee_recipient,
+                &income_token,
+                &whitelist,
+                &usdc,
+                &eurc,
+                &router,
+            ),
+        );
         let payout = PilotPayoutSplitClient::new(&env, &payout_id);
 
-        payout.initialize(
-            &admin,
-            &operator,
-            &ally,
-            &fee_recipient,
-            &income_token,
-            &whitelist,
-            &usdc,
-            &eurc,
-            &router,
-        );
-
-        let cycle_id = cycle(&env, "single-signer");
+        let cycle_id = cycle(&env, "2026-07");
         let hash = evidence_hash(&env);
         let link = String::from_str(&env, "ipfs://evidence/single-signer");
         env.mock_auths(&[MockAuth {
@@ -2491,7 +3172,8 @@ pub mod tests {
     }
 
     #[test]
-    fn initialize_rejects_same_operator_and_ally() {
+    #[should_panic(expected = "Error(Contract, #17)")]
+    fn constructor_rejects_same_operator_and_ally() {
         let env = Env::default();
         let admin = Address::generate(&env);
         let signer = Address::generate(&env);
@@ -2499,26 +3181,22 @@ pub mod tests {
         let income_token = Address::generate(&env);
         let whitelist = Address::generate(&env);
         let usdc = Address::generate(&env);
-        let payout_id = env.register(PilotPayoutSplit, ());
-        let payout = PilotPayoutSplitClient::new(&env, &payout_id);
+        let eurc = Address::generate(&env);
+        let router = Address::generate(&env);
 
-        let res = payout.try_initialize(
-            &admin,
-            &signer,
-            &signer,
-            &fee_recipient,
-            &income_token,
-            &whitelist,
-            &usdc,
-            &Address::generate(&env),
-            &Address::generate(&env),
-        );
-
-        assert_eq!(
-            res,
-            Err(Ok(Error::from_contract_error(
-                PayoutError::SignerCollision as u32
-            )))
+        env.register(
+            PilotPayoutSplit,
+            (
+                &admin,
+                &signer,
+                &signer,
+                &fee_recipient,
+                &income_token,
+                &whitelist,
+                &usdc,
+                &eurc,
+                &router,
+            ),
         );
     }
 
@@ -2604,7 +3282,50 @@ pub mod tests {
         );
 
         assert_eq!(summary.platform_fee, 1_000);
+        // The summary counts only the positive-balance holders that were
+        // part of the cycle, not the raw holder list length.
+        assert_eq!(summary.holder_count, 10);
         assert_eq!(s.usdc.balance(&departed), 0);
+        assert!(s
+            .payout
+            .get_holder_settlement(&cycle(&s.env, "2026-08"), &departed)
+            .is_none());
+    }
+
+    #[test]
+    fn holder_whose_share_rounds_to_zero_still_gets_a_settlement() {
+        // Balances [1, 9999], supply 10_000, income 10_000: holder_amount
+        // is 9_000, so the small holder's share floors to 0
+        // (9_000 * 1 / 10_000) and the large holder receives 8_999,
+        // leaving 1 of dust.
+        let s = setup_with_balance_values(&[1, 9_999]);
+        let small = s.holders.get(0).unwrap();
+        let large = s.holders.get(1).unwrap();
+        s.payout.set_currency_preference(&small, &Currency::Eurc);
+        record_default(&s);
+
+        // A zero EURC leg must not trigger the price guard, so a zero
+        // minimum rate is accepted.
+        let summary =
+            s.payout
+                .execute_distribution(&s.operator, &s.ally, &cycle(&s.env, "2026-08"), &0);
+
+        assert_eq!(summary.holder_count, 2);
+        assert_eq!(summary.distributed_total, 8_999);
+        assert_eq!(summary.dust, 1);
+        assert_eq!(summary.swaps_failed, 0);
+        assert_eq!(s.usdc.balance(&small), 0);
+        assert_eq!(s.eurc.balance(&small), 0);
+        assert_eq!(s.usdc.balance(&large), 8_999);
+
+        let settlement = s
+            .payout
+            .get_holder_settlement(&cycle(&s.env, "2026-08"), &small)
+            .unwrap();
+        assert_eq!(settlement.amount, 0);
+        assert_eq!(settlement.usdc_share, 0);
+        assert!(!settlement.withheld);
+        assert_eq!(settlement.currency, Currency::Eurc);
     }
 
     #[test]
@@ -2647,7 +3368,7 @@ pub mod tests {
         s.payout.record_evidence(
             &s.operator,
             &s.ally,
-            &cycle(&s.env, "budget-25"),
+            &cycle(&s.env, "2026-11"),
             &evidence_hash(&s.env),
             &String::from_str(&s.env, "ipfs://evidence/budget-25"),
             &325_000,
@@ -2657,7 +3378,7 @@ pub mod tests {
         let summary = s.payout.execute_distribution(
             &s.operator,
             &s.ally,
-            &cycle(&s.env, "budget-25"),
+            &cycle(&s.env, "2026-11"),
             &TEST_MIN_RATE,
         );
         let cpu = s.env.cost_estimate().budget().cpu_instruction_cost();
@@ -3345,7 +4066,7 @@ pub mod tests {
         for (stage, outcomes) in table {
             for (action, expected) in actions.iter().zip(outcomes.iter()) {
                 let s = setup();
-                let c = cycle(&s.env, "table");
+                let c = cycle(&s.env, "2026-01");
                 drive_to(&s, &c, stage);
                 let before = s.payout.get_evidence(&c);
 
@@ -3381,8 +4102,8 @@ pub mod tests {
     #[test]
     fn exited_contract_blocks_every_evidence_action() {
         let s = setup();
-        let submitted = cycle(&s.env, "submitted");
-        let under_review = cycle(&s.env, "under-review");
+        let submitted = cycle(&s.env, "2026-01");
+        let under_review = cycle(&s.env, "2026-02");
         submit_cycle(&s, &submitted, "ipfs://submitted", 10_000);
         submit_cycle(&s, &under_review, "ipfs://under-review", 10_000);
         s.payout.start_review(&s.operator, &under_review);
@@ -3395,7 +4116,7 @@ pub mod tests {
             PayoutError::ContractExited as u32,
         ));
 
-        assert_eq!(apply(&s, &cycle(&s.env, "new"), Action::Submit), exited);
+        assert_eq!(apply(&s, &cycle(&s.env, "2026-03"), Action::Submit), exited);
         assert_eq!(apply(&s, &submitted, Action::StartReview), exited);
         assert_eq!(apply(&s, &under_review, Action::Approve), exited);
         assert_eq!(apply(&s, &under_review, Action::Reject), exited);
@@ -3980,6 +4701,432 @@ pub mod tests {
         );
     }
 
+    // --- Pilot role rotation ---
+
+    #[test]
+    fn operator_rotation_replaces_every_operator_authority() {
+        let s = setup();
+        let replacement = Address::generate(&s.env);
+        let review_cycle = cycle(&s.env, "2026-09");
+        let record_cycle = cycle(&s.env, "2026-10");
+
+        s.payout.rotate_operator_start(&s.admin, &replacement);
+        assert_eq!(s.payout.pending_operator(), Some(replacement.clone()));
+        s.payout.rotate_operator_accept(&replacement);
+        assert_eq!(s.payout.pending_operator(), None);
+
+        let old_record = s.payout.try_record_evidence(
+            &s.operator,
+            &s.ally,
+            &record_cycle,
+            &evidence_hash(&s.env),
+            &String::from_str(&s.env, "ipfs://old-operator"),
+            &10_000,
+        );
+        assert_eq!(
+            old_record,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::Unauthorized as u32
+            )))
+        );
+
+        s.payout.submit_evidence(
+            &s.ally,
+            &review_cycle,
+            &evidence_hash(&s.env),
+            &String::from_str(&s.env, "ipfs://review"),
+            &10_000,
+        );
+        let old_start = s.payout.try_start_review(&s.operator, &review_cycle);
+        assert_eq!(
+            old_start,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::Unauthorized as u32
+            )))
+        );
+        s.payout.start_review(&replacement, &review_cycle);
+
+        let old_review = s.payout.try_review_evidence(
+            &s.operator,
+            &review_cycle,
+            &true,
+            &String::from_str(&s.env, ""),
+        );
+        assert_eq!(
+            old_review,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::Unauthorized as u32
+            )))
+        );
+        s.payout.review_evidence(
+            &replacement,
+            &review_cycle,
+            &true,
+            &String::from_str(&s.env, ""),
+        );
+
+        s.payout.record_evidence(
+            &replacement,
+            &s.ally,
+            &record_cycle,
+            &evidence_hash(&s.env),
+            &String::from_str(&s.env, "ipfs://new-operator"),
+            &10_000,
+        );
+        let old_execute =
+            s.payout
+                .try_execute_distribution(&s.operator, &s.ally, &record_cycle, &TEST_MIN_RATE);
+        assert_eq!(
+            old_execute,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::Unauthorized as u32
+            )))
+        );
+        s.payout
+            .execute_distribution(&replacement, &s.ally, &record_cycle, &TEST_MIN_RATE);
+
+        let old_exit = s.payout.try_exit(
+            &s.operator,
+            &s.ally,
+            &String::from_str(&s.env, "old operator"),
+        );
+        assert_eq!(
+            old_exit,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::Unauthorized as u32
+            )))
+        );
+        s.payout.exit(
+            &replacement,
+            &s.ally,
+            &String::from_str(&s.env, "normal close"),
+        );
+        assert!(s.payout.exit_status().is_some());
+    }
+
+    #[test]
+    fn ally_rotation_removes_old_cosigner_and_accepts_new_one() {
+        let s = setup();
+        let replacement = Address::generate(&s.env);
+        let c = cycle(&s.env, "2026-09");
+
+        s.payout.rotate_ally_start(&s.admin, &replacement);
+        s.payout.rotate_ally_accept(&replacement);
+        assert_eq!(s.payout.pending_ally(), None);
+
+        let old_record = s.payout.try_record_evidence(
+            &s.operator,
+            &s.ally,
+            &c,
+            &evidence_hash(&s.env),
+            &String::from_str(&s.env, "ipfs://old-ally"),
+            &10_000,
+        );
+        assert_eq!(
+            old_record,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::Unauthorized as u32
+            )))
+        );
+
+        s.payout.record_evidence(
+            &s.operator,
+            &replacement,
+            &c,
+            &evidence_hash(&s.env),
+            &String::from_str(&s.env, "ipfs://new-ally"),
+            &10_000,
+        );
+    }
+
+    #[test]
+    fn only_admin_can_start_role_rotation() {
+        let s = setup();
+        let replacement = Address::generate(&s.env);
+
+        let operator_start = s
+            .payout
+            .try_rotate_operator_start(&s.operator, &replacement);
+        assert_eq!(
+            operator_start,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::Unauthorized as u32
+            )))
+        );
+        let ally_start = s.payout.try_rotate_ally_start(&s.ally, &replacement);
+        assert_eq!(
+            ally_start,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::Unauthorized as u32
+            )))
+        );
+        let fee_start = s
+            .payout
+            .try_rotate_fee_recipient_start(&s.operator, &replacement);
+        assert_eq!(
+            fee_start,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::Unauthorized as u32
+            )))
+        );
+
+        assert_eq!(s.payout.pending_operator(), None);
+        assert_eq!(s.payout.pending_ally(), None);
+        assert_eq!(s.payout.pending_fee_recipient(), None);
+    }
+
+    #[test]
+    fn fee_recipient_rotation_receives_the_exact_next_fee() {
+        let s = setup();
+        let replacement = Address::generate(&s.env);
+
+        s.payout.rotate_fee_recipient_start(&s.admin, &replacement);
+        s.payout.rotate_fee_recipient_accept(&replacement);
+        record_default(&s);
+        s.payout.execute_distribution(
+            &s.operator,
+            &s.ally,
+            &cycle(&s.env, "2026-08"),
+            &TEST_MIN_RATE,
+        );
+
+        assert_eq!(s.usdc.balance(&replacement), 1_000);
+        assert_eq!(s.usdc.balance(&s.fee_recipient), 0);
+    }
+
+    #[test]
+    fn role_rotation_rejects_collisions_and_wrong_or_cancelled_accepts() {
+        let s = setup();
+        let replacement = Address::generate(&s.env);
+        let wrong = Address::generate(&s.env);
+
+        let operator_collision = s.payout.try_rotate_operator_start(&s.admin, &s.ally);
+        assert_eq!(
+            operator_collision,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::SignerCollision as u32
+            )))
+        );
+        let ally_collision = s.payout.try_rotate_ally_start(&s.admin, &s.operator);
+        assert_eq!(
+            ally_collision,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::SignerCollision as u32
+            )))
+        );
+
+        s.payout.rotate_operator_start(&s.admin, &replacement);
+        let wrong_operator_accept = s.payout.try_rotate_operator_accept(&wrong);
+        assert_eq!(
+            wrong_operator_accept,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::NotPendingRole as u32
+            )))
+        );
+        s.payout.rotate_operator_cancel(&s.admin);
+        assert_eq!(s.payout.pending_operator(), None);
+        let cancelled_operator_accept = s.payout.try_rotate_operator_accept(&replacement);
+        assert_eq!(
+            cancelled_operator_accept,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::NotPendingRole as u32
+            )))
+        );
+
+        s.payout.rotate_ally_start(&s.admin, &replacement);
+        s.payout.rotate_ally_cancel(&s.admin);
+        let cancelled_ally_accept = s.payout.try_rotate_ally_accept(&replacement);
+        assert_eq!(
+            cancelled_ally_accept,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::NotPendingRole as u32
+            )))
+        );
+
+        s.payout.rotate_fee_recipient_start(&s.admin, &replacement);
+        s.payout.rotate_fee_recipient_cancel(&s.admin);
+        let cancelled_fee_accept = s.payout.try_rotate_fee_recipient_accept(&replacement);
+        assert_eq!(
+            cancelled_fee_accept,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::NotPendingRole as u32
+            )))
+        );
+    }
+
+    #[test]
+    fn role_rotation_accept_rejects_a_replacement_that_became_another_role() {
+        let s = setup();
+        let replacement = Address::generate(&s.env);
+
+        s.payout.rotate_operator_start(&s.admin, &replacement);
+        s.payout.rotate_ally_start(&s.admin, &replacement);
+        s.payout.rotate_ally_accept(&replacement);
+
+        let operator_accept = s.payout.try_rotate_operator_accept(&replacement);
+        assert_eq!(
+            operator_accept,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::SignerCollision as u32
+            )))
+        );
+
+        s.payout.rotate_operator_cancel(&s.admin);
+        let replacement_ally = Address::generate(&s.env);
+        s.payout.rotate_operator_start(&s.admin, &replacement_ally);
+        s.payout.rotate_ally_start(&s.admin, &replacement_ally);
+        s.payout.rotate_operator_accept(&replacement_ally);
+
+        let ally_accept = s.payout.try_rotate_ally_accept(&replacement_ally);
+        assert_eq!(
+            ally_accept,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::SignerCollision as u32
+            )))
+        );
+    }
+
+    #[test]
+    fn role_rotation_emits_start_accept_and_cancel_events() {
+        let s = setup();
+        let replacement = Address::generate(&s.env);
+
+        s.payout.rotate_operator_start(&s.admin, &replacement);
+        assert_eq!(
+            s.env
+                .events()
+                .all()
+                .filter_by_contract(&s.payout_id)
+                .events()
+                .len(),
+            1
+        );
+        s.payout.rotate_operator_accept(&replacement);
+        assert_eq!(
+            s.env
+                .events()
+                .all()
+                .filter_by_contract(&s.payout_id)
+                .events()
+                .len(),
+            1
+        );
+        s.payout.rotate_ally_start(&s.admin, &s.operator);
+        assert_eq!(
+            s.env
+                .events()
+                .all()
+                .filter_by_contract(&s.payout_id)
+                .events()
+                .len(),
+            1
+        );
+        s.payout.rotate_ally_cancel(&s.admin);
+        assert_eq!(
+            s.env
+                .events()
+                .all()
+                .filter_by_contract(&s.payout_id)
+                .events()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn role_rotation_works_while_paused_but_not_after_exit() {
+        let s = setup();
+        let replacement = Address::generate(&s.env);
+
+        s.payout.pause(&s.admin);
+        s.payout.rotate_operator_start(&s.admin, &replacement);
+        s.payout.rotate_operator_accept(&replacement);
+        assert_eq!(s.payout.pending_operator(), None);
+
+        s.payout.exit(
+            &replacement,
+            &s.ally,
+            &String::from_str(&s.env, "wind down"),
+        );
+        let after_exit = s
+            .payout
+            .try_rotate_operator_start(&s.admin, &Address::generate(&s.env));
+        assert_eq!(
+            after_exit,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::ContractExited as u32
+            )))
+        );
+
+        let after_exit_accept = s.payout.try_rotate_operator_accept(&replacement);
+        assert_eq!(
+            after_exit_accept,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::ContractExited as u32
+            )))
+        );
+
+        let after_exit_cancel = s.payout.try_rotate_operator_cancel(&s.admin);
+        assert_eq!(
+            after_exit_cancel,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::ContractExited as u32
+            )))
+        );
+
+        let after_exit_ally_start = s
+            .payout
+            .try_rotate_ally_start(&s.admin, &Address::generate(&s.env));
+        assert_eq!(
+            after_exit_ally_start,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::ContractExited as u32
+            )))
+        );
+
+        let after_exit_ally_accept = s.payout.try_rotate_ally_accept(&s.ally);
+        assert_eq!(
+            after_exit_ally_accept,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::ContractExited as u32
+            )))
+        );
+
+        let after_exit_ally_cancel = s.payout.try_rotate_ally_cancel(&s.admin);
+        assert_eq!(
+            after_exit_ally_cancel,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::ContractExited as u32
+            )))
+        );
+
+        let after_exit_fee_start = s
+            .payout
+            .try_rotate_fee_recipient_start(&s.admin, &Address::generate(&s.env));
+        assert_eq!(
+            after_exit_fee_start,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::ContractExited as u32
+            )))
+        );
+
+        let after_exit_fee_accept = s.payout.try_rotate_fee_recipient_accept(&s.admin);
+        assert_eq!(
+            after_exit_fee_accept,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::ContractExited as u32
+            )))
+        );
+
+        let after_exit_fee_cancel = s.payout.try_rotate_fee_recipient_cancel(&s.admin);
+        assert_eq!(
+            after_exit_fee_cancel,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::ContractExited as u32
+            )))
+        );
+    }
+
     // --- Typed error coverage ---
 
     #[test]
@@ -4175,6 +5322,443 @@ pub mod tests {
 
         assert_eq!(preference_ttl, TTL_EXTEND_TO);
         assert_eq!(instance_ttl, TTL_EXTEND_TO);
+    }
+
+    #[test]
+    fn multiple_distribution_cycles_accumulate_dust_exact_read() {
+        let s = setup_with_balance_values(&[1, 1, 1]);
+        s.usdc.mint(&s.payout_id, &100_000);
+
+        // Cycle 1: 101 income => 10 fee, 91 holder pool => 30*3=90 paid, 1 dust
+        let c1 = cycle(&s.env, "2026-01");
+        s.payout.record_evidence(
+            &s.operator,
+            &s.ally,
+            &c1,
+            &evidence_hash(&s.env),
+            &String::from_str(&s.env, "ipfs://evidence/dust-c1"),
+            &101,
+        );
+        let summary1 = s
+            .payout
+            .execute_distribution(&s.operator, &s.ally, &c1, &TEST_MIN_RATE);
+        assert_eq!(summary1.dust, 1);
+        assert_eq!(s.payout.total_dust(), 1);
+
+        // Cycle 2: 101 income => 1 dust
+        let c2 = cycle(&s.env, "2026-02");
+        s.payout.record_evidence(
+            &s.operator,
+            &s.ally,
+            &c2,
+            &evidence_hash(&s.env),
+            &String::from_str(&s.env, "ipfs://evidence/dust-c2"),
+            &101,
+        );
+        let summary2 = s
+            .payout
+            .execute_distribution(&s.operator, &s.ally, &c2, &TEST_MIN_RATE);
+        assert_eq!(summary2.dust, 1);
+        assert_eq!(s.payout.total_dust(), 2);
+
+        // Cycle 3: 104 income => 10 fee, 94 holder pool => 31*3=93 paid, 1 dust
+        let c3 = cycle(&s.env, "2026-03");
+        s.payout.record_evidence(
+            &s.operator,
+            &s.ally,
+            &c3,
+            &evidence_hash(&s.env),
+            &String::from_str(&s.env, "ipfs://evidence/dust-c3"),
+            &104,
+        );
+        let summary3 = s
+            .payout
+            .execute_distribution(&s.operator, &s.ally, &c3, &TEST_MIN_RATE);
+        assert_eq!(summary3.dust, 1);
+        assert_eq!(s.payout.total_dust(), 3);
+    }
+
+    #[test]
+    fn release_dust_transfers_exact_usdc_and_updates_running_total() {
+        let s = setup_with_balance_values(&[1, 1, 1]);
+        s.usdc.mint(&s.payout_id, &100_000);
+
+        let c1 = cycle(&s.env, "2026-01");
+        s.payout.record_evidence(
+            &s.operator,
+            &s.ally,
+            &c1,
+            &evidence_hash(&s.env),
+            &String::from_str(&s.env, "ipfs://evidence/dust-rel-1"),
+            &101,
+        );
+        s.payout
+            .execute_distribution(&s.operator, &s.ally, &c1, &TEST_MIN_RATE);
+
+        let c2 = cycle(&s.env, "2026-02");
+        s.payout.record_evidence(
+            &s.operator,
+            &s.ally,
+            &c2,
+            &evidence_hash(&s.env),
+            &String::from_str(&s.env, "ipfs://evidence/dust-rel-2"),
+            &101,
+        );
+        s.payout
+            .execute_distribution(&s.operator, &s.ally, &c2, &TEST_MIN_RATE);
+
+        assert_eq!(s.payout.total_dust(), 2);
+        let fee_recipient_before = s.usdc.balance(&s.fee_recipient);
+
+        // Partial release: release 1 dust to stored fee recipient
+        let released1 = s.payout.release_dust(&s.operator, &s.ally, &1);
+        assert_eq!(released1, 1);
+        assert_eq!(s.payout.total_dust(), 1);
+        assert_eq!(s.usdc.balance(&s.fee_recipient), fee_recipient_before + 1);
+
+        // Full release of remaining dust
+        let released2 = s.payout.release_dust(&s.operator, &s.ally, &1);
+        assert_eq!(released2, 1);
+        assert_eq!(s.payout.total_dust(), 0);
+        assert_eq!(s.usdc.balance(&s.fee_recipient), fee_recipient_before + 2);
+
+        // Cannot release dust twice
+        let res = s.payout.try_release_dust(&s.operator, &s.ally, &1);
+        assert_eq!(
+            res,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::InsufficientDust as u32
+            )))
+        );
+    }
+
+    #[test]
+    fn release_dust_rejects_invalid_amount_or_unauthorized_state() {
+        let s = setup_with_balance_values(&[1, 1, 1]);
+        s.usdc.mint(&s.payout_id, &100_000);
+
+        let c1 = cycle(&s.env, "2026-01");
+        s.payout.record_evidence(
+            &s.operator,
+            &s.ally,
+            &c1,
+            &evidence_hash(&s.env),
+            &String::from_str(&s.env, "ipfs://evidence/dust-inv"),
+            &101,
+        );
+        s.payout
+            .execute_distribution(&s.operator, &s.ally, &c1, &TEST_MIN_RATE);
+        assert_eq!(s.payout.total_dust(), 1);
+
+        // Zero amount rejected
+        let zero_res = s.payout.try_release_dust(&s.operator, &s.ally, &0);
+        assert_eq!(
+            zero_res,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::ZeroAmount as u32
+            )))
+        );
+
+        // Exceeding total dust rejected
+        let excess_res = s.payout.try_release_dust(&s.operator, &s.ally, &2);
+        assert_eq!(
+            excess_res,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::InsufficientDust as u32
+            )))
+        );
+
+        // Paused contract blocks release
+        s.payout.pause(&s.admin);
+        let paused_res = s.payout.try_release_dust(&s.operator, &s.ally, &1);
+        assert_eq!(
+            paused_res,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::ContractPaused as u32
+            )))
+        );
+        s.payout.unpause(&s.admin);
+
+        // Exited contract allows release so dust is never stranded
+        s.payout.exit(
+            &s.operator,
+            &s.ally,
+            &String::from_str(&s.env, "pilot complete"),
+        );
+        let released_after_exit = s.payout.release_dust(&s.operator, &s.ally, &1);
+        assert_eq!(released_after_exit, 1);
+        assert_eq!(s.payout.total_dust(), 0);
+    }
+
+    #[test]
+    fn release_dust_never_touches_total_withheld() {
+        let s = setup_with_balance_values(&[1, 1]);
+        s.router.set_reserves(&0, &0);
+        let eurc_holder = s.holders.get(0).unwrap();
+        s.payout
+            .set_currency_preference(&eurc_holder, &Currency::Eurc);
+
+        // Income: 101 => fee: 10, holder amount: 91 => 45 per holder, 1 dust.
+        // eurc_holder leg fails with strict rate => 45 USDC withheld.
+        let c1 = cycle(&s.env, "2026-01");
+        s.payout.record_evidence(
+            &s.operator,
+            &s.ally,
+            &c1,
+            &evidence_hash(&s.env),
+            &String::from_str(&s.env, "ipfs://evidence/dust-withheld"),
+            &101,
+        );
+        s.usdc.mint(&s.payout_id, &101);
+        s.payout
+            .execute_distribution(&s.operator, &s.ally, &c1, &9_900_000i128);
+
+        assert_eq!(s.payout.total_withheld_balance(), 45);
+        assert_eq!(s.payout.total_dust(), 1);
+
+        // Burn down any initial test-setup surplus to exactly 45 (withheld) + 1 (dust) = 46.
+        let initial_balance = s.usdc.balance(&s.payout_id);
+        s.usdc.burn(&s.payout_id, &(initial_balance - 46));
+        assert_eq!(s.usdc.balance(&s.payout_id), 46);
+
+        // If contract balance is artificially burned below withheld + dust:
+        // burn 1 so balance is 45 (only covers withheld, not dust).
+        s.usdc.burn(&s.payout_id, &1);
+        assert_eq!(s.usdc.balance(&s.payout_id), 45);
+
+        // Attempting to release dust now must fail because it would encroach on withheld funds.
+        let fail_res = s.payout.try_release_dust(&s.operator, &s.ally, &1);
+        assert_eq!(
+            fail_res,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::InsufficientPayoutBalance as u32
+            )))
+        );
+
+        // Restore the 1 USDC so balance is 46 again.
+        s.usdc.mint(&s.payout_id, &1);
+
+        // Now release succeeds, leaving exactly the 45 withheld USDC.
+        let released = s.payout.release_dust(&s.operator, &s.ally, &1);
+        assert_eq!(released, 1);
+        assert_eq!(s.payout.total_dust(), 0);
+        assert_eq!(s.usdc.balance(&s.payout_id), 45);
+
+        // Holder can claim their withheld funds untouched.
+        s.payout.claim_withheld(&eurc_holder);
+        assert_eq!(s.usdc.balance(&eurc_holder), 45);
+        assert_eq!(s.usdc.balance(&s.payout_id), 0);
+        assert_eq!(s.payout.total_withheld_balance(), 0);
+    }
+    /// A string of exactly `len` ASCII bytes.
+    fn string_of_len(env: &Env, len: u32) -> String {
+        String::from_bytes(env, &std::vec![b'a'; len as usize])
+    }
+
+    #[test]
+    fn cycle_id_must_be_yyyy_mm_with_a_real_month() {
+        let s = setup();
+        let link = String::from_str(&s.env, "ipfs://evidence/cycle");
+
+        for valid in ["2026-03", "2026-01", "2026-12"] {
+            let c = cycle(&s.env, valid);
+            s.payout.record_evidence(
+                &s.operator,
+                &s.ally,
+                &c,
+                &evidence_hash(&s.env),
+                &link,
+                &10_000,
+            );
+            assert!(s.payout.get_evidence(&c).is_some(), "{}", valid);
+        }
+        let submitted = cycle(&s.env, "2027-03");
+        submit_cycle(&s, &submitted, "ipfs://evidence/cycle", 10_000);
+        assert_eq!(
+            s.payout.get_evidence(&submitted).unwrap().status,
+            EvidenceStatus::Submitted
+        );
+
+        for invalid in [
+            "2026-3", "2026-13", "2026-00", "26-03", "2026/03", "", "abcdefg",
+        ] {
+            let c = cycle(&s.env, invalid);
+            let recorded = s.payout.try_record_evidence(
+                &s.operator,
+                &s.ally,
+                &c,
+                &evidence_hash(&s.env),
+                &link,
+                &10_000,
+            );
+            assert_eq!(
+                recorded,
+                Err(Ok(Error::from_contract_error(
+                    PayoutError::InvalidCycleId as u32
+                ))),
+                "record_evidence {:?}",
+                invalid
+            );
+            let submitted =
+                s.payout
+                    .try_submit_evidence(&s.ally, &c, &evidence_hash(&s.env), &link, &10_000);
+            assert_eq!(
+                submitted,
+                Err(Ok(Error::from_contract_error(
+                    PayoutError::InvalidCycleId as u32
+                ))),
+                "submit_evidence {:?}",
+                invalid
+            );
+            assert_eq!(s.payout.get_evidence(&c), None, "{:?}", invalid);
+        }
+    }
+
+    #[test]
+    fn get_evidence_still_reads_an_existing_cycle_with_a_legacy_id() {
+        let s = setup();
+        record_default(&s);
+        let legacy = cycle(&s.env, "march");
+        let mut record = s.payout.get_evidence(&cycle(&s.env, "2026-08")).unwrap();
+        record.cycle_id = legacy.clone();
+        s.env.as_contract(&s.payout_id, || {
+            Storage::set_evidence(&s.env, &legacy, &record);
+        });
+
+        assert_eq!(s.payout.get_evidence(&legacy), Some(record));
+    }
+
+    #[test]
+    fn evidence_link_is_bounded_on_record_and_submit() {
+        let s = setup();
+        let at_max = string_of_len(&s.env, MAX_EVIDENCE_LINK_LEN);
+        let over_max = string_of_len(&s.env, MAX_EVIDENCE_LINK_LEN + 1);
+
+        let recorded = cycle(&s.env, "2026-03");
+        assert_eq!(
+            s.payout.try_record_evidence(
+                &s.operator,
+                &s.ally,
+                &recorded,
+                &evidence_hash(&s.env),
+                &over_max,
+                &10_000,
+            ),
+            Err(Ok(Error::from_contract_error(
+                PayoutError::EvidenceLinkTooLong as u32
+            )))
+        );
+        assert_eq!(s.payout.get_evidence(&recorded), None);
+        s.payout.record_evidence(
+            &s.operator,
+            &s.ally,
+            &recorded,
+            &evidence_hash(&s.env),
+            &at_max,
+            &10_000,
+        );
+        assert_eq!(
+            s.payout.get_evidence(&recorded).unwrap().evidence_link,
+            at_max
+        );
+
+        let submitted = cycle(&s.env, "2026-04");
+        assert_eq!(
+            s.payout.try_submit_evidence(
+                &s.ally,
+                &submitted,
+                &evidence_hash(&s.env),
+                &over_max,
+                &10_000,
+            ),
+            Err(Ok(Error::from_contract_error(
+                PayoutError::EvidenceLinkTooLong as u32
+            )))
+        );
+        assert_eq!(s.payout.get_evidence(&submitted), None);
+        s.payout.submit_evidence(
+            &s.ally,
+            &submitted,
+            &evidence_hash(&s.env),
+            &at_max,
+            &10_000,
+        );
+        assert_eq!(
+            s.payout.get_evidence(&submitted).unwrap().evidence_link,
+            at_max
+        );
+    }
+
+    #[test]
+    fn review_reason_is_bounded() {
+        let s = setup();
+        let c = cycle(&s.env, "2026-03");
+        submit_cycle(&s, &c, "ipfs://evidence/review", 10_000);
+        let at_max = string_of_len(&s.env, MAX_REASON_LEN);
+        let over_max = string_of_len(&s.env, MAX_REASON_LEN + 1);
+        let before = s.payout.get_evidence(&c);
+
+        for approved in [false, true] {
+            assert_eq!(
+                s.payout
+                    .try_review_evidence(&s.operator, &c, &approved, &over_max),
+                Err(Ok(Error::from_contract_error(
+                    PayoutError::ReasonTooLong as u32
+                ))),
+                "approved = {}",
+                approved
+            );
+        }
+        assert_eq!(s.payout.get_evidence(&c), before);
+
+        s.payout.review_evidence(&s.operator, &c, &false, &at_max);
+        let record = s.payout.get_evidence(&c).unwrap();
+        assert_eq!(record.status, EvidenceStatus::Rejected);
+        assert_eq!(record.review_reason, at_max);
+    }
+
+    #[test]
+    fn dispute_reason_is_bounded() {
+        let s = setup();
+        record_default(&s);
+        let c = cycle(&s.env, "2026-08");
+        let before = s.payout.get_evidence(&c);
+
+        assert_eq!(
+            s.payout
+                .try_flag_dispute(&s.admin, &c, &string_of_len(&s.env, MAX_REASON_LEN + 1)),
+            Err(Ok(Error::from_contract_error(
+                PayoutError::ReasonTooLong as u32
+            )))
+        );
+        assert_eq!(s.payout.get_evidence(&c), before);
+
+        let at_max = string_of_len(&s.env, MAX_REASON_LEN);
+        s.payout.flag_dispute(&s.admin, &c, &at_max);
+        let record = s.payout.get_evidence(&c).unwrap();
+        assert_eq!(record.status, EvidenceStatus::Disputed);
+        assert_eq!(record.review_reason, at_max);
+    }
+
+    #[test]
+    fn exit_reason_is_bounded() {
+        let s = setup();
+
+        assert_eq!(
+            s.payout.try_exit(
+                &s.operator,
+                &s.ally,
+                &string_of_len(&s.env, MAX_REASON_LEN + 1)
+            ),
+            Err(Ok(Error::from_contract_error(
+                PayoutError::ReasonTooLong as u32
+            )))
+        );
+        assert_eq!(s.payout.exit_status(), None);
+
+        let at_max = string_of_len(&s.env, MAX_REASON_LEN);
+        s.payout.exit(&s.operator, &s.ally, &at_max);
+        assert_eq!(s.payout.exit_status().unwrap().reason, at_max);
     }
 }
 

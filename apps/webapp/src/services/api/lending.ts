@@ -18,9 +18,9 @@ export interface DepositPayload {
  */
 export interface BorrowPayload {
   userAddress: string;
-  collateralAmount: number;
+  collateralAmount: string;
   collateralAsset: string;
-  borrowAmount: number;
+  borrowAmount: string;
 }
 
 export interface WithdrawPayload {
@@ -67,6 +67,7 @@ export const lendingApi = {
         headers: {
           "x-user-address": payload.userAddress,
         },
+        requiresAuth: true,
       },
     );
     return response.data;
@@ -82,14 +83,15 @@ export const lendingApi = {
     const response = await apiClient.post<BorrowPosition>(
       `/lending/pools/${poolId}/borrow`,
       {
-        borrowAmount: payload.borrowAmount.toString(),
-        collateralAmount: payload.collateralAmount.toString(),
+        borrowAmount: payload.borrowAmount,
+        collateralAmount: payload.collateralAmount,
         collateralAsset: payload.collateralAsset,
       },
       {
         headers: {
           "x-user-address": payload.userAddress,
         },
+        requiresAuth: true,
       },
     );
     return response.data;
@@ -106,6 +108,7 @@ export const lendingApi = {
         headers: {
           "x-user-address": payload.userAddress,
         },
+        requiresAuth: true,
       },
     );
     return response.data;
@@ -119,6 +122,7 @@ export const lendingApi = {
         headers: {
           "x-user-address": payload.userAddress,
         },
+        requiresAuth: true,
       },
     );
     return response.data;

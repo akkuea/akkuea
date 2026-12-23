@@ -1,9 +1,15 @@
-import { describe, expect, it, beforeAll } from 'bun:test';
+import { describe, expect, it, beforeAll, spyOn } from 'bun:test';
 import { Elysia } from 'elysia';
+import { desc, eq } from 'drizzle-orm';
 import { kycRoutes } from '../routes/kyc';
 import { errorHandler } from '../middleware/errorHandler';
 import { VALID_UUID } from '@akkuea/shared';
+import { db } from '../db';
+import { auditLog, kycDocuments, users } from '../db/schema';
+import { kycRepository } from '../repositories/KYCRepository';
 import { userRepository } from '../repositories/UserRepository';
+import { NotificationService } from '../services/NotificationService';
+import { auditService } from '../services/AuditService';
 import jwt from 'jsonwebtoken';
 
 const skipIfNoDatabase = !process.env.DATABASE_URL;
@@ -373,6 +379,278 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
       const body = (await response.json()) as { success?: boolean };
       expect(body.success).toBe(true);
     });
+
+    it.skipIf(skipIfNoDatabase)(
+      'rejects string booleans and missing verified with 400 and leaves document unchanged',
+      async () => {
+        const app = createApp();
+        const wallet = `G${crypto.randomUUID().replace(/-/g, '').toUpperCase().padEnd(55, 'A')}`;
+        const user = await userRepository.getOrCreateByWallet(wallet);
+        await kycRepository.create({
+          userId: user.id,
+          type: 'proof_of_address',
+          fileName: 'poa.pdf',
+          fileUrl: `${user.id}/poa.pdf`,
+          status: 'approved',
+        });
+        const doc = await kycRepository.create({
+          userId: user.id,
+          type: 'passport',
+          fileName: 'passport.pdf',
+          fileUrl: `${user.id}/passport.pdf`,
+          status: 'pending',
+        });
+
+        const invalidPayloads = [
+          { verified: 'false' },
+          { verified: 'true' },
+          {},
+          { verified: false },
+          { verified: false, notes: '   ' },
+          { verified: true, notes: 'a'.repeat(1001) },
+          { verified: true, actorWallet: 'not-a-stellar-address' },
+        ];
+
+        for (const payload of invalidPayloads) {
+          const response = await app.handle(
+            new Request(`http://localhost/kyc/verify/${doc.id}`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-internal-api-key': INTERNAL_KEY,
+              },
+              body: JSON.stringify(payload),
+            }),
+          );
+          expect(response.status).toBe(400);
+        }
+
+        const unchanged = await kycRepository.findById(doc.id);
+        expect(unchanged?.status).toBe('pending');
+        expect(unchanged?.reviewedAt).toBeNull();
+      },
+    );
+
+    it.skipIf(skipIfNoDatabase)(
+      'returns 409 when re-reviewing an already approved document without moving kycExpiresAt or sending a notification',
+      async () => {
+        const app = createApp();
+        const wallet = `G${crypto.randomUUID().replace(/-/g, '').toUpperCase().padEnd(55, 'B')}`;
+        const user = await userRepository.getOrCreateByWallet(wallet);
+        await kycRepository.create({
+          userId: user.id,
+          type: 'proof_of_address',
+          fileName: 'poa.pdf',
+          fileUrl: `${user.id}/poa.pdf`,
+          status: 'approved',
+        });
+        const doc = await kycRepository.create({
+          userId: user.id,
+          type: 'passport',
+          fileName: 'passport.pdf',
+          fileUrl: `${user.id}/passport.pdf`,
+          status: 'pending',
+        });
+
+        const approvedNotifySpy = spyOn(
+          NotificationService.prototype,
+          'notifyVerificationApproved',
+        ).mockResolvedValue({} as never);
+
+        try {
+          const first = await app.handle(
+            new Request(`http://localhost/kyc/verify/${doc.id}`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-internal-api-key': INTERNAL_KEY,
+              },
+              body: JSON.stringify({ verified: true }),
+            }),
+          );
+          expect(first.status).toBe(200);
+          expect(approvedNotifySpy).toHaveBeenCalledTimes(1);
+
+          const userAfterFirst = await userRepository.findById(user.id);
+          const originalExpiry = userAfterFirst?.kycExpiresAt?.getTime();
+          expect(originalExpiry).toBeDefined();
+
+          // Attempt to re-approve the already approved document
+          const second = await app.handle(
+            new Request(`http://localhost/kyc/verify/${doc.id}`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-internal-api-key': INTERNAL_KEY,
+              },
+              body: JSON.stringify({ verified: true }),
+            }),
+          );
+          expect(second.status).toBe(409);
+
+          const userAfterSecond = await userRepository.findById(user.id);
+          expect(userAfterSecond?.kycExpiresAt?.getTime()).toBe(originalExpiry);
+          expect(approvedNotifySpy).toHaveBeenCalledTimes(1);
+        } finally {
+          approvedNotifySpy.mockRestore();
+        }
+      },
+    );
+
+    it.skipIf(skipIfNoDatabase)(
+      'returns 409 when re-reviewing an already rejected document and sends no notification',
+      async () => {
+        const app = createApp();
+        const wallet = `G${crypto.randomUUID().replace(/-/g, '').toUpperCase().padEnd(55, 'C')}`;
+        const user = await userRepository.getOrCreateByWallet(wallet);
+        const doc = await kycRepository.create({
+          userId: user.id,
+          type: 'national_id',
+          fileName: 'id.pdf',
+          fileUrl: `${user.id}/id.pdf`,
+          status: 'pending',
+        });
+
+        const rejectedNotifySpy = spyOn(
+          NotificationService.prototype,
+          'notifyVerificationRejected',
+        ).mockResolvedValue({} as never);
+
+        try {
+          const first = await app.handle(
+            new Request(`http://localhost/kyc/verify/${doc.id}`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-internal-api-key': INTERNAL_KEY,
+              },
+              body: JSON.stringify({ verified: false, notes: 'Blurry image' }),
+            }),
+          );
+          expect(first.status).toBe(200);
+          expect(rejectedNotifySpy).toHaveBeenCalledTimes(1);
+
+          const second = await app.handle(
+            new Request(`http://localhost/kyc/verify/${doc.id}`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-internal-api-key': INTERNAL_KEY,
+              },
+              body: JSON.stringify({ verified: true }),
+            }),
+          );
+          expect(second.status).toBe(409);
+          expect(rejectedNotifySpy).toHaveBeenCalledTimes(1);
+        } finally {
+          rejectedNotifySpy.mockRestore();
+        }
+      },
+    );
+
+    it.skipIf(skipIfNoDatabase)(
+      'records the real prior user KYC status (expired) in audit metadata',
+      async () => {
+        const app = createApp();
+        const wallet = `G${crypto.randomUUID().replace(/-/g, '').toUpperCase().padEnd(55, 'D')}`;
+        const user = await userRepository.getOrCreateByWallet(wallet);
+        await db
+          .update(users)
+          .set({ kycStatus: 'expired', kycExpiresAt: new Date(Date.now() - 86_400_000) })
+          .where(eq(users.id, user.id));
+
+        await kycRepository.create({
+          userId: user.id,
+          type: 'proof_of_address',
+          fileName: 'poa.pdf',
+          fileUrl: `${user.id}/poa.pdf`,
+          status: 'approved',
+        });
+        const doc = await kycRepository.create({
+          userId: user.id,
+          type: 'passport',
+          fileName: 'renewed-passport.pdf',
+          fileUrl: `${user.id}/renewed-passport.pdf`,
+          status: 'pending',
+        });
+
+        const response = await app.handle(
+          new Request(`http://localhost/kyc/verify/${doc.id}`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-internal-api-key': INTERNAL_KEY,
+            },
+            body: JSON.stringify({ verified: true }),
+          }),
+        );
+        expect(response.status).toBe(200);
+
+        const logs = await db
+          .select()
+          .from(auditLog)
+          .where(eq(auditLog.entityId, doc.id))
+          .orderBy(desc(auditLog.createdAt))
+          .limit(1);
+
+        expect(logs.length).toBe(1);
+        const metadata = logs[0]?.metadata as Record<string, unknown> | null;
+        expect(metadata?.userKycStatusBefore).toBe('expired');
+        expect(metadata?.userKycStatusAfter).toBe('approved');
+      },
+    );
+
+    it.skipIf(skipIfNoDatabase)(
+      'rolls back document and user updates when audit logging fails inside the transaction',
+      async () => {
+        const app = createApp();
+        const wallet = `G${crypto.randomUUID().replace(/-/g, '').toUpperCase().padEnd(55, 'E')}`;
+        const user = await userRepository.getOrCreateByWallet(wallet);
+        await db.update(users).set({ kycStatus: 'expired' }).where(eq(users.id, user.id));
+
+        const doc = await kycRepository.create({
+          userId: user.id,
+          type: 'passport',
+          fileName: 'atomic-test.pdf',
+          fileUrl: `${user.id}/atomic-test.pdf`,
+          status: 'pending',
+        });
+
+        const auditSpy = spyOn(auditService, 'logAction').mockRejectedValueOnce(
+          new Error('simulated audit write failure'),
+        );
+        const notifySpy = spyOn(
+          NotificationService.prototype,
+          'notifyVerificationApproved',
+        ).mockResolvedValue({} as never);
+
+        try {
+          const response = await app.handle(
+            new Request(`http://localhost/kyc/verify/${doc.id}`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-internal-api-key': INTERNAL_KEY,
+              },
+              body: JSON.stringify({ verified: true }),
+            }),
+          );
+          expect(response.status).toBe(500);
+
+          const [docAfter] = await db
+            .select()
+            .from(kycDocuments)
+            .where(eq(kycDocuments.id, doc.id));
+          const [userAfter] = await db.select().from(users).where(eq(users.id, user.id));
+          expect(docAfter?.status).toBe('pending');
+          expect(userAfter?.kycStatus).toBe('expired');
+          expect(notifySpy).not.toHaveBeenCalled();
+        } finally {
+          auditSpy.mockRestore();
+          notifySpy.mockRestore();
+        }
+      },
+    );
   });
 
   describe('GET /kyc/file/:documentId', () => {
@@ -409,6 +687,237 @@ describe.skipIf(skipIfNoDatabase)('KYC Routes', () => {
       }
       expect(lastStatus).toBe(429);
     });
+  });
+
+  describe('Required KYC document rules', () => {
+    const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+
+    async function createFreshUser() {
+      const wallet = `G${crypto.randomUUID().replace(/-/g, '').toUpperCase().padEnd(55, '9')}`;
+      const user = await userRepository.getOrCreateByWallet(wallet);
+      const token = jwt.sign({ id: user.id, walletAddress: wallet }, JWT_SECRET);
+      return { user, token, wallet };
+    }
+
+    async function uploadDoc(
+      app: ReturnType<typeof createApp>,
+      userId: string,
+      documentType: string,
+    ): Promise<string> {
+      const wallet = `G${crypto.randomUUID().replace(/-/g, '').toUpperCase().padEnd(55, '8')}`;
+      const token = jwt.sign({ id: userId, walletAddress: wallet }, JWT_SECRET);
+      const formData = new FormData();
+      formData.set('userId', userId);
+      formData.set('documentType', documentType);
+      formData.set(
+        'file',
+        new File([pdfBytes], `${documentType}.pdf`, { type: 'application/pdf' }),
+      );
+      const res = await app.handle(
+        new Request('http://localhost/kyc/upload', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+          body: formData,
+        }),
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { documentId: string };
+      return body.documentId;
+    }
+
+    async function verifyDoc(
+      app: ReturnType<typeof createApp>,
+      documentId: string,
+      verified: boolean,
+      notes?: string,
+    ) {
+      const res = await app.handle(
+        new Request(`http://localhost/kyc/verify/${documentId}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-internal-api-key': INTERNAL_KEY },
+          body: JSON.stringify(notes ? { verified, notes } : { verified }),
+        }),
+      );
+      expect(res.status).toBe(200);
+    }
+
+    it.skipIf(skipIfNoDatabase)(
+      'keeps user pending when only bank_statement or other is approved and reports missingSlots',
+      async () => {
+        const app = createApp();
+        const { user, token } = await createFreshUser();
+
+        const bankId = await uploadDoc(app, user.id, 'bank_statement');
+        await verifyDoc(app, bankId, true);
+
+        const otherId = await uploadDoc(app, user.id, 'other');
+        await verifyDoc(app, otherId, true);
+
+        const dbUser = await userRepository.findById(user.id);
+        expect(dbUser?.kycStatus).toBe('pending');
+        expect(dbUser?.kycExpiresAt).toBeNull();
+
+        const statusRes = await app.handle(
+          new Request(`http://localhost/kyc/status/${user.id}`, {
+            headers: { Authorization: `Bearer ${token}` },
+          }),
+        );
+        expect(statusRes.status).toBe(200);
+        const statusBody = (await statusRes.json()) as {
+          status: string;
+          missingSlots: string[];
+        };
+        expect(statusBody.status).toBe('pending');
+        expect(statusBody.missingSlots).toEqual(['identity', 'proof_of_address']);
+      },
+    );
+
+    it.skipIf(skipIfNoDatabase)(
+      'approves user with 1-year expiry when identity and proof_of_address are approved, and other never replaces proof_of_address',
+      async () => {
+        const app = createApp();
+        const { user, token } = await createFreshUser();
+
+        const passportId = await uploadDoc(app, user.id, 'passport');
+        await verifyDoc(app, passportId, true);
+
+        // Still missing proof_of_address
+        let statusRes = await app.handle(
+          new Request(`http://localhost/kyc/status/${user.id}`, {
+            headers: { Authorization: `Bearer ${token}` },
+          }),
+        );
+        let statusBody = (await statusRes.json()) as {
+          status: string;
+          missingSlots: string[];
+          documents: { id: string; type: string }[];
+        };
+        expect(statusBody.status).toBe('pending');
+        expect(statusBody.missingSlots).toEqual(['proof_of_address']);
+
+        const poaId = await uploadDoc(app, user.id, 'proof_of_address');
+        await verifyDoc(app, poaId, true);
+
+        const approvedUser = await userRepository.findById(user.id);
+        expect(approvedUser?.kycStatus).toBe('approved');
+        expect(approvedUser?.kycExpiresAt).not.toBeNull();
+        const oneYearMs = 365 * 24 * 60 * 60 * 1000;
+        const deltaMs = approvedUser!.kycExpiresAt!.getTime() - Date.now();
+        expect(deltaMs).toBeGreaterThan(oneYearMs - 2 * 86_400_000);
+        expect(deltaMs).toBeLessThan(oneYearMs + 2 * 86_400_000);
+
+        // Uploading `other` keeps user approved and does not replace proof_of_address
+        const originalExpiry = approvedUser!.kycExpiresAt!.getTime();
+        const otherId = await uploadDoc(app, user.id, 'other');
+        expect(otherId).not.toBe(poaId);
+
+        const afterOther = await userRepository.findById(user.id);
+        expect(afterOther?.kycStatus).toBe('approved');
+        expect(afterOther?.kycExpiresAt?.getTime()).toBe(originalExpiry);
+
+        const docs = await kycRepository.findByUserId(user.id);
+        expect(docs.map((d) => d.type).sort()).toEqual(['other', 'passport', 'proof_of_address']);
+
+        statusRes = await app.handle(
+          new Request(`http://localhost/kyc/status/${user.id}`, {
+            headers: { Authorization: `Bearer ${token}` },
+          }),
+        );
+        statusBody = (await statusRes.json()) as {
+          status: string;
+          missingSlots: string[];
+          documents: { id: string; type: string }[];
+        };
+        expect(statusBody.status).toBe('verified');
+        expect(statusBody.missingSlots).toEqual([]);
+
+        // Replacing passport moves user back to pending and clears kycExpiresAt
+        const replacedPassportId = await uploadDoc(app, user.id, 'passport');
+        expect(replacedPassportId).toBe(passportId);
+
+        const afterReplace = await userRepository.findById(user.id);
+        expect(afterReplace?.kycStatus).toBe('pending');
+        expect(afterReplace?.kycExpiresAt).toBeNull();
+      },
+    );
+
+    it.skipIf(skipIfNoDatabase)(
+      'does not re-approve an expired user on supporting upload or submitKYC until a required document is reviewed',
+      async () => {
+        const app = createApp();
+        const { user, token } = await createFreshUser();
+
+        const passportId = await uploadDoc(app, user.id, 'passport');
+        const poaId = await uploadDoc(app, user.id, 'proof_of_address');
+        await verifyDoc(app, passportId, true);
+        await verifyDoc(app, poaId, true);
+
+        const pastExpiry = new Date(Date.now() - 86_400_000);
+        await db
+          .update(users)
+          .set({ kycStatus: 'expired', kycExpiresAt: pastExpiry })
+          .where(eq(users.id, user.id));
+
+        // Uploading a supporting document must not re-approve
+        const otherId = await uploadDoc(app, user.id, 'other');
+        let dbUser = await userRepository.findById(user.id);
+        expect(dbUser?.kycStatus).toBe('expired');
+
+        // Approving that supporting document must not re-approve
+        await verifyDoc(app, otherId, true);
+        dbUser = await userRepository.findById(user.id);
+        expect(dbUser?.kycStatus).toBe('expired');
+
+        // Calling submitKYC must not re-approve
+        const submitRes = await app.handle(
+          new Request('http://localhost/kyc/submit', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ userId: user.id, documents: [] }),
+          }),
+        );
+        expect(submitRes.status).toBe(200);
+        dbUser = await userRepository.findById(user.id);
+        expect(dbUser?.kycStatus).toBe('expired');
+
+        // Replacing passport moves expired -> pending, and approving grants a fresh 1-year expiry
+        const renewedPassportId = await uploadDoc(app, user.id, 'passport');
+        dbUser = await userRepository.findById(user.id);
+        expect(dbUser?.kycStatus).toBe('pending');
+
+        await verifyDoc(app, renewedPassportId, true);
+        dbUser = await userRepository.findById(user.id);
+        expect(dbUser?.kycStatus).toBe('approved');
+        expect(dbUser!.kycExpiresAt!.getTime()).toBeGreaterThan(Date.now() + 300 * 86_400_000);
+      },
+    );
+
+    it.skipIf(skipIfNoDatabase)(
+      'enforces one current document per user and type at the database level',
+      async () => {
+        const { user } = await createFreshUser();
+        await kycRepository.create({
+          userId: user.id,
+          type: 'passport',
+          fileName: 'p1.pdf',
+          fileUrl: `${user.id}/p1.pdf`,
+          status: 'pending',
+        });
+
+        await expect(
+          kycRepository.create({
+            userId: user.id,
+            type: 'passport',
+            fileName: 'p2.pdf',
+            fileUrl: `${user.id}/p2.pdf`,
+            status: 'pending',
+          }),
+        ).rejects.toThrow();
+      },
+    );
   });
 });
 
@@ -448,6 +957,38 @@ describe('KYC Verify Endpoint Auth Rules (Unit Tests)', () => {
       }),
     );
     expect(response.status).toBe(401);
+  });
+
+  it('returns 400 when documentId is not a valid UUID', async () => {
+    const app = createApp();
+    const response = await app.handle(
+      new Request('http://localhost/kyc/verify/not-a-uuid', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-internal-api-key': INTERNAL_KEY },
+        body: JSON.stringify({ verified: true }),
+      }),
+    );
+    expect(response.status).toBe(400);
+  });
+
+  it('returns 400 for non-boolean verified values or rejection without notes', async () => {
+    const app = createApp();
+    for (const payload of [
+      { verified: 'false' },
+      { verified: 'true' },
+      {},
+      { verified: false },
+      { verified: false, notes: '   ' },
+    ]) {
+      const response = await app.handle(
+        new Request(`http://localhost/kyc/verify/${NON_EXISTENT_DOC_ID}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-internal-api-key': INTERNAL_KEY },
+          body: JSON.stringify(payload),
+        }),
+      );
+      expect(response.status).toBe(400);
+    }
   });
 
   it.skipIf(skipIfNoDatabase)('accepts internal API key', async () => {

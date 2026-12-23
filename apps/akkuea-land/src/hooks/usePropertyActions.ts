@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { IMPROVEMENT_LEVELS, IMPROVEMENT_UPGRADE_COST } from "@akkuea/shared";
 import { GameProperty } from "../types/game.types";
-import { getWalletKit } from "@/lib/walletKit";
+import { useGameWallet } from "@/hooks/useGameWallet";
 import {
   buildBuyFromTreasuryXdr,
   buildBuyFromPlayerXdr,
@@ -9,12 +9,9 @@ import {
   buildApproveMarketplaceXdr,
   buildListForSaleXdr,
   buildClaimIncomeXdr,
-  submitSorobanTx,
-  waitForSorobanTx,
-  NETWORK_PASSPHRASE,
   TREASURY_ADDRESS,
 } from "@/lib/soroban-tx";
-import { assertTxConfirmed, TxNotConfirmedError } from "@/lib/tx-confirmation";
+import { TxNotConfirmedError } from "@/lib/tx-confirmation";
 
 export const usePropertyActions = (
   property: GameProperty,
@@ -25,6 +22,11 @@ export const usePropertyActions = (
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  // Shared signing path: signs with the connected wallet, submits, waits for
+  // confirmation, then refreshes the LAND balance shown in the header.
+  // Throws on signing failure, submission error, on-chain failure, or when
+  // the transaction is not confirmed in time (TxNotConfirmedError).
+  const { signAndSubmitTx } = useGameWallet();
 
   const handleAction = async (
     actionName: string,
@@ -60,30 +62,6 @@ export const usePropertyActions = (
     }
   };
 
-  /**
-   * Sign a built XDR with the connected wallet and submit + wait for
-   * confirmation via the Soroban RPC.
-   *
-   * Throws on signing failure, submission error, on-chain failure, or when
-   * the transaction is not confirmed within the polling window.
-   */
-  const signAndSubmit = async (unsignedXdr: string): Promise<void> => {
-    const kit = getWalletKit();
-    if (!kit) throw new Error("Stellar Wallet Kit is not initialized.");
-
-    // Ask Freighter (or another wallet) to sign the transaction
-    const { signedTxXdr } = await kit.signTransaction(unsignedXdr, {
-      networkPassphrase: NETWORK_PASSPHRASE,
-      address: viewerAddress!,
-    });
-
-    // Submit signed XDR to the Soroban RPC
-    const txHash = await submitSorobanTx(signedTxXdr);
-
-    // Poll until confirmed or failed (throws on failure or if still pending)
-    assertTxConfirmed(await waitForSorobanTx(txHash), txHash);
-  };
-
   // ── Actions ──────────────────────────────────────────────────────────────
 
   const buyFromTreasury = async () => {
@@ -101,7 +79,7 @@ export const usePropertyActions = (
           property.id,
           TREASURY_ADDRESS,
         );
-        await signAndSubmit(xdr);
+        await signAndSubmitTx(xdr);
       },
     );
   };
@@ -133,7 +111,7 @@ export const usePropertyActions = (
       }),
       async () => {
         const xdr = await buildImprovePropertyXdr(viewerAddress!, property.id);
-        await signAndSubmit(xdr);
+        await signAndSubmitTx(xdr);
       },
     );
   };
@@ -154,20 +132,22 @@ export const usePropertyActions = (
       }),
       async () => {
         // The marketplace escrows the NFT via transfer_from, so it must be
-        // approved as spender before list() will succeed. signAndSubmit
+        // approved as spender before list() will succeed. signAndSubmitTx
         // throws unless approve confirmed, so list is never built without it.
+        // Each confirmed transaction refreshes the balance, so the header is
+        // current once the listing confirms.
         const approveXdr = await buildApproveMarketplaceXdr(
           viewerAddress!,
           property.id,
         );
-        await signAndSubmit(approveXdr);
+        await signAndSubmitTx(approveXdr);
 
         const listXdr = await buildListForSaleXdr(
           viewerAddress!,
           property.id,
           price,
         );
-        await signAndSubmit(listXdr);
+        await signAndSubmitTx(listXdr);
       },
     );
   };
@@ -188,7 +168,7 @@ export const usePropertyActions = (
       }),
       async () => {
         const xdr = await buildClaimIncomeXdr(viewerAddress!, property.id);
-        await signAndSubmit(xdr);
+        await signAndSubmitTx(xdr);
       },
     );
   };
@@ -204,7 +184,7 @@ export const usePropertyActions = (
       }),
       async () => {
         const xdr = await buildBuyFromPlayerXdr(viewerAddress!, property.id);
-        await signAndSubmit(xdr);
+        await signAndSubmitTx(xdr);
       },
     );
   };

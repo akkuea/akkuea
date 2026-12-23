@@ -1,4 +1,13 @@
-import { pgTable, uuid, varchar, timestamp, pgEnum, text, index } from 'drizzle-orm/pg-core';
+import {
+  pgTable,
+  uuid,
+  varchar,
+  timestamp,
+  pgEnum,
+  text,
+  index,
+  uniqueIndex,
+} from 'drizzle-orm/pg-core';
 import { relations } from 'drizzle-orm';
 
 export const kycStatusEnum = pgEnum('kyc_status', [
@@ -34,6 +43,7 @@ export const kycDocumentTypeEnum = pgEnum('kyc_document_type', [
   'proof_of_address',
   'bank_statement',
   'tax_document',
+  'other',
 ]);
 
 export const kycDocumentStatusEnum = pgEnum('kyc_document_status', [
@@ -59,7 +69,7 @@ export const kycDocuments = pgTable(
   },
   (t) => [
     index('kyc_documents_user_id_idx').on(t.userId),
-    index('kyc_documents_user_id_type_idx').on(t.userId, t.type),
+    uniqueIndex('kyc_documents_user_id_type_unique').on(t.userId, t.type),
   ],
 );
 

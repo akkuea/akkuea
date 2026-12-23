@@ -19,6 +19,7 @@ import {
   type PilotCycleRecord,
   type PilotEvidenceRecord,
   type PilotEvidenceStatus,
+  type PayoutSplitConfig,
 } from "@akkuea/shared";
 import {
   assertPilotDeployed,
@@ -63,6 +64,11 @@ function clients() {
       buildContractClientOptions({ ...shared, contractId: ids.whitelist }),
     ) as unknown as PilotWhitelistClientInterface,
   };
+}
+
+/** Current signer and asset configuration, simulated through the typed client. */
+export async function fetchPayoutConfig(): Promise<PayoutSplitConfig> {
+  return (await clients().payout.config()).result;
 }
 
 function toStatus(record: PilotEvidenceRecord): PilotEvidenceStatus {

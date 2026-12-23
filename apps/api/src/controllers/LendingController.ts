@@ -1,12 +1,22 @@
 import type { AuthContext } from '../middleware/auth';
 import { ApiError } from '../errors/ApiError';
-import { lendingRepository } from '../repositories/LendingRepository';
+import { lendingRepository, baseUnitsToDecimalString } from '../repositories/LendingRepository';
+import { userRepository } from '../repositories/UserRepository';
 
-import { CreatePoolDto, DepositDto, WithdrawDto, BorrowDto, RepayDto } from '../dto/lending.dto';
+import {
+  CreatePoolDto,
+  convertPoolParameters,
+  DepositDto,
+  WithdrawDto,
+  BorrowDto,
+  RepayDto,
+  LiquidateDto,
+  ContractPoolLinkDto,
+} from '../dto/lending.dto';
 import { positionService } from '../services/PositionService';
 import { NotificationService } from '../services/NotificationService';
 import { cacheService } from '../services/CacheService';
-import { RiskMonitoringController } from './RiskMonitoringController';
+import { auditService } from '../services/AuditService';
 import { stellarService } from '../services/StellarService';
 import { isLiquidatorAuthorized } from '../utils/liquidatorAuth';
 import { getDefiRwaContractId } from '../config/contracts';
@@ -68,10 +78,22 @@ export class LendingController {
   }
 
   /**
-   * Create a new lending pool (auth required)
+   * Create a lending pool. Operator only: the route is behind the internal
+   * operations guard, so authorization comes from the operations key and the
+   * operator wallet, not a user JWT. The operator wallet is recorded in the
+   * audit log.
+   *
+   * The row is inserted inactive and activated only once create_pool is
+   * confirmed on chain, so an active pool always has an on-chain counterpart.
    */
-  static async createPool(ctx: AuthContext & { body: unknown }): Promise<Response> {
-    await this.resolveAuthenticatedUser(ctx);
+  static async createPool(ctx: {
+    body: unknown;
+    headers: Record<string, string | undefined>;
+  }): Promise<Response> {
+    const operatorWallet = ctx.headers['x-operator-wallet'];
+    if (!operatorWallet || !/^G[A-Z2-7]{55}$/.test(operatorWallet)) {
+      throw new ApiError(401, 'UNAUTHORIZED', 'Verified operator identity is required');
+    }
 
     const validationResult = CreatePoolDto.safeParse(ctx.body);
     if (!validationResult.success) {
@@ -81,19 +103,136 @@ export class LendingController {
     }
 
     const data = validationResult.data;
+    const { database, chain } = convertPoolParameters(data);
+
+    const contractId = getDefiRwaContractId();
+    const adminPublicKey = process.env.STELLAR_ADMIN_PUBLIC_KEY;
+    const adminSecret = process.env.STELLAR_ADMIN_SECRET;
+    if (!contractId || !adminPublicKey || !adminSecret) {
+      throw new ApiError(503, 'LENDING_NOT_CONFIGURED', 'Lending pool creation is not configured');
+    }
 
     const pool = await lendingRepository.create({
       name: data.name,
       asset: data.asset,
       assetAddress: data.assetAddress,
-      collateralFactor: data.collateralFactor,
-      liquidationThreshold: data.liquidationThreshold,
-      liquidationPenalty: data.liquidationPenalty,
-      reserveFactor: data.reserveFactor,
+      collateralFactor: database.collateralFactor,
+      liquidationThreshold: database.liquidationThreshold,
+      liquidationPenalty: database.liquidationPenalty,
+      reserveFactor: database.reserveFactor,
+      isActive: false,
+    });
+
+    // The database pool id is the contract's pool_id, so the two can be mapped.
+    const submitted = await stellarService.createLendingPool({
+      contractId,
+      adminPublicKey,
+      adminSecret,
+      poolId: pool.id,
+      name: data.name,
+      asset: data.asset,
+      assetAddress: data.assetAddress,
+      collateralFactor: chain.collateralFactor,
+      liquidationThreshold: chain.liquidationThreshold,
+      liquidationPenalty: chain.liquidationPenalty,
+      closeFactor: chain.closeFactor,
+      reserveFactor: chain.reserveFactor,
+    });
+
+    if (submitted.status === 'failed') {
+      // create_pool never landed, so the row stays inactive.
+      throw new ApiError(502, 'CHAIN_REJECTED', 'The create_pool transaction failed on chain', {
+        poolId: pool.id,
+        txHash: submitted.txHash,
+      });
+    }
+
+    if (submitted.status === 'unknown') {
+      // The transaction may still land. Reporting a failure would release the
+      // idempotency key and let a retry submit create_pool a second time, so
+      // the row stays inactive with the submitted hash stored. The operator
+      // confirms it later with confirmPoolCreation.
+      const pending = await lendingRepository.update(pool.id, {
+        creationTxHash: submitted.txHash,
+      });
+      return this.jsonResponse(pending, 202);
+    }
+
+    const activated = await lendingRepository.update(pool.id, {
+      isActive: true,
+      creationTxHash: submitted.txHash,
+    });
+
+    await auditService.logAction({
+      actor: operatorWallet,
+      action: 'lending.pool_create',
+      entityType: 'lending_pool',
+      entityId: pool.id,
+      afterValue: { ...activated, txHash: submitted.txHash },
     });
 
     await cacheService.invalidate(`${POOLS_CACHE_PREFIX}*`);
-    return this.jsonResponse(pool, 201);
+    return this.jsonResponse(activated, 201);
+  }
+
+  /**
+   * Confirms an on-chain create_pool that was still pending when it was
+   * submitted. Reads the hash stored on the inactive row and activates it once
+   * Soroban RPC reports success, so a create_pool that landed after the submit
+   * poll window is not left inactive forever. Operator only, same guard as
+   * createPool.
+   */
+  static async confirmPoolCreation(ctx: {
+    params: { id: string };
+    headers: Record<string, string | undefined>;
+  }): Promise<Response> {
+    const operatorWallet = ctx.headers['x-operator-wallet'];
+    if (!operatorWallet || !/^G[A-Z2-7]{55}$/.test(operatorWallet)) {
+      throw new ApiError(401, 'UNAUTHORIZED', 'Verified operator identity is required');
+    }
+
+    const { id } = ctx.params;
+    const pool = await lendingRepository.findById(id);
+    if (!pool) {
+      throw new ApiError(404, 'NOT_FOUND', `Pool with id ${id} not found`);
+    }
+    if (pool.isActive) {
+      return this.jsonResponse(pool);
+    }
+
+    const txHash = pool.creationTxHash;
+    if (!txHash) {
+      throw new ApiError(
+        409,
+        'NO_PENDING_TX',
+        `Pool ${id} has no submitted create_pool transaction to confirm`,
+      );
+    }
+
+    const outcome = await stellarService.getSorobanTransactionOutcome(txHash);
+    if (outcome === 'failed') {
+      throw new ApiError(502, 'CHAIN_REJECTED', 'The create_pool transaction failed on chain', {
+        poolId: pool.id,
+        txHash,
+      });
+    }
+    if (outcome !== 'success') {
+      // Not included yet; the caller can confirm again.
+      return this.jsonResponse(pool, 202);
+    }
+
+    const activated = await lendingRepository.update(pool.id, { isActive: true });
+
+    await auditService.logAction({
+      actor: operatorWallet,
+      action: 'lending.pool_create',
+      entityType: 'lending_pool',
+      entityId: pool.id,
+      afterValue: { ...activated, txHash },
+    });
+
+    await cacheService.invalidate(`${POOLS_CACHE_PREFIX}*`);
+    return this.jsonResponse(activated);
   }
 
   /**
@@ -154,10 +293,6 @@ export class LendingController {
       throw new ApiError(404, 'NOT_FOUND', `Active pool with id ${poolId} not found`);
     }
 
-    if (parseFloat(pool.availableLiquidity) < parseFloat(amount)) {
-      throw new ApiError(400, 'INSUFFICIENT_LIQUIDITY', 'Insufficient liquidity in pool');
-    }
-
     const position = await lendingRepository.withdraw(poolId, user.id, amount);
     if (!position) {
       throw new ApiError(404, 'NOT_FOUND', 'No deposit position found for this user in this pool');
@@ -191,6 +326,14 @@ export class LendingController {
     const pool = await lendingRepository.findActivePool(poolId);
     if (!pool) {
       throw new ApiError(404, 'NOT_FOUND', `Active pool with id ${poolId} not found`);
+    }
+
+    if (collateralAsset === pool.assetAddress) {
+      throw new ApiError(
+        400,
+        'VALIDATION_ERROR',
+        "Collateral asset cannot be the pool's own asset",
+      );
     }
 
     if (parseFloat(pool.availableLiquidity) < parseFloat(borrowAmount)) {
@@ -253,10 +396,104 @@ export class LendingController {
   }
 
   /**
-   * Execute liquidation of an underwater borrow position (liquidator role required)
+   * Link a legacy database pool to its on-chain pool id (internal operations only).
+   * The on-chain pool must exist and hold the same asset address as the database pool.
+   */
+  static async linkContractPool(ctx: {
+    params: { id: string };
+    body: unknown;
+    headers: Record<string, string | undefined>;
+  }): Promise<Response> {
+    const { id: poolId } = ctx.params;
+
+    const validationResult = ContractPoolLinkDto.safeParse(ctx.body);
+    if (!validationResult.success) {
+      throw new ApiError(400, 'VALIDATION_ERROR', 'Invalid contractPoolId', {
+        errors: validationResult.error.format(),
+      });
+    }
+    const { contractPoolId } = validationResult.data;
+
+    const pool = await lendingRepository.findById(poolId);
+    if (!pool) {
+      throw new ApiError(404, 'NOT_FOUND', `Pool with id ${poolId} not found`);
+    }
+
+    if (pool.contractPoolId === contractPoolId) {
+      return this.jsonResponse(pool);
+    }
+
+    if (pool.contractPoolId) {
+      throw new ApiError(
+        409,
+        'CONTRACT_POOL_CONFLICT',
+        `Pool ${poolId} is already linked to contract pool ${pool.contractPoolId}`,
+      );
+    }
+
+    const existingLink = await lendingRepository.findByContractPoolId(contractPoolId);
+    if (existingLink && existingLink.id !== poolId) {
+      throw new ApiError(
+        409,
+        'CONTRACT_POOL_CONFLICT',
+        `Contract pool ${contractPoolId} is already linked to pool ${existingLink.id}`,
+      );
+    }
+
+    const contractId = getDefiRwaContractId();
+    if (!contractId) {
+      throw new ApiError(500, 'CONTRACT_NOT_CONFIGURED', 'defi-rwa contract is not configured');
+    }
+
+    let onChainPool: { assetAddress: string } | null = null;
+    try {
+      onChainPool = await stellarService.simulateGetPool(contractId, contractPoolId);
+    } catch (err) {
+      throw new ApiError(
+        400,
+        'INVALID_CONTRACT_POOL',
+        `Unable to read on-chain pool ${contractPoolId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    if (!onChainPool) {
+      throw new ApiError(
+        400,
+        'INVALID_CONTRACT_POOL',
+        `On-chain pool ${contractPoolId} does not exist`,
+      );
+    }
+
+    if (onChainPool.assetAddress !== pool.assetAddress) {
+      throw new ApiError(
+        400,
+        'ASSET_MISMATCH',
+        `On-chain pool ${contractPoolId} asset address does not match pool ${poolId}`,
+      );
+    }
+
+    const linkResult = await lendingRepository.linkContractPool(poolId, contractPoolId);
+    if (linkResult.status === 'conflict') {
+      const message =
+        linkResult.reason === 'already_linked'
+          ? `Pool ${poolId} is already linked to another contract pool`
+          : `Contract pool ${contractPoolId} is already linked to another pool`;
+      throw new ApiError(409, 'CONTRACT_POOL_CONFLICT', message);
+    }
+
+    if (linkResult.status === 'updated') {
+      await cacheService.invalidate(`${POOLS_CACHE_PREFIX}*`);
+    }
+    return this.jsonResponse(linkResult.pool);
+  }
+
+  /**
+   * Reconcile a confirmed on-chain liquidation with database state (liquidator role required).
+   * The API never builds, signs or submits liquidation transactions.
    */
   static async liquidate(ctx: {
     params: { id: string; borrowerId: string };
+    body: unknown;
     headers: Record<string, string | undefined>;
   }): Promise<Response> {
     if (!isLiquidatorAuthorized(ctx.headers)) {
@@ -266,60 +503,101 @@ export class LendingController {
     const { id: poolId, borrowerId } = ctx.params;
     const positionId = `${poolId}-${borrowerId}`;
 
-    const readiness = await RiskMonitoringController.getLiquidationReadiness(positionId);
-    if (!readiness.isLiquidatable) {
+    const validationResult = LiquidateDto.safeParse(ctx.body);
+    if (!validationResult.success) {
+      throw new ApiError(400, 'VALIDATION_ERROR', 'txHash must be a 64-character hex string', {
+        errors: validationResult.error.format(),
+      });
+    }
+    const { txHash } = validationResult.data;
+
+    const pool = await lendingRepository.findById(poolId);
+    if (!pool) {
+      throw new ApiError(404, 'NOT_FOUND', `Pool with id ${poolId} not found`);
+    }
+
+    const borrower = await userRepository.findById(borrowerId);
+    if (!borrower || !borrower.walletAddress) {
+      throw new ApiError(404, 'NOT_FOUND', `Borrower ${borrowerId} not found`);
+    }
+
+    const contractId = getDefiRwaContractId();
+    if (!contractId) {
+      throw new ApiError(500, 'CONTRACT_NOT_CONFIGURED', 'defi-rwa contract is not configured');
+    }
+
+    const onChainPoolId = pool.contractPoolId ?? pool.id;
+
+    let verified;
+    try {
+      verified = await stellarService.verifyLiquidationTransaction(
+        txHash,
+        contractId,
+        onChainPoolId,
+        borrower.walletAddress,
+      );
+    } catch (err) {
       throw new ApiError(
         400,
-        'NOT_LIQUIDATABLE',
-        'Position health factor is above the liquidation threshold',
+        'INVALID_LIQUIDATION_TRANSACTION',
+        err instanceof Error ? err.message : 'Unable to verify liquidation transaction',
       );
     }
 
-    // Best-effort on-chain liquidation - proceeds even if contract call fails
-    let txHash: string | null = null;
-    const contractId = getDefiRwaContractId();
-    const adminPublicKey = process.env.STELLAR_ADMIN_PUBLIC_KEY;
-    const adminSecret = process.env.STELLAR_ADMIN_SECRET;
-    if (contractId && adminPublicKey && adminSecret) {
-      try {
-        txHash = await stellarService.callAndSubmitContract(
-          contractId,
-          'liquidate',
-          [poolId, borrowerId],
-          adminSecret,
-          adminPublicKey,
-        );
-      } catch (err) {
-        console.error('On-chain liquidation failed:', err);
-      }
-    }
+    const decimals = 7;
+    const badDebt = verified.badDebt
+      ? {
+          amount: baseUnitsToDecimalString(verified.badDebt.amount, decimals),
+          coveredByReserves: baseUnitsToDecimalString(verified.badDebt.coveredByReserves, decimals),
+          socialized: baseUnitsToDecimalString(verified.badDebt.socialized, decimals),
+        }
+      : undefined;
 
-    const position = await lendingRepository.liquidate(poolId, borrowerId);
-    if (!position) {
-      throw ApiError.notFound(
+    const result = await lendingRepository.reconcileLiquidation({
+      txHash,
+      poolId,
+      borrowerId,
+      returnedPosition: {
+        principal: verified.returnedPosition.principal,
+        collateralAmount: verified.returnedPosition.collateralAmount,
+      },
+      debtRepaid: verified.liquidation.debtRepaid,
+      collateralSeized: verified.liquidation.collateralSeized,
+      badDebt,
+      decimals,
+    });
+
+    if (result.unmatched) {
+      throw new ApiError(
+        409,
+        'POSITION_NOT_FOUND',
         `Borrow position for borrower ${borrowerId} in pool ${poolId} not found`,
       );
     }
 
-    await cacheService.invalidate(`${POOLS_CACHE_PREFIX}*`);
+    if (result.applied) {
+      await cacheService.invalidate(`${POOLS_CACHE_PREFIX}*`);
 
-    const notificationService = new NotificationService();
-    await notificationService.notifyLiquidationExecuted(
-      borrowerId,
-      positionId,
-      readiness.debtToCover,
-      readiness.collateralToSeize,
-      'IN_APP',
-    );
+      const notificationService = new NotificationService();
+      await notificationService.notifyLiquidationExecuted(
+        borrowerId,
+        positionId,
+        Number(result.debtRepaid),
+        Number(result.collateralSeized),
+        'IN_APP',
+      );
+    }
 
     return this.jsonResponse({
       positionId,
       poolId,
       borrowerId,
-      debtCovered: readiness.debtToCover,
-      collateralSeized: readiness.collateralToSeize,
-      estimatedProceeds: readiness.estimatedProceeds,
       txHash,
+      debtRepaid: result.debtRepaid,
+      collateralSeized: result.collateralSeized,
+      closed: result.closed,
+      ...(result.badDebt ? { badDebt: result.badDebt } : {}),
+      ...(result.reconciled ? { reconciled: true } : {}),
     });
   }
 

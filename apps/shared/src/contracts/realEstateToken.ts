@@ -46,6 +46,15 @@ export interface PurchaseSharesArgs {
   paymentToken: string;
 }
 
+export interface ListPropertyArgs {
+  admin: string;
+  propertyId: bigint;
+  owner: string;
+  pricePerShare: bigint;
+  sharesForSale: bigint;
+  paymentToken: string;
+}
+
 function toU64(value: bigint): bigint {
   return value;
 }
@@ -156,6 +165,23 @@ export class RealEstateTokenContractClient {
         to: args.to,
         property_id: toU64(args.propertyId),
         amount: toU64(args.amount),
+      },
+      options,
+    );
+  }
+
+  listProperty(
+    args: ListPropertyArgs,
+    options?: MethodOptions,
+  ): Promise<AssembledTransaction<null>> {
+    return this.client.list_property(
+      {
+        admin: args.admin,
+        property_id: toU64(args.propertyId),
+        owner: args.owner,
+        price_per_share: args.pricePerShare,
+        shares_for_sale: toU64(args.sharesForSale),
+        payment_token: args.paymentToken,
       },
       options,
     );

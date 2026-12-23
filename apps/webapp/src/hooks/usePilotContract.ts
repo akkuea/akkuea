@@ -13,10 +13,12 @@ import {
   fetchPilotSettlement,
   fetchPilotState,
   fetchPayoutPaused,
+  fetchPayoutConfig,
   type PilotEvidenceDetail,
   type PilotHoldings,
   type PilotSettlementSnapshot,
 } from "@/services/pilot/reads";
+import { pilotAllyAddress } from "@/services/pilot/config";
 
 /**
  * Data layer for the pilot dashboard.
@@ -227,6 +229,25 @@ export function usePayoutPaused() {
   const state = usePolledRead(read);
   return {
     isPaused: state.data ?? false,
+    isLoading: state.isLoading,
+    error: state.error,
+    refetch: state.refetch,
+  };
+}
+
+/** Poll the current ally, using deployment configuration only if RPC fails. */
+export function usePilotAllyAddress(enabled = true) {
+  const read = useCallback(async () => {
+    try {
+      return (await fetchPayoutConfig()).ally;
+    } catch {
+      return pilotAllyAddress();
+    }
+  }, []);
+  const state = usePolledRead(read, { enabled });
+  return {
+    // A stale signer must not be used after both the read and fallback fail.
+    allyAddress: state.error ? null : state.data,
     isLoading: state.isLoading,
     error: state.error,
     refetch: state.refetch,

@@ -11,6 +11,17 @@ const DEFAULT_TIMEOUT = 30000; // 30 seconds
 const DEFAULT_RETRIES = 3;
 const DEFAULT_RETRY_DELAY = 1000; // 1 second
 
+// Matches MAX_IDEMPOTENCY_KEY_LENGTH in apps/api/src/middleware/idempotency.ts.
+const MAX_IDEMPOTENCY_KEY_LENGTH = 198;
+
+function generateIdempotencyKey(): string {
+  const key =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return key.slice(0, MAX_IDEMPOTENCY_KEY_LENGTH);
+}
+
 /**
  * Base API client configuration
  */
@@ -18,6 +29,7 @@ interface ApiClientConfig {
   baseUrl: string;
   defaultHeaders?: Record<string, string>;
   getAuthToken?: () => string | null;
+  beforeRequest?: (path: string, config: RequestConfig) => Promise<void>;
   onUnauthorized?: () => void;
 }
 
@@ -25,17 +37,31 @@ interface ApiClientConfig {
  * Create a configured API client instance
  */
 export function createApiClient(config: ApiClientConfig) {
-  const { baseUrl, defaultHeaders = {}, getAuthToken, onUnauthorized } = config;
+  const {
+    baseUrl,
+    defaultHeaders = {},
+    getAuthToken,
+    beforeRequest,
+    onUnauthorized,
+  } = config;
 
   /**
    * Build request headers
    */
-  function buildHeaders(customHeaders?: Record<string, string>): Headers {
+  function buildHeaders(
+    customHeaders?: Record<string, string>,
+    isFormData = false,
+  ): Headers {
     const headers = new Headers({
-      "Content-Type": "application/json",
+      ...(isFormData ? {} : { "Content-Type": "application/json" }),
       ...defaultHeaders,
       ...customHeaders,
     });
+
+    if (isFormData) {
+      // Let the runtime set multipart/form-data with the correct boundary.
+      headers.delete("Content-Type");
+    }
 
     const token = getAuthToken?.();
     if (token) {
@@ -107,7 +133,7 @@ export function createApiClient(config: ApiClientConfig) {
         const body = await response.json();
         return new ApiRequestError(
           response.status,
-          body.code || "UNKNOWN_ERROR",
+          body.code || body.error || "UNKNOWN_ERROR",
           body.message || response.statusText,
           body.details,
         );
@@ -140,13 +166,31 @@ export function createApiClient(config: ApiClientConfig) {
       retryDelay = DEFAULT_RETRY_DELAY,
     } = config;
 
+    if (beforeRequest) {
+      await beforeRequest(path, config);
+    }
+
+    const isFormData =
+      typeof FormData !== "undefined" && body instanceof FormData;
     const url = `${baseUrl}${path}`;
-    const headers = buildHeaders(customHeaders);
+    const headers = buildHeaders(customHeaders, isFormData);
+
+    const isIdempotentMethod = method === "GET" || method === "HEAD";
+
+    // One Idempotency-Key per logical non-idempotent call. A caller-supplied
+    // key takes precedence, and all retry attempts reuse the same header.
+    if (!isIdempotentMethod && !headers.has("Idempotency-Key")) {
+      headers.set("Idempotency-Key", generateIdempotencyKey());
+    }
+    const hasIdempotencyKey = headers.has("Idempotency-Key");
+    // A non-idempotent request is only safe to retry after a timeout or
+    // network error when it carries an idempotency key.
+    const canRetryTransportError = isIdempotentMethod || hasIdempotencyKey;
 
     const options: RequestInit = {
       method,
       headers,
-      body: body ? JSON.stringify(body) : undefined,
+      body: body ? (isFormData ? body : JSON.stringify(body)) : undefined,
     };
 
     let lastError: Error | null = null;
@@ -166,8 +210,20 @@ export function createApiClient(config: ApiClientConfig) {
         if (!response.ok) {
           const error = await parseErrorResponse(response);
 
-          // Retry on server errors
-          if (isRetryable(response.status) && attempt < retries) {
+          // A retry that reaches the API while the first attempt is still
+          // running gets 409 IDEMPOTENCY_CONFLICT. Retry it so the caller
+          // receives the replayed result. Never retry a conflict on the
+          // first attempt.
+          const isConflictOnRetry =
+            response.status === 409 &&
+            error.code === "IDEMPOTENCY_CONFLICT" &&
+            attempt > 0;
+
+          // Retry on server errors or a conflict on a retried attempt
+          if (
+            (isRetryable(response.status) || isConflictOnRetry) &&
+            attempt < retries
+          ) {
             lastError = error;
             attempt++;
             await sleep(retryDelay * attempt);
@@ -215,7 +271,7 @@ export function createApiClient(config: ApiClientConfig) {
         }
 
         if (error instanceof TimeoutError) {
-          if (attempt < retries) {
+          if (canRetryTransportError && attempt < retries) {
             lastError = error;
             attempt++;
             await sleep(retryDelay * attempt);
@@ -225,7 +281,7 @@ export function createApiClient(config: ApiClientConfig) {
         }
 
         // Network error
-        if (attempt < retries) {
+        if (canRetryTransportError && attempt < retries) {
           lastError = error instanceof Error ? error : new Error(String(error));
           attempt++;
           await sleep(retryDelay * attempt);
@@ -301,6 +357,21 @@ const getApiBaseUrl = (): string => {
   return API_BASE_URL;
 };
 
+type AuthClientBridge = {
+  promptReauthIfNeeded: () => Promise<boolean>;
+  markReauthNeeded: (needed: boolean) => void;
+};
+
+let authBridge: AuthClientBridge | null = null;
+
+/**
+ * Connects the default `apiClient` to the auth session manager without creating
+ * a circular import at module evaluation time.
+ */
+export function setApiClientAuthBridge(bridge: AuthClientBridge | null): void {
+  authBridge = bridge;
+}
+
 /**
  * Default API client instance
  */
@@ -312,9 +383,19 @@ export const apiClient = createApiClient({
     }
     return null;
   },
+  beforeRequest: async (path: string, config: RequestConfig) => {
+    if (!config.requiresAuth || path.startsWith("/auth/")) return;
+    if (!authBridge) return;
+    const authenticated = await authBridge.promptReauthIfNeeded();
+    if (!authenticated) {
+      throw new AuthenticationError("Sign-in is required to continue.");
+    }
+  },
   onUnauthorized: () => {
     if (typeof window !== "undefined") {
       localStorage.removeItem("auth_token");
+      localStorage.removeItem("auth_token_address");
+      authBridge?.markReauthNeeded(true);
       window.dispatchEvent(new CustomEvent("auth:unauthorized"));
     }
   },

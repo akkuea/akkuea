@@ -34,6 +34,10 @@ interface MockStaticKit {
     authEntry: string,
     opts: { networkPassphrase?: string; address?: string },
   ) => Promise<{ signedAuthEntry: string; signerAddress?: string }>;
+  signMessage: (
+    message: string,
+    opts: { networkPassphrase?: string; address?: string },
+  ) => Promise<{ signedMessage: string; signerAddress?: string }>;
 }
 
 function makeMockKit(overrides: Partial<MockStaticKit> = {}): MockStaticKit {
@@ -42,6 +46,7 @@ function makeMockKit(overrides: Partial<MockStaticKit> = {}): MockStaticKit {
     authModal: async () => ({ address: "GADDRESS" }),
     signTransaction: async () => ({ signedTxXdr: "signed-tx-xdr" }),
     signAuthEntry: async () => ({ signedAuthEntry: "signed-auth-entry-xdr" }),
+    signMessage: async () => ({ signedMessage: "signed-message-base64" }),
     ...overrides,
   };
 }
@@ -56,6 +61,11 @@ mock.module("@creit.tech/stellar-wallets-kit", () => ({
       mockKit.signTransaction(xdr, opts as { networkPassphrase?: string }),
     signAuthEntry: (authEntry: string, opts: unknown) =>
       mockKit.signAuthEntry(authEntry, opts as { networkPassphrase?: string }),
+    signMessage: (message: string, opts: unknown) =>
+      mockKit.signMessage(
+        message,
+        opts as { networkPassphrase?: string; address?: string },
+      ),
   },
   Networks: { TESTNET: "Test SDF Network ; September 2015" },
 }));
@@ -173,6 +183,62 @@ describe("StellarWalletsKitProvider", () => {
         TEST_NETWORK_PASSPHRASE,
       ),
     ).rejects.toThrow('does not support the "signAuthEntry" function');
+  });
+
+  it("signMessage() throws before connect() has run", async () => {
+    await expect(
+      provider.signMessage(
+        "Akkuea sign-in: nonce-123",
+        "GADDRESS",
+        TEST_NETWORK_PASSPHRASE,
+      ),
+    ).rejects.toThrow("Stellar wallet is not connected. Call connect() first.");
+  });
+
+  it("signMessage() returns the signed message after connecting", async () => {
+    await provider.connect();
+    const result = await provider.signMessage(
+      "Akkuea sign-in: nonce-123",
+      "GADDRESS",
+      TEST_NETWORK_PASSPHRASE,
+    );
+    expect(result).toBe("signed-message-base64");
+  });
+
+  it("signMessage() passes the message, address, and network through to the kit", async () => {
+    let receivedMessage = "";
+    let receivedOpts: { networkPassphrase?: string; address?: string } = {};
+    mockKit.signMessage = async (message, opts) => {
+      receivedMessage = message;
+      receivedOpts = opts;
+      return { signedMessage: "sig-xyz" };
+    };
+
+    await provider.connect();
+    await provider.signMessage(
+      "Akkuea sign-in: nonce-456",
+      "GUSER",
+      TEST_NETWORK_PASSPHRASE,
+    );
+
+    expect(receivedMessage).toBe("Akkuea sign-in: nonce-456");
+    expect(receivedOpts.address).toBe("GUSER");
+    expect(receivedOpts.networkPassphrase).toBe(TEST_NETWORK_PASSPHRASE);
+  });
+
+  it("signMessage() propagates a wallet's unsupported-operation rejection", async () => {
+    mockKit.signMessage = async () => {
+      throw new Error('Albedo does not support the "signMessage" function');
+    };
+
+    await provider.connect();
+    await expect(
+      provider.signMessage(
+        "Akkuea sign-in: nonce-789",
+        "GADDRESS",
+        TEST_NETWORK_PASSPHRASE,
+      ),
+    ).rejects.toThrow('does not support the "signMessage" function');
   });
 
   it("disconnect() reports not connected", async () => {

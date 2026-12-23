@@ -122,6 +122,7 @@ ROOT_DEPS='^(package\.json|bun\.lock)$'
 SHARED_PATHS="^apps/shared/|$ROOT_DEPS|^\.github/workflows/shared-ci\.yml$"
 API_PATHS="^apps/api/|$ROOT_DEPS|^\.github/workflows/api-ci\.yml$"
 WEBAPP_PATHS="^apps/webapp/|$ROOT_DEPS|^\.github/workflows/webapp-ci\.yml$"
+LAND_PATHS="^apps/akkuea-land/|$ROOT_DEPS|^apps/shared/|^\.github/workflows/land-ci\.yml$"
 MONOREPO_PATHS="^(apps|docs|scripts|\.github)/|$ROOT_DEPS"
 CONTRACTS_PATHS='^apps/contracts/|^\.github/workflows/contracts-ci\.yml$'
 
@@ -283,6 +284,18 @@ if touched "$WEBAPP_PATHS" && need bun "https://bun.sh" "webapp"; then
 fi
 
 # ---------------------------------------------------------------------------
+# Land - Land CI (land-ci.yml)
+
+if touched "$LAND_PATHS" && need bun "https://bun.sh" "land"; then
+  build_shared
+  run apps/akkuea-land "land: type check" bun run type-check
+  run apps/akkuea-land "land: lint" bun run lint
+  run apps/akkuea-land "land: format check" bunx prettier --check "src/**/*.{ts,tsx}"
+  run apps/akkuea-land "land: tests" bun test
+  run apps/akkuea-land "land: production build" bun run build
+fi
+
+# ---------------------------------------------------------------------------
 # Smart Contracts CI/CD (contracts-ci.yml)
 
 if touched "$CONTRACTS_PATHS" && need cargo "https://rustup.rs" "contracts"; then
@@ -301,6 +314,12 @@ if touched "$CONTRACTS_PATHS" && need cargo "https://rustup.rs" "contracts"; the
     exit $status'
   run apps/contracts "contracts: tests" cargo test --lib
   run apps/contracts "contracts: invocation budget" cargo test --package rwa-defi-contract budget_check -- --nocapture
+  if need stellar "https://github.com/stellar/stellar-cli/releases/tag/v30.1.0" "contracts: defi-rwa bindings drift"; then
+    if need bun "https://bun.sh" "contracts: defi-rwa bindings drift"; then
+      install_deps
+      run apps/shared "contracts: defi-rwa bindings drift" bun scripts/generate-defi-bindings.ts --check
+    fi
+  fi
   if cargo deny --version >/dev/null 2>&1; then
     run apps/contracts "contracts: cargo deny" cargo deny check
   else

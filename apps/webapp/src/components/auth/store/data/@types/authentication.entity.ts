@@ -1,5 +1,8 @@
 export type BalanceStatus = "ok" | "not_found" | "error" | null;
 
+export type ApiAuthStatus =
+  "idle" | "signing_in" | "authenticated" | "sign_in_required" | "unsupported";
+
 export interface WalletState {
   address: string | null;
   balance: string | null;
@@ -13,6 +16,7 @@ export interface WalletState {
   pendingAction: (() => Promise<unknown>) | null;
   selectedWalletId: string | null;
   network: "testnet" | "mainnet";
+  apiAuthStatus: ApiAuthStatus;
 }
 
 export interface WalletActions {
@@ -24,6 +28,7 @@ export interface WalletActions {
   setIsConnecting: (isConnecting: boolean) => void;
   setSelectedWalletId: (walletId: string | null) => void;
   setNetwork: (network: "testnet" | "mainnet") => void;
+  setApiAuthStatus: (status: ApiAuthStatus) => void;
   setPendingAction: (action: (() => Promise<unknown>) | null) => void;
   /**
    * Marks the wallet as disconnected. When `action` is provided it is queued

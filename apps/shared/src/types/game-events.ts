@@ -1,4 +1,4 @@
-/** Typed Soroban game events emitted by the four Akkuea Land contracts. */
+/** Typed Soroban game events emitted by the Akkuea Land contracts. */
 
 export interface BaseGameEvent {
   /** Ledger sequence number the event was emitted in. */
@@ -7,7 +7,11 @@ export interface BaseGameEvent {
   timestamp: string;
   /** Contract address that emitted the event. */
   contractId: string;
-  /** Unique event id: `${ledger}-${txHash}-${eventIndex}` */
+  /**
+   * Unique event id: the Soroban RPC event id (for example
+   * `0000004294967296-0000000001`). It names the same on-chain event in every
+   * poll, whatever its position in the page.
+   */
   id: string;
 }
 
@@ -15,6 +19,7 @@ export interface PropertyBoughtEvent extends BaseGameEvent {
   type: "PropertyBought";
   tileId: string;
   buyer: string;
+  seller: string;
   price: string; // stroops as string to avoid BigInt serialisation issues
 }
 
@@ -23,6 +28,12 @@ export interface PropertyListedEvent extends BaseGameEvent {
   tileId: string;
   seller: string;
   askPrice: string;
+}
+
+export interface PropertyListingCancelledEvent extends BaseGameEvent {
+  type: "PropertyListingCancelled";
+  tileId: string;
+  seller: string;
 }
 
 export interface PropertyTransferredEvent extends BaseGameEvent {
@@ -42,6 +53,7 @@ export interface RentCollectedEvent extends BaseGameEvent {
 export type GameEvent =
   | PropertyBoughtEvent
   | PropertyListedEvent
+  | PropertyListingCancelledEvent
   | PropertyTransferredEvent
   | RentCollectedEvent;
 

@@ -2,6 +2,7 @@ use soroban_sdk::{contracttype, Address, Env, String, Vec};
 
 use super::interest::InterestStorage;
 use super::keys::{lending_bump, LendingKey};
+use super::valuation::{Rounding, Valuation};
 use crate::access::ContractError;
 
 /// Deposit position for a user in a pool
@@ -144,12 +145,15 @@ impl PositionStorage {
     }
 
     /// Calculate the current depositor claim, rounding down in the pool's favor.
+    ///
+    /// The supply index can also fall when a liquidation socializes bad debt,
+    /// in which case the claim shrinks in proportion.
     pub fn calculate_deposit_balance(
         env: &Env,
         position: &DepositPosition,
     ) -> Result<i128, ContractError> {
         let current_index = InterestStorage::get_supply_index(env, &position.pool_id);
-        if position.index_at_deposit == 0 || current_index <= position.index_at_deposit {
+        if position.index_at_deposit == 0 || current_index == position.index_at_deposit {
             return Ok(position.amount);
         }
 
@@ -217,7 +221,9 @@ impl PositionStorage {
     /// Apply a repayment to a borrow position.
     ///
     /// Returns `(updated_position, repaid_amount, remaining_debt, collateral_released)`.
-    /// When the repayment fully closes the debt, `updated_position` is `None`.
+    /// When the repayment fully closes the debt, `updated_position` is `None` and
+    /// `collateral_released` is all of the position's collateral. A partial
+    /// repayment releases none (`collateral_released == 0`).
     pub fn apply_repayment(
         env: &Env,
         position: &BorrowPosition,
@@ -241,14 +247,14 @@ impl PositionStorage {
             .checked_sub(repaid_amount)
             .ok_or(ContractError::BalanceOverflow)?;
 
+        // A partial repayment keeps the whole collateral in the position, so the
+        // debt falls while the collateral stays and the health factor improves.
+        // Releasing collateral pro rata would shrink both together and leave the
+        // health factor where it was. Only a full repayment returns it, all of it.
         let collateral_released = if remaining_debt == 0 {
             position.collateral_amount
         } else {
-            position
-                .collateral_amount
-                .checked_mul(repaid_amount)
-                .and_then(|value| value.checked_div(current_debt))
-                .ok_or(ContractError::BalanceOverflow)?
+            0
         };
 
         if remaining_debt == 0 {
@@ -357,9 +363,11 @@ impl PositionStorage {
 
         // health = (collateral * liquidation_threshold / PRECISION) / debt * PRECISION
         // Result is in PRECISION units: e.g., 1.5 * PRECISION
-        collateral_value
-            .checked_mul(liquidation_threshold)
-            .and_then(|value| value.checked_div(debt_value))
-            .ok_or(ContractError::BalanceOverflow)
+        Valuation::mul_div(
+            collateral_value,
+            liquidation_threshold,
+            debt_value,
+            Rounding::Down,
+        )
     }
 }

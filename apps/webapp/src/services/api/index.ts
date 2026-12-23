@@ -1,8 +1,11 @@
 export * from "./types";
 export * from "./client";
+export * from "./auth";
 export { propertyApi } from "./properties";
 export { lendingApi } from "./lending";
 export { userApi } from "./users";
+export { kycApi } from "./kyc";
+export type { KycDocumentType, UploadKycDocumentResponse } from "./kyc";
 export { transactionsApi } from "./transactions";
 export { adminOperationsApi } from "./adminOperations";
 export { treasuryApi } from "./treasury";

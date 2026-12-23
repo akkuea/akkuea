@@ -3,6 +3,7 @@ import type {
   GameEvent,
   PropertyBoughtEvent,
   PropertyListedEvent,
+  PropertyListingCancelledEvent,
   PropertyTransferredEvent,
   RentCollectedEvent,
 } from "@akkuea/shared";
@@ -17,11 +18,15 @@ const CONTRACT_IDS: string[] = (process.env.GAME_CONTRACT_IDS ?? "")
 
 const PAGE_LIMIT = 100;
 
-/** Parse a raw Soroban event into a typed GameEvent, or null if unrecognised. */
-function parseEvent(
-  raw: SorobanRpc.Api.EventResponse,
-  index: number,
-): GameEvent | null {
+/**
+ * Parse a raw Soroban event into a typed GameEvent, or null if unrecognised.
+ *
+ * The event id is the RPC's own unique event id, so it names the same event in
+ * every batch. An id built from the event's position in the current page would
+ * give one on-chain event different ids in different pages, which defeats
+ * deduplication and history cursors.
+ */
+function parseEvent(raw: SorobanRpc.Api.EventResponse): GameEvent | null {
   if (raw.type !== "contract") return null;
 
   const topics = raw.topic;
@@ -35,13 +40,13 @@ function parseEvent(
     ledger: raw.ledger,
     timestamp: raw.ledgerClosedAt,
     contractId: raw.contractId?.toString() ?? "",
-    id: `${raw.ledger}-${raw.txHash}-${index}`,
+    id: raw.id,
   };
 
   // scValToNative decodes the full 128-bit integer and the G/C strkey form of
   // an address; reading the raw XDR parts loses the high bits and yields
   // base64 XDR for addresses.
-  const str = (v: xdr.ScVal | null): string => {
+  const str = (v: xdr.ScVal | null | undefined): string => {
     if (!v) return "";
     const native: unknown = scValToNative(v);
     if (
@@ -54,42 +59,94 @@ function parseEvent(
     return "";
   };
 
+  // Read a map-valued event data payload into a native object.
+  const dataObj = (): Record<string, unknown> | null => {
+    try {
+      const native: unknown = scValToNative(raw.value);
+      if (native && typeof native === "object" && !Array.isArray(native)) {
+        return native as Record<string, unknown>;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  };
+
   switch (eventType) {
-    case "PropertyBought":
+    case "PropertyBought": {
+      // topics: [PropertyBought, tileId, buyer, seller], data: price (i128)
       return {
         ...base,
         type: "PropertyBought",
         tileId: str(topics[1]),
         buyer: str(topics[2]),
-        price: str(topics[3]),
+        seller: str(topics[3]),
+        price: str(raw.value),
       } satisfies PropertyBoughtEvent;
+    }
 
-    case "PropertyListed":
+    case "PropertyListed": {
+      // topics: [PropertyListed, tileId, seller], data: price (i128)
       return {
         ...base,
         type: "PropertyListed",
         tileId: str(topics[1]),
         seller: str(topics[2]),
-        askPrice: str(topics[3]),
+        askPrice: str(raw.value),
       } satisfies PropertyListedEvent;
+    }
 
-    case "PropertyTransferred":
+    case "PropertyListingCancelled": {
+      // topics: [PropertyListingCancelled, tileId, seller], data: void
       return {
         ...base,
-        type: "PropertyTransferred",
+        type: "PropertyListingCancelled",
         tileId: str(topics[1]),
-        from: str(topics[2]),
-        to: str(topics[3]),
-      } satisfies PropertyTransferredEvent;
+        seller: str(topics[2]),
+      } satisfies PropertyListingCancelledEvent;
+    }
 
-    case "RentCollected":
+    case "claimed": {
+      // game-engine: topics: [claimed, caller(owner), property_id(tileId)], data: income
       return {
         ...base,
         type: "RentCollected",
-        tileId: str(topics[1]),
-        owner: str(topics[2]),
-        amount: str(topics[3]),
+        tileId: str(topics[2]),
+        owner: str(topics[1]),
+        amount: str(raw.value),
       } satisfies RentCollectedEvent;
+    }
+
+    case "transfer_event": {
+      // game-property-nft: topics: [transfer_event], data: {from, to, id}
+      const obj = dataObj();
+      const tileId = obj && obj.id !== undefined ? String(obj.id) : "";
+      const fromVal = obj ? obj.from : null;
+      const toVal = obj ? obj.to : null;
+      const from =
+        fromVal === null || fromVal === undefined
+          ? ""
+          : typeof fromVal === "string" ||
+              typeof fromVal === "number" ||
+              typeof fromVal === "bigint"
+            ? String(fromVal)
+            : "";
+      const to =
+        toVal === null || toVal === undefined
+          ? ""
+          : typeof toVal === "string" ||
+              typeof toVal === "number" ||
+              typeof toVal === "bigint"
+            ? String(toVal)
+            : "";
+      return {
+        ...base,
+        type: "PropertyTransferred",
+        tileId,
+        from,
+        to,
+      } satisfies PropertyTransferredEvent;
+    }
 
     default:
       return null;
@@ -135,8 +192,8 @@ export async function pollGameEvents(
 
   const events: GameEvent[] = [];
 
-  for (let i = 0; i < response.events.length; i++) {
-    const parsed = parseEvent(response.events[i], i);
+  for (const raw of response.events) {
+    const parsed = parseEvent(raw);
     if (parsed) events.push(parsed);
   }
 

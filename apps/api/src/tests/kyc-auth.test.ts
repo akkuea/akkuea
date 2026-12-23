@@ -8,6 +8,7 @@ import { kycRoutes } from '../routes/kyc';
 const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-default-key-for-dev';
 const USER_A = '00000000-0000-0000-0000-000000000001';
 const USER_B = '00000000-0000-0000-0000-000000000002';
+const DOC_ID = '00000000-0000-0000-0000-000000000003';
 
 describe('KYC document route authorization', () => {
   const app = new Elysia().use(errorHandler).use(kycRoutes);
@@ -24,6 +25,7 @@ describe('KYC document route authorization', () => {
     getStatus = spyOn(KYCController, 'getKYCStatus').mockResolvedValue({
       status: 'pending',
       documents: [],
+      missingSlots: ['identity', 'proof_of_address'],
     });
     getOwner = spyOn(KYCController, 'getDocumentOwnerId').mockResolvedValue(USER_A);
     getFile = spyOn(KYCController, 'getDocumentFile').mockResolvedValue({
@@ -120,7 +122,7 @@ describe('KYC document route authorization', () => {
 
   test('verify accepts only x-internal-api-key', async () => {
     const legacy = await app.handle(
-      new Request('http://localhost/kyc/verify/doc-1', {
+      new Request(`http://localhost/kyc/verify/${DOC_ID}`, {
         method: 'POST',
         headers: { 'internal-api-key': 'test-internal-key', 'content-type': 'application/json' },
         body: JSON.stringify({ verified: true }),
@@ -130,7 +132,7 @@ describe('KYC document route authorization', () => {
     expect(verify).not.toHaveBeenCalled();
 
     const accepted = await app.handle(
-      new Request('http://localhost/kyc/verify/doc-1', {
+      new Request(`http://localhost/kyc/verify/${DOC_ID}`, {
         method: 'POST',
         headers: { 'x-internal-api-key': 'test-internal-key', 'content-type': 'application/json' },
         body: JSON.stringify({ verified: true }),

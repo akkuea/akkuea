@@ -23,7 +23,8 @@ import {
   type SignXdr,
 } from "@/services/pilot/writes";
 import { holderAmountFor } from "@/services/pilot/reads";
-import { pilotAllyAddress } from "@/services/pilot/config";
+import { usePilotAllyAddress } from "@/hooks/usePilotContract";
+import { parseEvidenceLink } from "@/services/pilot/evidenceLink";
 import { DistributionCosignPanel } from "./DistributionCosignPanel";
 import { EvidenceStatusBadge } from "./EvidenceSubmissionForm";
 import { EvidenceVerification } from "./EvidenceVerification";
@@ -59,6 +60,7 @@ interface QueueItemProps {
   isPaused: boolean;
   onDone: () => void;
   wallet: OperatorWallet;
+  allyConfig: ReturnType<typeof usePilotAllyAddress>;
 }
 
 interface DistributeSectionProps {
@@ -67,14 +69,12 @@ interface DistributeSectionProps {
   totalIncome: bigint;
   signTransaction: SignXdr;
   onDistributed: () => void;
+  allyConfig: ReturnType<typeof usePilotAllyAddress>;
 }
 
 /**
- * Wraps `DistributionCosignPanel` with the ally address lookup, since the
- * pilot contract has no `get_ally` read (see `pilotAllyAddress`'s own doc
- * comment): a deployment that has not set
- * `NEXT_PUBLIC_PILOT_ALLY_ADDRESS` gets a clear configuration message here
- * instead of the panel silently having no ally to address the invocation to.
+ * Resolve the current on-chain ally before preparing a distribution.
+ * The deployment fallback is used only if the configuration read fails.
  */
 function DistributeSection({
   operatorAddress,
@@ -82,21 +82,23 @@ function DistributeSection({
   totalIncome,
   signTransaction,
   onDistributed,
+  allyConfig,
 }: DistributeSectionProps) {
   const t = useTranslations("Pilot");
-  let allyAddress: string;
-  try {
-    allyAddress = pilotAllyAddress();
-  } catch {
+  const { allyAddress, isLoading, error, refetch } = allyConfig;
+  if (isLoading) return <SkeletonText className="mt-4" />;
+  if (error || !allyAddress) {
     return (
-      <p role="alert" className="mt-4 text-xs text-red-400">
-        {t("cosign.allyNotConfigured")}
-      </p>
+      <SectionErrorFallback
+        message={t("cosign.allyNotConfigured")}
+        onReset={refetch}
+      />
     );
   }
 
   return (
     <DistributionCosignPanel
+      key={allyAddress}
       operatorAddress={operatorAddress}
       allyAddress={allyAddress}
       cycleId={cycleId}
@@ -107,7 +109,13 @@ function DistributeSection({
   );
 }
 
-function QueueItem({ cycle, isPaused, onDone, wallet }: QueueItemProps) {
+function QueueItem({
+  cycle,
+  isPaused,
+  onDone,
+  wallet,
+  allyConfig,
+}: QueueItemProps) {
   const t = useTranslations("Pilot");
   const { address, signTransaction } = wallet;
   const [reason, setReason] = useState("");
@@ -119,6 +127,9 @@ function QueueItem({ cycle, isPaused, onDone, wallet }: QueueItemProps) {
   const status = cycle.evidence?.status;
   const canReview = status === "submitted" || status === "under_review";
   const canDistribute = status === "approved" && !cycle.distribution;
+  const parsedEvidenceLink = cycle.evidenceLink
+    ? parseEvidenceLink(cycle.evidenceLink)
+    : null;
 
   async function run(
     action: "open" | "approve" | "reject" | "dispute",
@@ -169,17 +180,27 @@ function QueueItem({ cycle, isPaused, onDone, wallet }: QueueItemProps) {
               {shortenHash(cycle.evidenceHashHex)}
             </p>
           )}
-          {cycle.evidenceLink && (
-            <a
-              href={cycle.evidenceLink}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="mt-1 inline-flex items-center gap-1.5 text-xs text-cyan-400 hover:underline"
-            >
-              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-              {t("queue.openStatement")}
-            </a>
-          )}
+          {cycle.evidenceLink &&
+            (parsedEvidenceLink ? (
+              <a
+                href={parsedEvidenceLink.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="mt-1 inline-flex items-center gap-1.5 text-xs text-cyan-400 hover:underline"
+              >
+                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                {t("queue.openStatement")}
+              </a>
+            ) : (
+              <p className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-neutral-400">
+                <span className="break-all font-mono">
+                  {cycle.evidenceLink}
+                </span>
+                <span className="text-amber-400">
+                  ({t("queue.invalidLink")})
+                </span>
+              </p>
+            ))}
           {cycle.evidenceLink && cycle.evidenceHashHex && (
             <EvidenceVerification
               evidenceLink={cycle.evidenceLink}
@@ -292,6 +313,7 @@ function QueueItem({ cycle, isPaused, onDone, wallet }: QueueItemProps) {
           totalIncome={cycle.totalIncome}
           signTransaction={signTransaction}
           onDistributed={onDone}
+          allyConfig={allyConfig}
         />
       )}
 
@@ -384,6 +406,10 @@ export function EvidenceReviewQueueView({
       ACTIONABLE.includes(cycle.evidence.status) &&
       !cycle.distribution,
   );
+  const allyConfig = usePilotAllyAddress(
+    Boolean(wallet.address) &&
+      queue.some((cycle) => cycle.evidence?.status === "approved"),
+  );
 
   const header = (
     <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
@@ -459,6 +485,7 @@ export function EvidenceReviewQueueView({
               isPaused={isPaused}
               onDone={onRefresh}
               wallet={wallet}
+              allyConfig={allyConfig}
             />
           ))}
         </ul>

@@ -32,6 +32,13 @@ export const propertyReviewStatusEnum = pgEnum('property_review_status', [
   'on_hold',
 ]);
 
+export const tokenizationStatusEnum = pgEnum('tokenization_status', [
+  'not_started',
+  'pending',
+  'tokenized',
+  'failed',
+]);
+
 export const properties = pgTable(
   'properties',
   {
@@ -49,6 +56,10 @@ export const properties = pgTable(
     totalValue: decimal('total_value', { precision: 20, scale: 2 }).notNull(),
     tokenAddress: varchar('token_address', { length: 56 }),
     sorobanPropertyId: bigint('soroban_property_id', { mode: 'number' }).unique(),
+    tokenizationStatus: tokenizationStatusEnum('tokenization_status')
+      .notNull()
+      .default('not_started'),
+    tokenizationUpdatedAt: timestamp('tokenization_updated_at', { withTimezone: true }),
     totalShares: integer('total_shares').notNull(),
     availableShares: integer('available_shares').notNull(),
     pricePerShare: decimal('price_per_share', { precision: 20, scale: 2 }).notNull(),

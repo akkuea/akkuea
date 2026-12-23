@@ -8,6 +8,7 @@ use soroban_sdk::{
     testutils::{storage::Persistent as _, Address as _, Events as _, Ledger as _},
     token::{StellarAssetClient, TokenClient},
     Address, Env, Error, Event as _, String, Symbol,
+    xdr, Address, Env, Error, IntoVal, Map, String, Symbol, TryFromVal, Val,
 };
 
 use crate::{
@@ -65,6 +66,104 @@ impl MockOracleContract {
     pub fn assets(_env: Env) -> soroban_sdk::Vec<Asset> {
         soroban_sdk::Vec::new(&_env)
     }
+
+    /// Set a price history for an asset (newest-first order, as Reflector returns).
+    pub fn set_price_history(env: Env, asset: Address, records: soroban_sdk::Vec<PriceData>) {
+        let key = (Symbol::new(&env, "history"), asset);
+        env.storage().persistent().set(&key, &records);
+    }
+
+    /// Select the ordering mode used by `prices`: 0 = newest first (default),
+    /// 1 = oldest first, 2 = return None.
+    pub fn set_prices_mode(env: Env, mode: u32) {
+        let key = Symbol::new(&env, "prices_mode");
+        env.storage().persistent().set(&key, &mode);
+    }
+
+    /// SEP-40 `prices(asset, records)`.
+    pub fn prices(env: Env, asset: Asset, records: u32) -> Option<soroban_sdk::Vec<PriceData>> {
+        let mode_key = Symbol::new(&env, "prices_mode");
+        let mode: u32 = env.storage().persistent().get(&mode_key).unwrap_or(0);
+        if mode == 2 {
+            return None;
+        }
+        let addr = match asset {
+            Asset::Stellar(addr) => addr,
+            Asset::Other(_) => return None,
+        };
+        let key = (Symbol::new(&env, "history"), addr);
+        let history: soroban_sdk::Vec<PriceData> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
+        let mut out = soroban_sdk::Vec::new(&env);
+        let len = history.len();
+        let take = if records < len { records } else { len };
+        if mode == 1 {
+            // Oldest first: return the `take` newest entries in chronological order.
+            for i in 0..take {
+                out.push_back(history.get(take - 1 - i).unwrap());
+            }
+        } else {
+            // Newest first: return the first `take` entries (stored newest first).
+            for i in 0..take {
+                out.push_back(history.get(i).unwrap());
+            }
+        }
+        Some(out)
+    }
+}
+
+/// Build a `Vec<PriceData>` from `(price, timestamp)` pairs, newest first.
+fn price_history(env: &Env, entries: &[(i128, u64)]) -> soroban_sdk::Vec<PriceData> {
+    let mut v = soroban_sdk::Vec::new(env);
+    for (price, timestamp) in entries.iter() {
+        v.push_back(PriceData {
+            price: *price,
+            timestamp: *timestamp,
+        });
+    }
+    v
+}
+
+/// Set the oracle's price history and latest price from a `soroban_sdk::Vec<PriceData>`.
+/// `history` is newest first; the first entry becomes `lastprice`.
+fn set_oracle_history_vec(
+    env: &Env,
+    oracle_id: &Address,
+    asset: &Address,
+    history: soroban_sdk::Vec<PriceData>,
+) {
+    let latest = history.get(0).unwrap();
+    env.as_contract(oracle_id, || {
+        MockOracleContract::set_price_history(env.clone(), asset.clone(), history);
+        MockOracleContract::set_price(env.clone(), asset.clone(), latest.price, latest.timestamp);
+    });
+}
+
+/// Set the oracle's price history and latest price for an asset.
+/// `entries` is newest first; the first entry becomes `lastprice`.
+fn set_oracle_history(env: &Env, oracle_id: &Address, asset: &Address, entries: &[(i128, u64)]) {
+    let history = price_history(env, entries);
+    set_oracle_history_vec(env, oracle_id, asset, history);
+}
+
+/// Set the ordering mode of the mock oracle's `prices` implementation.
+fn set_oracle_prices_mode(env: &Env, oracle_id: &Address, mode: u32) {
+    env.as_contract(oracle_id, || {
+        MockOracleContract::set_prices_mode(env.clone(), mode);
+    });
+}
+
+/// Give a pool asset an oracle price of 1.0, so debt keeps the value of its
+/// token amount in tests that do not exercise pool asset pricing.
+fn price_pool_asset(env: &Env, oracle_id: &Address, asset: &Address) {
+    MockOracleContractClient::new(env, oracle_id).set_price(
+        asset,
+        &PRECISION,
+        &env.ledger().timestamp(),
+    );
 }
 
 fn setup() -> TestSetup<'static> {
@@ -219,7 +318,9 @@ fn setup_borrow_test() -> BorrowTestSetup<'static> {
         InterestStorage::set_model(&env, &pool_id, &model);
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     env.as_contract(&oracle_id, || {
@@ -1057,6 +1158,32 @@ fn test_pause_unpause() {
 // Event Requirements Tests
 // =========================================================================
 
+fn expected_event_data(env: &Env, fields: &[(&str, Val)]) -> Val {
+    let mut map = Map::<Symbol, Val>::new(env);
+    for (key, value) in fields {
+        map.set(Symbol::new(env, key), *value);
+    }
+    map.into_val(env)
+}
+
+fn assert_single_event(env: &Env, topic: &str, fields: &[(&str, Val)]) {
+    let events = env.events().all();
+    let events = events.events();
+    assert_eq!(events.len(), 1, "expected exactly one event");
+    let xdr::ContractEventBody::V0(body) = &events[0].body;
+    assert_eq!(body.topics.len(), 1, "expected exactly one topic");
+    let expected_topic: Val = Symbol::new(env, topic).into_val(env);
+    let expected_topic_xdr = xdr::ScVal::try_from_val(env, &expected_topic).unwrap();
+    assert_eq!(
+        body.topics.first().unwrap(),
+        &expected_topic_xdr,
+        "event topic mismatch"
+    );
+    let expected_data = expected_event_data(env, fields);
+    let expected_data_xdr = xdr::ScVal::try_from_val(env, &expected_data).unwrap();
+    assert_eq!(&body.data, &expected_data_xdr, "event payload mismatch");
+}
+
 #[test]
 fn test_property_registration_event() {
     let env = Env::default();
@@ -1084,19 +1211,123 @@ fn test_property_registration_event() {
 
 #[test]
 fn test_share_transfer_event() {
-    let env = Env::default();
-    let admin = Address::generate(&env);
-    let contract_id = env.register(PropertyTokenContract, (&admin,));
-
+    let (env, client, admin) = setup_token_test();
     let from = Address::generate(&env);
     let to = Address::generate(&env);
-    let property_id = String::from_str(&env, "PROP001");
+    let property_id = 7_u64;
 
-    env.as_contract(&contract_id, || {
-        PropertyEvents::share_transfer(&env, property_id.clone(), from.clone(), to.clone(), 500);
-    });
+    client.mint_shares(&admin, &property_id, &from, &500);
+    client.transfer_shares(&from, &to, &property_id, &125);
 
-    // Event emission verified by successful execution above (no panic).
+    assert_single_event(
+        &env,
+        "share_transfer",
+        &[
+            ("property_id", String::from_str(&env, "7").into_val(&env)),
+            ("from", from.into_val(&env)),
+            ("to", to.into_val(&env)),
+            ("amount", 125_i128.into_val(&env)),
+        ],
+    );
+}
+
+#[test]
+fn test_mint_shares_emits_shares_minted_event_with_post_change_supply() {
+    let (env, client, admin) = setup_token_test();
+    let recipient = Address::generate(&env);
+    let property_id = 7_u64;
+
+    client.mint_shares(&admin, &property_id, &recipient, &250);
+    client.mint_shares(&admin, &property_id, &recipient, &750);
+
+    assert_single_event(
+        &env,
+        "shares_minted",
+        &[
+            ("property_id", String::from_str(&env, "7").into_val(&env)),
+            ("to", recipient.into_val(&env)),
+            ("amount", 750_i128.into_val(&env)),
+            ("total_shares", 1_000_i128.into_val(&env)),
+        ],
+    );
+}
+
+#[test]
+fn test_burn_shares_emits_shares_burned_event_with_post_change_supply() {
+    let (env, client, admin) = setup_token_test();
+    let owner = Address::generate(&env);
+    let property_id = 7_u64;
+
+    client.mint_shares(&admin, &property_id, &owner, &1_000);
+    client.burn_shares(&owner, &property_id, &400);
+
+    assert_single_event(
+        &env,
+        "shares_burned",
+        &[
+            ("property_id", String::from_str(&env, "7").into_val(&env)),
+            ("from", owner.into_val(&env)),
+            ("amount", 400_i128.into_val(&env)),
+            ("total_shares", 600_i128.into_val(&env)),
+        ],
+    );
+}
+
+#[test]
+fn test_transfer_from_emits_share_transfer_event() {
+    let (env, client, admin) = setup_token_test();
+    let owner = Address::generate(&env);
+    let spender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let property_id = 7_u64;
+
+    client.mint_shares(&admin, &property_id, &owner, &1_000);
+    client.approve(&owner, &spender, &property_id, &400);
+    client.transfer_from(&spender, &owner, &recipient, &property_id, &250);
+
+    assert_single_event(
+        &env,
+        "share_transfer",
+        &[
+            ("property_id", String::from_str(&env, "7").into_val(&env)),
+            ("from", owner.into_val(&env)),
+            ("to", recipient.into_val(&env)),
+            ("amount", 250_i128.into_val(&env)),
+        ],
+    );
+}
+
+#[test]
+fn test_set_property_active_emits_property_status_changed_event_both_ways() {
+    let property_id = 6_120_u64;
+    let s = setup_listed_property(property_id);
+    let property_id_str = String::from_str(&s.env, "6120");
+
+    s.contract_client
+        .set_property_active(&s.admin, &property_id, &false);
+
+    assert_single_event(
+        &s.env,
+        "property_status_changed",
+        &[
+            ("property_id", property_id_str.clone().into_val(&s.env)),
+            ("active", false.into_val(&s.env)),
+            ("by", s.admin.clone().into_val(&s.env)),
+        ],
+    );
+
+    s.contract_client
+        .set_property_active(&s.admin, &property_id, &true);
+
+    assert_single_event(
+        &s.env,
+        "property_status_changed",
+        &[
+            ("property_id", property_id_str.into_val(&s.env)),
+            ("active", true.into_val(&s.env)),
+            ("by", s.admin.clone().into_val(&s.env)),
+        ],
+    );
 }
 
 #[test]
@@ -1204,7 +1435,9 @@ fn test_borrow_with_sufficient_collateral() {
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
         // Set oracle address
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     // Set XLM price in oracle: $1.00 (1 * PRECISION = 1e18)
@@ -1330,7 +1563,9 @@ fn test_borrow_with_insufficient_collateral() {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     // Set XLM price: $1.00
@@ -1421,6 +1656,7 @@ fn test_borrow_from_paused_pool() {
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
 
         // PAUSE THE POOL
         PoolStorage::set_paused(&env, &pool_id, true);
@@ -1511,6 +1747,7 @@ fn test_borrow_exceeding_liquidity() {
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     // Set XLM price high so collateral is sufficient
@@ -1674,6 +1911,7 @@ fn test_borrow_with_zero_index() {
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     // Set XLM price
@@ -1709,37 +1947,54 @@ fn test_borrow_with_zero_index() {
 }
 
 #[test]
-fn test_repay_partial_releases_pro_rata_collateral() {
+fn test_repay_partial_keeps_collateral_and_raises_health_factor() {
     let s = setup_borrow_test();
     let usdc_token = TokenClient::new(&s.env, &s.usdc_address);
     let xlm_token = TokenClient::new(&s.env, &s.xlm_address);
+    // The test moves time forward a year; keep the oracle price usable so the
+    // health factor can be read before and after.
+    let admin = s
+        .env
+        .as_contract(&s.contract_id, || AdminControl::get_admin(&s.env).unwrap());
+    s.contract_client
+        .set_oracle_config(&admin, &u64::MAX, &0_i128);
 
     let mut ledger = s.env.ledger().get();
     ledger.timestamp += SECONDS_PER_YEAR;
     s.env.ledger().set(ledger);
     s.contract_client.accrue_interest(&s.pool_id);
 
-    let debt_before = s
+    let position_before = s
         .contract_client
         .get_borrow_position(&s.borrower, &s.pool_id);
     let current_debt = s.env.as_contract(&s.contract_id, || {
-        PositionStorage::calculate_current_debt(&s.env, &debt_before).unwrap()
+        PositionStorage::calculate_current_debt(&s.env, &position_before).unwrap()
     });
+    let health_before = s.contract_client.get_health_factor(&s.borrower, &s.pool_id);
+    let borrower_xlm_before = xlm_token.balance(&s.borrower);
+    let contract_xlm_before = xlm_token.balance(&s.contract_id);
     let repay_amount = current_debt / 2;
-    let expected_collateral_release = (debt_before.collateral_amount * repay_amount) / current_debt;
 
     let repaid_position = s
         .contract_client
         .repay(&s.borrower, &s.pool_id, &repay_amount);
 
+    // The debt falls and the whole collateral stays in the position.
     assert_eq!(repaid_position.principal, current_debt - repay_amount);
     assert_eq!(
         repaid_position.collateral_amount,
-        debt_before.collateral_amount - expected_collateral_release
+        position_before.collateral_amount
     );
+    assert_eq!(xlm_token.balance(&s.borrower), borrower_xlm_before);
+    assert_eq!(xlm_token.balance(&s.contract_id), contract_xlm_before);
 
-    let borrower_xlm_balance = xlm_token.balance(&s.borrower);
-    assert_eq!(borrower_xlm_balance, expected_collateral_release);
+    // Repaying half the debt against unchanged collateral strictly improves the
+    // position. Pro rata release used to leave the health factor where it was.
+    let health_after = s.contract_client.get_health_factor(&s.borrower, &s.pool_id);
+    assert!(
+        health_after > health_before,
+        "partial repayment must raise the health factor ({health_before} -> {health_after})"
+    );
 
     let borrower_usdc_balance = usdc_token.balance(&s.borrower);
     assert_eq!(borrower_usdc_balance, 3_000_000_000 - repay_amount);
@@ -3160,7 +3415,6 @@ fn test_oracle_unauthorized_callers_rejected() {
 // ─── Test 12: End-to-end borrow with stale oracle ──────
 
 #[test]
-#[should_panic(expected = "Error(Contract, #22)")]
 fn test_borrow_with_stale_oracle() {
     use soroban_sdk::token::StellarAssetClient;
 
@@ -3210,7 +3464,9 @@ fn test_borrow_with_stale_oracle() {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     // Set XLM price with timestamp 2 hours ago - STALE
@@ -3230,7 +3486,7 @@ fn test_borrow_with_stale_oracle() {
     usdc_token.mint(&contract_id, &10_000_000_000);
 
     // Borrow should fail because oracle price is stale
-    env.as_contract(&contract_id, || {
+    let result = env.as_contract(&contract_id, || {
         PropertyTokenContract::borrow(
             env.clone(),
             borrower.clone(),
@@ -3239,14 +3495,13 @@ fn test_borrow_with_stale_oracle() {
             xlm_contract.address().clone(),
             2_000_000_000,
         )
-        .unwrap()
     });
+    assert!(matches!(result, Err(ContractError::StalePrice)));
 }
 
 // ─── Test 13: End-to-end borrow with zero oracle price ─
 
 #[test]
-#[should_panic(expected = "Error(Contract, #24)")]
 fn test_borrow_with_zero_oracle_price() {
     use soroban_sdk::token::StellarAssetClient;
 
@@ -3291,7 +3546,9 @@ fn test_borrow_with_zero_oracle_price() {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     // Set XLM price to ZERO - invalid
@@ -3305,7 +3562,7 @@ fn test_borrow_with_zero_oracle_price() {
     usdc_token.mint(&contract_id, &10_000_000_000);
 
     // Borrow should fail because oracle price is zero
-    env.as_contract(&contract_id, || {
+    let result = env.as_contract(&contract_id, || {
         PropertyTokenContract::borrow(
             env.clone(),
             borrower.clone(),
@@ -3314,8 +3571,8 @@ fn test_borrow_with_zero_oracle_price() {
             xlm_contract.address().clone(),
             2_000_000_000,
         )
-        .unwrap()
     });
+    assert!(matches!(result, Err(ContractError::InvalidPrice)));
 }
 
 // ─── Global pause blocks every value-moving entry point (issue #1273) ────────
@@ -3533,13 +3790,82 @@ fn test_global_pause_blocks_liquidate() {
 // ─── Per-pool pause (issue #1273) ─────────────────────────────────────────
 
 #[test]
-#[should_panic(expected = "Error(Contract, #4)")]
 fn test_pause_pool_unauthorized_fails() {
     let s = setup();
     let pool_id = create_default_pool(&s);
     let attacker = Address::generate(&s.env);
 
-    s.contract_client.pause_pool(&attacker, &pool_id);
+    assert_eq!(
+        s.contract_client.try_pause_pool(&attacker, &pool_id),
+        Err(Ok(Error::from_contract_error(
+            ContractError::Unauthorized as u32
+        )))
+    );
+    assert_eq!(
+        s.contract_client.try_unpause_pool(&attacker, &pool_id),
+        Err(Ok(Error::from_contract_error(
+            ContractError::Unauthorized as u32
+        )))
+    );
+    assert!(!s
+        .env
+        .as_contract(&s.contract_address, || PoolStorage::is_paused(
+            &s.env, &pool_id
+        )));
+}
+
+#[test]
+fn test_pauser_and_emergency_guard_can_pause_but_not_unpause_pool() {
+    use super::access::roles::{Role, RoleStorage};
+
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let pauser = Address::generate(&s.env);
+    let emergency_guard = Address::generate(&s.env);
+
+    s.env.as_contract(&s.contract_address, || {
+        RoleStorage::grant_role(&s.env, &pauser, &Role::Pauser);
+        RoleStorage::grant_role(&s.env, &emergency_guard, &Role::EmergencyGuard);
+    });
+
+    s.contract_client.pause_pool(&pauser, &pool_id);
+    assert!(s
+        .env
+        .as_contract(&s.contract_address, || PoolStorage::is_paused(
+            &s.env, &pool_id
+        )));
+    assert_eq!(
+        s.contract_client.try_unpause_pool(&pauser, &pool_id),
+        Err(Ok(Error::from_contract_error(
+            ContractError::Unauthorized as u32
+        )))
+    );
+    assert!(s
+        .env
+        .as_contract(&s.contract_address, || PoolStorage::is_paused(
+            &s.env, &pool_id
+        )));
+
+    s.contract_client.pause_pool(&emergency_guard, &pool_id);
+    assert_eq!(
+        s.contract_client
+            .try_unpause_pool(&emergency_guard, &pool_id),
+        Err(Ok(Error::from_contract_error(
+            ContractError::Unauthorized as u32
+        )))
+    );
+    assert!(s
+        .env
+        .as_contract(&s.contract_address, || PoolStorage::is_paused(
+            &s.env, &pool_id
+        )));
+
+    s.contract_client.unpause_pool(&s.admin, &pool_id);
+    assert!(!s
+        .env
+        .as_contract(&s.contract_address, || PoolStorage::is_paused(
+            &s.env, &pool_id
+        )));
 }
 
 #[test]
@@ -3688,7 +4014,18 @@ fn test_pause_pool_keeps_repay_working() {
 fn test_pause_pool_emits_event() {
     let s = setup();
     let pool_id = create_default_pool(&s);
+
     s.contract_client.pause_pool(&s.admin, &pool_id);
+
+    assert_single_event(
+        &s.env,
+        "pool_pause_toggled",
+        &[
+            ("pool_id", pool_id.into_val(&s.env)),
+            ("paused", true.into_val(&s.env)),
+            ("by_admin", s.admin.into_val(&s.env)),
+        ],
+    );
 }
 
 #[test]
@@ -3696,7 +4033,18 @@ fn test_unpause_pool_emits_event() {
     let s = setup();
     let pool_id = create_default_pool(&s);
     s.contract_client.pause_pool(&s.admin, &pool_id);
+
     s.contract_client.unpause_pool(&s.admin, &pool_id);
+
+    assert_single_event(
+        &s.env,
+        "pool_pause_toggled",
+        &[
+            ("pool_id", pool_id.into_val(&s.env)),
+            ("paused", false.into_val(&s.env)),
+            ("by_admin", s.admin.into_val(&s.env)),
+        ],
+    );
 }
 
 #[test]
@@ -3960,7 +4308,9 @@ fn setup_liquidation_env() -> (
         InterestStorage::set_model(&env, &pool_id, &model);
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     // Set initial XLM price: $1.00
@@ -4204,7 +4554,9 @@ fn test_liquidate_healthy_position_rejected() {
         InterestStorage::set_model(&env, &pool_id, &model);
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     // Keep price at $1.00 - position is healthy
@@ -4248,15 +4600,21 @@ fn test_liquidate_healthy_position_rejected() {
     });
 }
 
-/// Test 4: Liquidation with zero collateral left (clamp triggered).
+/// Test 4: Clamped seize lowers the debt covered and writes off the rest.
 ///
 /// When the penalty pushes collateral_to_seize above position.collateral_amount,
-/// the seized amount is clamped to the full collateral, leaving zero collateral.
-/// With 50% close factor, debt covered = 250. Price drops to $0.10/XLM.
-/// Seize = (250 + 12.5) / 0.10 = 2625 → clamped to 2000 XLM.
+/// the seized amount is clamped to the full collateral. With a 50% close factor
+/// the request is capped to 250, and at $0.10/XLM the seize would be
+/// (250 + 12.5) / 0.10 = 2625 XLM, clamped to the 2000 XLM posted.
+///
+/// 2000 XLM at $0.10 is worth 200 USDC, so the liquidator pays
+/// floor(200 / 1.05) = 190.476190 USDC instead of 250. The remaining
+/// 309.523810 USDC is no longer backed by collateral: it is written off in the
+/// same call and the position is closed. The pool has no reserves, so the loss
+/// is taken from total_deposits.
 #[test]
-fn test_liquidate_zero_collateral_left() {
-    let (env, contract_id, oracle_id, borrower, liquidator, pool_id, _usdc_addr, xlm_addr) =
+fn test_liquidate_clamped_seize_reduces_debt_and_writes_off_rest() {
+    let (env, contract_id, oracle_id, borrower, liquidator, pool_id, usdc_addr, xlm_addr) =
         setup_liquidation_env();
 
     // Drop price to $0.10/XLM to trigger clamp (2625 > 2000)
@@ -4270,9 +4628,14 @@ fn test_liquidate_zero_collateral_left() {
         );
     });
 
-    use soroban_sdk::token::StellarAssetClient;
+    use soroban_sdk::token::{StellarAssetClient, TokenClient};
     let xlm_token = StellarAssetClient::new(&env, &xlm_addr);
+    let usdc_client = TokenClient::new(&env, &usdc_addr);
     let liquidator_xlm_before = xlm_token.balance(&liquidator);
+    let liquidator_usdc_before = usdc_client.balance(&liquidator);
+    let deposits_before = env.as_contract(&contract_id, || {
+        PoolStorage::get_total_deposits(&env, &pool_id)
+    });
 
     // Liquidate: close factor caps to 250, clamp seizes all 2000 XLM
     let result = env.as_contract(&contract_id, || {
@@ -4285,31 +4648,75 @@ fn test_liquidate_zero_collateral_left() {
         )
     });
     let result = result.unwrap();
+    assert_eq!(result.principal, 0, "position is closed");
+    assert_eq!(result.collateral_amount, 0);
 
-    assert_eq!(
-        result.principal, 250_000_000,
-        "remaining debt after capped liquidation"
-    );
-
-    // Position should still exist with zero collateral
+    // No position may keep debt without collateral
     let stored = env.as_contract(&contract_id, || {
         PositionStorage::get_borrow(&env, &borrower, &pool_id)
     });
-    assert!(stored.is_some(), "position should still exist");
-    let stored = stored.unwrap();
-    assert_eq!(
-        stored.collateral_amount, 0,
-        "all collateral should be seized (clamped)"
-    );
-    assert_eq!(stored.principal, 250_000_000);
+    assert!(stored.is_none(), "position should be removed");
 
     // Liquidator received ALL 2000 XLM (clamped from 2625)
-    let liquidator_xlm_after = xlm_token.balance(&liquidator);
-    let xlm_received = liquidator_xlm_after - liquidator_xlm_before;
+    let xlm_received = xlm_token.balance(&liquidator) - liquidator_xlm_before;
     assert_eq!(
         xlm_received, 2_000_000_000_i128,
         "all 2000 XLM collateral seized (clamped)"
     );
+
+    // Liquidator paid only what the seized collateral is worth, net of penalty
+    let usdc_spent = liquidator_usdc_before - usdc_client.balance(&liquidator);
+    assert_eq!(usdc_spent, 190_476_190_i128);
+    let seized_value = xlm_received * low_price / PRECISION;
+    assert!(
+        usdc_spent * (PRECISION + 50_000_000_000_000_000) / PRECISION <= seized_value,
+        "liquidator must not pay more than seized value / (1 + penalty)"
+    );
+
+    // The whole 500 debt left the books: 190.476190 repaid, 309.523810 written off
+    let (total_borrows, total_deposits, reserves) = env.as_contract(&contract_id, || {
+        (
+            PoolStorage::get_total_borrows(&env, &pool_id),
+            PoolStorage::get_total_deposits(&env, &pool_id),
+            PoolStorage::get_reserves(&env, &pool_id),
+        )
+    });
+    assert_eq!(total_borrows, 0);
+    assert_eq!(reserves, 0);
+    assert_eq!(total_deposits, deposits_before - 309_523_810);
+}
+
+/// A liquidation that would move nothing is rejected with a typed error and
+/// leaves the position untouched.
+///
+/// At a price of 1e-18 per XLM the 2000 XLM collateral is worth less than one
+/// base unit of USDC, so no debt can be covered by seizing it.
+#[test]
+fn test_liquidate_zero_effective_amount_rejected() {
+    let (env, contract_id, oracle_id, borrower, liquidator, pool_id, _usdc_addr, xlm_addr) =
+        setup_liquidation_env();
+
+    env.as_contract(&oracle_id, || {
+        MockOracleContract::set_price(env.clone(), xlm_addr.clone(), 1, env.ledger().timestamp());
+    });
+
+    let result = env.as_contract(&contract_id, || {
+        PropertyTokenContract::liquidate(
+            env.clone(),
+            liquidator.clone(),
+            pool_id.clone(),
+            borrower.clone(),
+            500_000_000_i128,
+        )
+    });
+    assert!(matches!(result, Err(ContractError::LiquidationAmountZero)));
+
+    let stored = env.as_contract(&contract_id, || {
+        PositionStorage::get_borrow(&env, &borrower, &pool_id)
+    });
+    let stored = stored.expect("position must be unchanged");
+    assert_eq!(stored.principal, 500_000_000);
+    assert_eq!(stored.collateral_amount, 2_000_000_000);
 }
 
 /// Test 5: Double liquidation closes position, third attempt panics.
@@ -4819,6 +5226,7 @@ fn test_liquidate_inactive_pool() {
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     usdc_token.mint(&liquidator, &2_000_000_000);
@@ -5018,7 +5426,9 @@ fn test_borrow_exceeds_collateral_factor_limit() {
         InterestStorage::set_model(&env, &pool_id, &model);
         InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_contract.address()).unwrap();
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     env.as_contract(&oracle_id, || {
@@ -5135,6 +5545,7 @@ fn test_deposit_overflow_returns_typed_error() {
         // Set oracle address (using a dummy oracle for now)
         let oracle_id = env.register(MockOracleContract, ());
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     // Mint tokens to depositor so they can deposit
@@ -5199,8 +5610,10 @@ fn test_borrow_overflow_returns_typed_error() {
         InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
 
         // Set oracle address
+        PoolStorage::allow_collateral(&env, &pool_id, &xlm_addr).unwrap();
         let oracle_id = env.register(MockOracleContract, ());
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
 
         // Set XLM price in oracle: $1.00
         env.as_contract(&oracle_id, || {
@@ -5354,6 +5767,7 @@ fn test_normal_price_is_still_accepted() {
 
         // Set oracle address to our dedicated oracle contract
         PriceOracle::set_oracle_address(&env, &oracle_id);
+        price_pool_asset(&env, &oracle_id, &pool.asset_address);
     });
 
     // Set a normal price with current timestamp
@@ -5510,6 +5924,82 @@ fn test_non_admin_cannot_list_property() {
             !storage::property::PropertyMetadata::exists(&s.env, property_id)
         }),
         "rejected listing must not persist property metadata"
+    );
+}
+
+#[test]
+fn investor_registry_gates_share_receipts_and_allows_exit() {
+    use pilot_whitelist::{PilotWhitelist, PilotWhitelistClient};
+    use soroban_sdk::{testutils::Events as _, IntoVal};
+
+    let (id, env, owner, buyer, payment, property) = setup_purchase_test();
+    let client = PropertyTokenContractClient::new(&env, &id);
+    let admin = env.as_contract(&id, || AdminControl::get_admin(&env).unwrap());
+    let recipient = Address::generate(&env);
+    let spender = Address::generate(&env);
+    let registry = env.register(PilotWhitelist, (&admin,));
+    let whitelist = PilotWhitelistClient::new(&env, &registry);
+
+    assert_eq!(client.get_investor_registry(), None);
+    let denied = Err(Ok(Error::from_contract_error(
+        ContractError::InvestorNotApproved as u32,
+    )));
+    assert_eq!(
+        client.try_set_investor_registry(&buyer, &registry),
+        Err(Ok(Error::from_contract_error(
+            ContractError::NotAdmin as u32
+        )))
+    );
+    client.set_investor_registry(&admin, &registry);
+    assert_eq!(
+        env.events().all().filter_by_contract(&id),
+        soroban_sdk::vec![
+            &env,
+            (
+                id.clone(),
+                (symbol_short!("invreg"),).into_val(&env),
+                (None::<Address>, registry.clone()).into_val(&env),
+            )
+        ],
+    );
+    assert_eq!(client.get_investor_registry(), Some(registry.clone()));
+
+    let token = TokenClient::new(&env, &payment);
+    let before = (token.balance(&buyer), token.balance(&owner));
+    assert_eq!(
+        client.try_purchase_shares(&buyer, &property, &5, &payment),
+        denied
+    );
+    assert_eq!((token.balance(&buyer), token.balance(&owner)), before);
+    assert_eq!(client.get_balance(&property, &buyer), 0);
+
+    whitelist.approve(&admin, &buyer);
+    client.purchase_shares(&buyer, &property, &5, &payment);
+    assert_eq!(client.get_balance(&property, &buyer), 5);
+    assert_eq!(
+        client.try_transfer_shares(&buyer, &recipient, &property, &1),
+        denied
+    );
+    client.approve(&buyer, &spender, &property, &1);
+    assert_eq!(
+        client.try_transfer_from(&spender, &buyer, &recipient, &property, &1),
+        denied
+    );
+    assert_eq!(
+        client.try_mint_shares(&admin, &property, &recipient, &1),
+        denied
+    );
+
+    whitelist.approve(&admin, &recipient);
+    whitelist.revoke(&admin, &buyer);
+    client.transfer_shares(&buyer, &recipient, &property, &1);
+    client.transfer_from(&spender, &buyer, &recipient, &property, &1);
+    client.burn_shares(&buyer, &property, &1);
+    assert_eq!(client.get_balance(&property, &buyer), 2);
+    assert_eq!(client.get_balance(&property, &recipient), 2);
+    assert_eq!(
+        client.try_transfer_shares(&recipient, &buyer, &property, &1),
+        denied
     );
 }
 
@@ -5835,4 +6325,841 @@ fn test_reading_unlisted_property_does_not_create_listing_entries() {
         });
         assert!(!exists, "reading must not create listing key {:?}", key);
     }
+}
+
+// ───────────────────────────────────────────────
+// Oracle deviation guard (issue #1487)
+// ───────────────────────────────────────────────
+
+struct DeviationTestSetup<'a> {
+    env: Env,
+    contract_id: Address,
+    contract_client: PropertyTokenContractClient<'a>,
+    admin: Address,
+    oracle_id: Address,
+    borrower: Address,
+    pool_id: String,
+    usdc_address: Address,
+    xlm_address: Address,
+}
+
+fn setup_deviation_test() -> DeviationTestSetup<'static> {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| li.timestamp = 100_000);
+
+    let admin = Address::generate(&env);
+    let contract_id = env.register(PropertyTokenContract, (&admin,));
+    let contract_client = PropertyTokenContractClient::new(&env, &contract_id);
+    let oracle_id = env.register(MockOracleContract, ());
+    let borrower = Address::generate(&env);
+
+    let usdc_admin = Address::generate(&env);
+    let usdc_contract = env.register_stellar_asset_contract_v2(usdc_admin.clone());
+    let usdc_token = StellarAssetClient::new(&env, &usdc_contract.address());
+
+    let xlm_admin = Address::generate(&env);
+    let xlm_contract = env.register_stellar_asset_contract_v2(xlm_admin.clone());
+    let xlm_token = StellarAssetClient::new(&env, &xlm_contract.address());
+
+    let pool_id = String::from_str(&env, "USDC-POOL");
+    let pool = LendingPool {
+        id: pool_id.clone(),
+        name: String::from_str(&env, "USDC Lending Pool"),
+        asset: String::from_str(&env, "USDC"),
+        asset_address: usdc_contract.address().clone(),
+        collateral_factor: 750_000_000_000_000_000,
+        liquidation_threshold: 800_000_000_000_000_000,
+        liquidation_penalty: 50_000_000_000_000_000,
+        close_factor: 500_000_000_000_000_000,
+        reserve_factor: 1000,
+        is_active: true,
+        created_at: env.ledger().timestamp(),
+    };
+
+    env.as_contract(&contract_id, || {
+        PoolStorage::set(&env, &pool);
+        PoolStorage::set_total_deposits(&env, &pool_id, 10_000_000_000);
+        PoolStorage::set_total_borrows(&env, &pool_id, 0);
+
+        let model = InterestRateModel::default();
+        InterestStorage::set_model(&env, &pool_id, &model);
+        InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
+        InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
+        PriceOracle::set_oracle_address(&env, &oracle_id);
+    });
+
+    contract_client.allow_pool_collateral(&admin, &pool_id, &xlm_contract.address());
+
+    usdc_token.mint(&borrower, &2_000_000_000);
+    xlm_token.mint(&borrower, &2_000_000_000);
+    usdc_token.mint(&contract_id, &10_000_000_000);
+
+    DeviationTestSetup {
+        env,
+        contract_id,
+        contract_client,
+        admin,
+        oracle_id,
+        borrower,
+        pool_id,
+        usdc_address: usdc_contract.address().clone(),
+        xlm_address: xlm_contract.address().clone(),
+    }
+}
+
+/// Enable the deviation check with the given band and record count.
+fn enable_deviation(t: &DeviationTestSetup, max_deviation_bps: u32, records: u32) {
+    t.contract_client
+        .set_oracle_deviation_config(&t.admin, &max_deviation_bps, &records);
+}
+
+/// Seed a flat history of `count` records at `price` for an asset, newest first.
+fn flat_history(env: &Env, now: u64, price: i128, count: u32) -> soroban_sdk::Vec<PriceData> {
+    let mut entries = soroban_sdk::Vec::new(env);
+    for i in 0..count {
+        entries.push_back(PriceData {
+            price,
+            timestamp: now - u64::from(i),
+        });
+    }
+    entries
+}
+
+#[test]
+fn test_deviation_config_defaults_disabled() {
+    let t = setup_deviation_test();
+    let (bps, records) = t.contract_client.get_oracle_deviation_config();
+    assert_eq!(bps, 0);
+    assert_eq!(records, 0);
+}
+
+#[test]
+fn test_deviation_config_validation_and_unauthorized() {
+    let t = setup_deviation_test();
+
+    // Out-of-range values rejected.
+    assert!(t
+        .contract_client
+        .try_set_oracle_deviation_config(&t.admin, &49, &3)
+        .is_err());
+    assert!(t
+        .contract_client
+        .try_set_oracle_deviation_config(&t.admin, &5001, &3)
+        .is_err());
+    assert!(t
+        .contract_client
+        .try_set_oracle_deviation_config(&t.admin, &100, &2)
+        .is_err());
+    assert!(t
+        .contract_client
+        .try_set_oracle_deviation_config(&t.admin, &100, &11)
+        .is_err());
+
+    // 0 disables the check regardless of the records value.
+    t.contract_client
+        .set_oracle_deviation_config(&t.admin, &0, &0);
+    let (bps, _) = t.contract_client.get_oracle_deviation_config();
+    assert_eq!(bps, 0);
+
+    // Valid bounds accepted.
+    t.contract_client
+        .set_oracle_deviation_config(&t.admin, &50, &3);
+    let (bps, records) = t.contract_client.get_oracle_deviation_config();
+    assert_eq!(bps, 50);
+    assert_eq!(records, 3);
+
+    t.contract_client
+        .set_oracle_deviation_config(&t.admin, &5000, &10);
+    let (bps, records) = t.contract_client.get_oracle_deviation_config();
+    assert_eq!(bps, 5000);
+    assert_eq!(records, 10);
+
+    // Unauthorized caller rejected.
+    let attacker = Address::generate(&t.env);
+    assert!(t
+        .contract_client
+        .try_set_oracle_deviation_config(&attacker, &100, &3)
+        .is_err());
+}
+
+#[test]
+fn test_deviation_borrow_rejects_high_and_low_collateral_tick() {
+    let t = setup_deviation_test();
+    let now = t.env.ledger().timestamp();
+    enable_deviation(&t, 500, 3);
+
+    // Pool asset history is flat at 1.0.
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+
+    // Collateral history flat at 1.0, then a latest tick 60% high.
+    let mut entries = flat_history(&t.env, now, PRECISION, 4);
+    entries.set(
+        0,
+        PriceData {
+            price: PRECISION * 160 / 100,
+            timestamp: now,
+        },
+    );
+    set_oracle_history_vec(&t.env, &t.oracle_id, &t.xlm_address, entries);
+
+    let result = t.env.as_contract(&t.contract_id, || {
+        PropertyTokenContract::borrow(
+            t.env.clone(),
+            t.borrower.clone(),
+            t.pool_id.clone(),
+            1_000_000_000,
+            t.xlm_address.clone(),
+            2_000_000_000,
+        )
+    });
+    assert!(matches!(result, Err(ContractError::PriceDeviation)));
+
+    // Now a latest tick 60% low.
+    let mut entries = flat_history(&t.env, now, PRECISION, 4);
+    entries.set(
+        0,
+        PriceData {
+            price: PRECISION * 40 / 100,
+            timestamp: now,
+        },
+    );
+    set_oracle_history_vec(&t.env, &t.oracle_id, &t.xlm_address, entries);
+
+    let result = t.env.as_contract(&t.contract_id, || {
+        PropertyTokenContract::borrow(
+            t.env.clone(),
+            t.borrower.clone(),
+            t.pool_id.clone(),
+            1_000_000_000,
+            t.xlm_address.clone(),
+            2_000_000_000,
+        )
+    });
+    assert!(matches!(result, Err(ContractError::PriceDeviation)));
+}
+
+#[test]
+fn test_deviation_borrow_rejects_pool_asset_tick() {
+    let t = setup_deviation_test();
+    let now = t.env.ledger().timestamp();
+    enable_deviation(&t, 500, 3);
+
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+
+    let mut entries = flat_history(&t.env, now, PRECISION, 4);
+    entries.set(
+        0,
+        PriceData {
+            price: PRECISION * 160 / 100,
+            timestamp: now,
+        },
+    );
+    set_oracle_history_vec(&t.env, &t.oracle_id, &t.usdc_address, entries);
+
+    let result = t.env.as_contract(&t.contract_id, || {
+        PropertyTokenContract::borrow(
+            t.env.clone(),
+            t.borrower.clone(),
+            t.pool_id.clone(),
+            1_000_000_000,
+            t.xlm_address.clone(),
+            2_000_000_000,
+        )
+    });
+    assert!(matches!(result, Err(ContractError::PriceDeviation)));
+}
+
+#[test]
+fn test_deviation_borrow_accepts_in_band_price() {
+    let t = setup_deviation_test();
+    let now = t.env.ledger().timestamp();
+    enable_deviation(&t, 500, 3);
+
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+
+    // Latest tick 4% high, inside the 5% band.
+    let mut entries = flat_history(&t.env, now, PRECISION, 4);
+    entries.set(
+        0,
+        PriceData {
+            price: PRECISION * 104 / 100,
+            timestamp: now,
+        },
+    );
+    set_oracle_history_vec(&t.env, &t.oracle_id, &t.xlm_address, entries);
+
+    t.contract_client.borrow(
+        &t.borrower,
+        &t.pool_id,
+        &1_000_000_000,
+        &t.xlm_address,
+        &2_000_000_000,
+    );
+}
+
+#[test]
+fn test_deviation_borrow_accepts_gradual_move() {
+    let t = setup_deviation_test();
+    let now = t.env.ledger().timestamp();
+    enable_deviation(&t, 500, 3);
+
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+
+    // Gradual move: latest tick is within 5% of the median (1.00) of the earlier records.
+    let entries = [
+        (PRECISION * 104 / 100, now),
+        (PRECISION * 102 / 100, now - 1),
+        (PRECISION * 100 / 100, now - 2),
+        (PRECISION * 98 / 100, now - 3),
+    ];
+    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &entries);
+
+    t.contract_client.borrow(
+        &t.borrower,
+        &t.pool_id,
+        &1_000_000_000,
+        &t.xlm_address,
+        &2_000_000_000,
+    );
+}
+
+#[test]
+fn test_deviation_borrow_rejects_insufficient_history() {
+    let t = setup_deviation_test();
+    let now = t.env.ledger().timestamp();
+    enable_deviation(&t, 500, 3);
+
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+
+    // Only 2 earlier records, need 3.
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        flat_history(&t.env, now, PRECISION, 3),
+    );
+
+    let result = t.env.as_contract(&t.contract_id, || {
+        PropertyTokenContract::borrow(
+            t.env.clone(),
+            t.borrower.clone(),
+            t.pool_id.clone(),
+            1_000_000_000,
+            t.xlm_address.clone(),
+            2_000_000_000,
+        )
+    });
+    assert!(matches!(
+        result,
+        Err(ContractError::InsufficientPriceHistory)
+    ));
+}
+
+#[test]
+fn test_deviation_borrow_rejects_when_prices_returns_none() {
+    let t = setup_deviation_test();
+    let now = t.env.ledger().timestamp();
+    enable_deviation(&t, 500, 3);
+
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    set_oracle_prices_mode(&t.env, &t.oracle_id, 2);
+
+    let result = t.env.as_contract(&t.contract_id, || {
+        PropertyTokenContract::borrow(
+            t.env.clone(),
+            t.borrower.clone(),
+            t.pool_id.clone(),
+            1_000_000_000,
+            t.xlm_address.clone(),
+            2_000_000_000,
+        )
+    });
+    assert!(matches!(
+        result,
+        Err(ContractError::InsufficientPriceHistory)
+    ));
+}
+
+#[test]
+fn test_deviation_borrow_rejects_when_no_record_matches_latest_timestamp() {
+    let t = setup_deviation_test();
+    let now = t.env.ledger().timestamp();
+    enable_deviation(&t, 500, 3);
+
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+
+    // History records do not include the timestamp of `lastprice`.
+    let entries = [
+        (PRECISION, now - 10),
+        (PRECISION, now - 11),
+        (PRECISION, now - 12),
+        (PRECISION, now - 13),
+    ];
+    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &entries);
+    t.env.as_contract(&t.oracle_id, || {
+        MockOracleContract::set_price(t.env.clone(), t.xlm_address.clone(), PRECISION, now);
+    });
+
+    let result = t.env.as_contract(&t.contract_id, || {
+        PropertyTokenContract::borrow(
+            t.env.clone(),
+            t.borrower.clone(),
+            t.pool_id.clone(),
+            1_000_000_000,
+            t.xlm_address.clone(),
+            2_000_000_000,
+        )
+    });
+    assert!(matches!(
+        result,
+        Err(ContractError::InsufficientPriceHistory)
+    ));
+}
+
+#[test]
+fn test_deviation_excludes_stale_records_from_reference() {
+    let t = setup_deviation_test();
+    let now = t.env.ledger().timestamp();
+    enable_deviation(&t, 500, 3);
+
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+
+    // Latest at 1.0, three fresh earlier records at 1.0, plus stale records
+    // far in the past that would otherwise skew the median.
+    let entries = [
+        (PRECISION, now),
+        (PRECISION, now - 1),
+        (PRECISION, now - 2),
+        (PRECISION, now - 3),
+        (PRECISION * 10, now - 10_000),
+        (PRECISION * 10, now - 10_001),
+    ];
+    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &entries);
+
+    t.contract_client.borrow(
+        &t.borrower,
+        &t.pool_id,
+        &1_000_000_000,
+        &t.xlm_address,
+        &2_000_000_000,
+    );
+}
+
+#[test]
+fn test_deviation_order_independent() {
+    let t = setup_deviation_test();
+    let now = t.env.ledger().timestamp();
+    enable_deviation(&t, 500, 3);
+
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+
+    let mut entries = flat_history(&t.env, now, PRECISION, 4);
+    entries.set(
+        0,
+        PriceData {
+            price: PRECISION * 160 / 100,
+            timestamp: now,
+        },
+    );
+    set_oracle_history_vec(&t.env, &t.oracle_id, &t.xlm_address, entries);
+
+    // Newest-first mode rejects.
+    set_oracle_prices_mode(&t.env, &t.oracle_id, 0);
+    let newest = t.env.as_contract(&t.contract_id, || {
+        PropertyTokenContract::borrow(
+            t.env.clone(),
+            t.borrower.clone(),
+            t.pool_id.clone(),
+            1_000_000_000,
+            t.xlm_address.clone(),
+            2_000_000_000,
+        )
+    });
+    assert!(matches!(newest, Err(ContractError::PriceDeviation)));
+
+    // Oldest-first mode gives the same result.
+    set_oracle_prices_mode(&t.env, &t.oracle_id, 1);
+    let oldest = t.env.as_contract(&t.contract_id, || {
+        PropertyTokenContract::borrow(
+            t.env.clone(),
+            t.borrower.clone(),
+            t.pool_id.clone(),
+            1_000_000_000,
+            t.xlm_address.clone(),
+            2_000_000_000,
+        )
+    });
+    assert!(matches!(oldest, Err(ContractError::PriceDeviation)));
+}
+
+#[test]
+fn test_deviation_disabled_behavior_unchanged() {
+    let t = setup_deviation_test();
+    let now = t.env.ledger().timestamp();
+
+    // No history at all; check disabled by default.
+    t.env.as_contract(&t.oracle_id, || {
+        MockOracleContract::set_price(t.env.clone(), t.usdc_address.clone(), PRECISION, now);
+        MockOracleContract::set_price(t.env.clone(), t.xlm_address.clone(), PRECISION, now);
+    });
+
+    t.contract_client.borrow(
+        &t.borrower,
+        &t.pool_id,
+        &1_000_000_000,
+        &t.xlm_address,
+        &2_000_000_000,
+    );
+}
+
+/// Assert that `liquidate` rejects a healthy position with a contract abort
+/// (the `"Position is not underwater"` panic) rather than a deviation/history
+/// `ContractError`. Using `try_liquidate` keeps the host frame balanced so
+/// subsequent calls on the same `Env` do not trigger a re-entry error.
+fn assert_liquidate_not_underwater(t: &DeviationTestSetup, liquidator: &Address, amount: i128) {
+    let result = t
+        .contract_client
+        .try_liquidate(liquidator, &t.pool_id, &t.borrower, &amount);
+    match result {
+        Err(Err(_)) => {}
+        Err(Ok(e)) => panic!("expected 'Position is not underwater' abort, got {e:?}"),
+        Ok(Err(e)) => panic!("expected 'Position is not underwater' abort, got {e:?}"),
+        Ok(Ok(_)) => panic!("healthy position must not be liquidatable"),
+    }
+}
+
+#[test]
+fn test_deviation_liquidate_bad_low_collateral_tick_does_not_liquidate_healthy() {
+    let t = setup_deviation_test();
+    let now = t.env.ledger().timestamp();
+
+    // Open a healthy position with flat prices.
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    t.contract_client.borrow(
+        &t.borrower,
+        &t.pool_id,
+        &1_000_000_000,
+        &t.xlm_address,
+        &2_000_000_000,
+    );
+
+    enable_deviation(&t, 500, 3);
+
+    // Bad low collateral tick: 60% below the reference.
+    let mut entries = flat_history(&t.env, now, PRECISION, 4);
+    entries.set(
+        0,
+        PriceData {
+            price: PRECISION * 40 / 100,
+            timestamp: now,
+        },
+    );
+    set_oracle_history_vec(&t.env, &t.oracle_id, &t.xlm_address, entries);
+
+    let liquidator = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.usdc_address).mint(&liquidator, &2_000_000_000);
+
+    assert_liquidate_not_underwater(&t, &liquidator, 100_000_000);
+}
+
+#[test]
+fn test_deviation_liquidate_bad_high_debt_tick_does_not_liquidate_healthy() {
+    let t = setup_deviation_test();
+    let now = t.env.ledger().timestamp();
+
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    t.contract_client.borrow(
+        &t.borrower,
+        &t.pool_id,
+        &1_000_000_000,
+        &t.xlm_address,
+        &2_000_000_000,
+    );
+
+    enable_deviation(&t, 500, 3);
+
+    // Bad high debt-asset tick: 60% above the reference.
+    let mut entries = flat_history(&t.env, now, PRECISION, 4);
+    entries.set(
+        0,
+        PriceData {
+            price: PRECISION * 160 / 100,
+            timestamp: now,
+        },
+    );
+    set_oracle_history_vec(&t.env, &t.oracle_id, &t.usdc_address, entries);
+
+    let liquidator = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.usdc_address).mint(&liquidator, &2_000_000_000);
+
+    assert_liquidate_not_underwater(&t, &liquidator, 100_000_000);
+}
+
+#[test]
+fn test_deviation_liquidate_unconfirmed_drop_then_confirmed() {
+    let t = setup_deviation_test();
+    let now = t.env.ledger().timestamp();
+
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    t.contract_client.borrow(
+        &t.borrower,
+        &t.pool_id,
+        &1_000_000_000,
+        &t.xlm_address,
+        &2_000_000_000,
+    );
+
+    enable_deviation(&t, 500, 3);
+
+    let liquidator = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.usdc_address).mint(&liquidator, &2_000_000_000);
+
+    // Genuine drop not yet confirmed: latest is 0.3, earlier records still 1.0.
+    let mut entries = flat_history(&t.env, now, PRECISION, 4);
+    entries.set(
+        0,
+        PriceData {
+            price: PRECISION * 30 / 100,
+            timestamp: now,
+        },
+    );
+    set_oracle_history_vec(&t.env, &t.oracle_id, &t.xlm_address, entries);
+
+    // Valued at the reference (1.0), so the position is healthy.
+    assert_liquidate_not_underwater(&t, &liquidator, 100_000_000);
+
+    // After enough records confirm the drop, the reference follows it.
+    let confirmed = [
+        (PRECISION * 30 / 100, now),
+        (PRECISION * 30 / 100, now - 1),
+        (PRECISION * 30 / 100, now - 2),
+        (PRECISION * 30 / 100, now - 3),
+    ];
+    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &confirmed);
+
+    t.contract_client
+        .liquidate(&liquidator, &t.pool_id, &t.borrower, &100_000_000);
+}
+
+#[test]
+fn test_deviation_liquidate_falls_back_when_prices_none() {
+    let t = setup_deviation_test();
+    let now = t.env.ledger().timestamp();
+
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    t.contract_client.borrow(
+        &t.borrower,
+        &t.pool_id,
+        &1_000_000_000,
+        &t.xlm_address,
+        &2_000_000_000,
+    );
+
+    enable_deviation(&t, 500, 3);
+    set_oracle_prices_mode(&t.env, &t.oracle_id, 2);
+
+    // Drop the XLM price so the position is underwater.
+    t.env.as_contract(&t.oracle_id, || {
+        MockOracleContract::set_price(
+            t.env.clone(),
+            t.xlm_address.clone(),
+            PRECISION * 30 / 100,
+            now,
+        );
+    });
+
+    let liquidator = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.usdc_address).mint(&liquidator, &2_000_000_000);
+
+    t.contract_client
+        .liquidate(&liquidator, &t.pool_id, &t.borrower, &100_000_000);
+}
+
+#[test]
+fn test_deviation_liquidate_falls_back_when_history_short() {
+    let t = setup_deviation_test();
+    let now = t.env.ledger().timestamp();
+
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    t.contract_client.borrow(
+        &t.borrower,
+        &t.pool_id,
+        &1_000_000_000,
+        &t.xlm_address,
+        &2_000_000_000,
+    );
+
+    enable_deviation(&t, 500, 3);
+
+    // Short history (only the latest record) and an underwater price.
+    set_oracle_history(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        &[(PRECISION * 30 / 100, now)],
+    );
+
+    let liquidator = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.usdc_address).mint(&liquidator, &2_000_000_000);
+
+    t.contract_client
+        .liquidate(&liquidator, &t.pool_id, &t.borrower, &100_000_000);
+}
+
+#[test]
+fn test_deviation_liquidate_falls_back_when_no_timestamp_match() {
+    let t = setup_deviation_test();
+    let now = t.env.ledger().timestamp();
+
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.usdc_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    set_oracle_history_vec(
+        &t.env,
+        &t.oracle_id,
+        &t.xlm_address,
+        flat_history(&t.env, now, PRECISION, 4),
+    );
+    t.contract_client.borrow(
+        &t.borrower,
+        &t.pool_id,
+        &1_000_000_000,
+        &t.xlm_address,
+        &2_000_000_000,
+    );
+
+    enable_deviation(&t, 500, 3);
+
+    // History does not contain the latest timestamp, and the latest price is low.
+    let entries = [
+        (PRECISION, now - 10),
+        (PRECISION, now - 11),
+        (PRECISION, now - 12),
+        (PRECISION, now - 13),
+    ];
+    set_oracle_history(&t.env, &t.oracle_id, &t.xlm_address, &entries);
+    t.env.as_contract(&t.oracle_id, || {
+        MockOracleContract::set_price(
+            t.env.clone(),
+            t.xlm_address.clone(),
+            PRECISION * 30 / 100,
+            now,
+        );
+    });
+
+    let liquidator = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.usdc_address).mint(&liquidator, &2_000_000_000);
+
+    t.contract_client
+        .liquidate(&liquidator, &t.pool_id, &t.borrower, &100_000_000);
 }

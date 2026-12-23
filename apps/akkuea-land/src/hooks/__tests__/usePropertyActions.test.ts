@@ -6,7 +6,14 @@
  *     and passes it to the wallet for signing, then submits + polls.
  *  2. All error paths surface a human-readable error message.
  *  3. The optimistic UI update is applied immediately and rolled back on error.
+ *  4. Every action signs through useGameWallet's shared path, so the header's
+ *     LAND balance is refetched after confirmation and never after a failure.
  */
+
+// All land tests share one JSDOM realm (see src/test/setupJsdom.ts).
+// axe-core captures window/document when it is first imported, so renders
+// and axe.run calls must use the same realm or axe rejects the container.
+import { ensureSharedDom } from "@/test/setupJsdom";
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "bun:test";
 
@@ -18,10 +25,13 @@ const MOCK_UNSIGNED_XDR = "AAAA_UNSIGNED_XDR_BASE64==";
 const MOCK_SIGNED_XDR = "AAAA_SIGNED_XDR_BASE64==";
 const MOCK_TX_HASH =
   "abc123def456abc123def456abc123def456abc123def456abc123def456abc1";
+const REFRESHED_BALANCE = "1234";
 
 // ── Module mocks - must be declared before importing the module under test ──
 
 // Mock the soroban-tx helpers so no network calls are made
+const mockFetchLandBalance = vi.fn().mockResolvedValue(REFRESHED_BALANCE);
+
 vi.mock("@/lib/soroban-tx", () => ({
   buildBuyFromTreasuryXdr: vi.fn().mockResolvedValue(MOCK_UNSIGNED_XDR),
   buildBuyFromPlayerXdr: vi.fn().mockResolvedValue(MOCK_UNSIGNED_XDR),
@@ -31,6 +41,7 @@ vi.mock("@/lib/soroban-tx", () => ({
   buildClaimIncomeXdr: vi.fn().mockResolvedValue(MOCK_UNSIGNED_XDR),
   submitSorobanTx: vi.fn().mockResolvedValue(MOCK_TX_HASH),
   waitForSorobanTx: vi.fn().mockResolvedValue("success"),
+  fetchLandBalance: mockFetchLandBalance,
   NETWORK_PASSPHRASE: "Test SDF Network ; September 2015",
   TREASURY_ADDRESS: TREASURY,
 }));
@@ -48,6 +59,7 @@ const mockInitializeWalletKit = vi.fn();
 const mockResetWalletKit = vi.fn();
 
 vi.mock("@/lib/walletKit", () => ({
+  connectWalletKit: vi.fn(),
   getWalletKit: mockGetWalletKit,
   initializeWalletKit: mockInitializeWalletKit,
   resetWalletKit: mockResetWalletKit,
@@ -71,6 +83,8 @@ import {
 
 import { GameProperty, BuildingLevel } from "../../types/game.types";
 import { SKYSCRAPER_COST } from "@akkuea/shared";
+
+beforeEach(ensureSharedDom);
 
 function makeProperty(overrides: Partial<GameProperty> = {}): GameProperty {
   return {
@@ -272,23 +286,10 @@ describe("buyFromTreasury - XDR is not a hardcoded placeholder string", () => {
   });
 });
 
-// @ts-expect-error: jsdom types not fully compatible with bun runtime
-import { JSDOM } from "jsdom";
-
-const dom = new JSDOM("<!doctype html><html><body></body></html>", {
-  url: "http://localhost",
-});
-(dom.window as any).fetch = fetch;
-globalThis.window = dom.window as any;
-globalThis.document = dom.window.document as any;
-globalThis.navigator = dom.window.navigator as any;
-globalThis.HTMLElement = dom.window.HTMLElement as any;
-globalThis.MutationObserver = dom.window.MutationObserver as any;
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-
 import { act, cleanup, renderHook } from "@testing-library/react";
 
 import { usePropertyActions } from "../usePropertyActions";
+import { useWalletStore } from "../useGameWallet";
 
 const VIEWER_ADDRESS =
   "GCPRLG7MR6J4WL527RRZ6S55GDZQ7ZDIUB6EQTRX77ETVGFH6FFM2F4M";
@@ -322,9 +323,35 @@ const baseProperty: GameProperty = {
   earnedIncome: 0,
 };
 
+// The shared signing path signs with the wallet store's address and refreshes
+// the store's balance, so each test starts from a connected wallet whose
+// balance has not been refreshed yet.
+function connectWalletStore() {
+  useWalletStore.setState({
+    isConnected: true,
+    address: VIEWER_ADDRESS,
+    balance: null,
+    error: null,
+  });
+  mockFetchLandBalance.mockReset();
+  mockFetchLandBalance.mockResolvedValue(REFRESHED_BALANCE);
+}
+
+function expectBalanceRefreshed(times = 1) {
+  expect(mockFetchLandBalance).toHaveBeenCalledTimes(times);
+  expect(mockFetchLandBalance).toHaveBeenCalledWith(VIEWER_ADDRESS);
+  expect(useWalletStore.getState().balance).toBe(REFRESHED_BALANCE);
+}
+
+function expectBalanceNotRefreshed() {
+  expect(mockFetchLandBalance).not.toHaveBeenCalled();
+  expect(useWalletStore.getState().balance).toBeNull();
+}
+
 describe("usePropertyActions", () => {
   beforeEach(() => {
     cleanup();
+    connectWalletStore();
     // mockReset drains unused Once queues; mockClear only clears call history.
     mockSignTransaction.mockReset();
     mockSignTransaction.mockResolvedValue({ signedTxXdr: "signed-mock-xdr" });
@@ -368,6 +395,7 @@ describe("usePropertyActions", () => {
       );
       expect(result.current.error).toBeNull();
       expect(result.current.pendingAction).toBeNull();
+      expectBalanceRefreshed();
     });
 
     it("guarantees pendingAction is never left in a stuck loading state after success or failure", async () => {
@@ -458,6 +486,7 @@ describe("usePropertyActions", () => {
       expect(rollbackArg).toEqual(baseProperty);
 
       expect(mockSignTransaction).not.toHaveBeenCalled();
+      expectBalanceNotRefreshed();
     });
   });
 
@@ -494,6 +523,7 @@ describe("usePropertyActions", () => {
       expect(result.current.error).toBe("User rejected");
       expect(result.current.success).toBeNull();
       expect(result.current.pendingAction).toBeNull();
+      expectBalanceNotRefreshed();
     });
   });
 
@@ -611,6 +641,7 @@ describe("usePropertyActions", () => {
       );
       expect(result.current.error).toBeNull();
       expect(result.current.pendingAction).toBeNull();
+      expectBalanceRefreshed();
     });
   });
 
@@ -647,6 +678,7 @@ describe("usePropertyActions", () => {
       );
       expect(result.current.error).toBeNull();
       expect(result.current.pendingAction).toBeNull();
+      expectBalanceRefreshed(2);
     });
 
     it("approves the marketplace as spender before listing (transfer_from prerequisite)", async () => {
@@ -688,6 +720,9 @@ describe("usePropertyActions", () => {
       // Approval must be signed+submitted before the listing transaction.
       expect(mockSignTransaction).toHaveBeenCalledTimes(2);
       expect(callOrder).toEqual(["approve", "list"]);
+      // Refreshed after each confirmed transaction, so the header is current
+      // once the listing confirms.
+      expectBalanceRefreshed(2);
     });
   });
 
@@ -727,6 +762,7 @@ describe("usePropertyActions", () => {
       );
       expect(result.current.error).toBeNull();
       expect(result.current.pendingAction).toBeNull();
+      expectBalanceRefreshed();
     });
 
     it("earnedIncome at 0 traps 'No income available to claim.' and bypasses wallet signature", async () => {
@@ -790,6 +826,7 @@ describe("usePropertyActions", () => {
       );
       expect(result.current.error).toBeNull();
       expect(result.current.pendingAction).toBeNull();
+      expectBalanceRefreshed();
     });
   });
 
@@ -856,6 +893,7 @@ describe("usePropertyActions - transaction not confirmed", () => {
 
   beforeEach(() => {
     cleanup();
+    connectWalletStore();
     mockSignTransaction.mockReset();
     mockSignTransaction.mockResolvedValue({ signedTxXdr: "signed-mock-xdr" });
     mockGetWalletKit.mockReset();
@@ -890,6 +928,7 @@ describe("usePropertyActions - transaction not confirmed", () => {
     expect(result.current.error).toContain(MOCK_TX_HASH);
     expect(result.current.success).toBeNull();
     expect(result.current.pendingAction).toBeNull();
+    expectBalanceNotRefreshed();
 
     expect(onPropertyUpdate).toHaveBeenCalledTimes(2);
     const rollbackArg = (onPropertyUpdate.mock as any)
@@ -917,6 +956,7 @@ describe("usePropertyActions - transaction not confirmed", () => {
     expect(mockSignTransaction).toHaveBeenCalledTimes(1);
     expect(result.current.error).toContain("not confirmed yet");
     expect(result.current.success).toBeNull();
+    expectBalanceNotRefreshed();
     const rollbackArg = (onPropertyUpdate.mock as any).calls.at(-1)[0];
     expect(rollbackArg).toEqual(ownedProperty);
   });

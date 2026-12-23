@@ -20,6 +20,8 @@ function baseProperty(overrides: Partial<Property> = {}): Property {
     totalValue: '100000.00',
     tokenAddress: null,
     sorobanPropertyId: null,
+    tokenizationStatus: 'not_started',
+    tokenizationUpdatedAt: null,
     totalShares: 100,
     availableShares: 50,
     pricePerShare: '1000.00',
@@ -85,7 +87,11 @@ describe('PropertyController owner-edit review state', () => {
         return { ...property, ...data } as Property;
       };
 
-      await PropertyController.updateProperty('p-1', { pricePerShare: '1200.00' }, OWNER_WALLET);
+      await PropertyController.updateProperty(
+        'p-1',
+        { pricePerShare: '1200.00', totalValue: '120000.00' },
+        OWNER_WALLET,
+      );
 
       expect(updatedWith).toMatchObject({
         pricePerShare: '1200.00',
@@ -160,7 +166,11 @@ describe('PropertyController owner-edit review state', () => {
       propertyRepository.hasShareHolders = async () => false;
       propertyRepository.update = async (_id, data) => ({ ...property, ...data }) as Property;
 
-      await PropertyController.updateProperty('p-1', { pricePerShare: '1200.00' }, OWNER_WALLET);
+      await PropertyController.updateProperty(
+        'p-1',
+        { pricePerShare: '1200.00', totalValue: '120000.00' },
+        OWNER_WALLET,
+      );
 
       expect(auditCalls).toHaveLength(1);
       expect(auditCalls[0]).toMatchObject({
@@ -181,7 +191,11 @@ describe('PropertyController owner-edit review state', () => {
       propertyRepository.hasShareHolders = async () => false;
       propertyRepository.update = async (_id, data) => ({ ...property, ...data }) as Property;
 
-      await PropertyController.updateProperty('p-1', { pricePerShare: '1200.00' }, OWNER_WALLET);
+      await PropertyController.updateProperty(
+        'p-1',
+        { pricePerShare: '1200.00', totalValue: '120000.00' },
+        OWNER_WALLET,
+      );
 
       expect(auditCalls).toHaveLength(0);
     });

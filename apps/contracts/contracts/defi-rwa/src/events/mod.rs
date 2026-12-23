@@ -11,4 +11,5 @@ pub use emergency::EmergencyEvents;
 pub use lending::{
     LendingEvents, OracleAddressUpdated, OracleAssetConfigUpdated, OracleConfigUpdated,
 };
+pub use lending::{CollateralAdded, CollateralWithdrawn, LendingEvents, Repay};
 pub use property::PropertyEvents;

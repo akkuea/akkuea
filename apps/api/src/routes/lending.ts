@@ -5,13 +5,17 @@ import {
   uuidParamSchema,
   paginationQuerySchema,
   rateLimit,
-  walletKeyGenerator,
   authPlugin,
   idempotency,
 } from '../middleware';
 import { LendingController } from '../controllers/LendingController';
+import { ApiError } from '../errors/ApiError';
+import { CreatePoolDto, LiquidateDto, ContractPoolLinkDto } from '../dto/lending.dto';
 import { positionService } from '../services/PositionService';
 import { isLiquidatorAuthorized } from '../utils/liquidatorAuth';
+import { isInternalOperationsAuthorized } from '../utils/internalOperationsAuth';
+import { contractIdSchema } from '@akkuea/shared';
+import { internalKeyAuth } from './internalOperations';
 
 const poolQuerySchema = paginationQuerySchema.extend({
   asset: z.string().optional(),
@@ -28,13 +32,29 @@ const stellarAddressSchema = z
   );
 
 const poolUserParamsSchema = z.object({
-  id: z.string().uuid('Invalid UUID format'),
+  id: z.uuid('Invalid UUID format'),
   address: stellarAddressSchema,
 });
 
 const liquidationParamsSchema = z.object({
-  id: z.string().uuid('Invalid pool UUID format'),
-  borrowerId: z.string().uuid('Invalid borrower UUID format'),
+  id: z.uuid('Invalid pool UUID format'),
+  borrowerId: z.uuid('Invalid borrower UUID format'),
+});
+
+// `as: 'scoped'` is required for the same reason as `liquidatorAuth` below:
+// a default-scope hook would not apply to routes registered inside the group.
+const internalOperationsAuth = new Elysia({
+  name: 'internal-operations-auth',
+}).onBeforeHandle({ as: 'scoped' }, ({ headers, set }) => {
+  if (!isInternalOperationsAuthorized(headers as Record<string, string | undefined>)) {
+    set.status = 403;
+    return {
+      success: false,
+      error: 'FORBIDDEN',
+      message: 'Internal operations access required',
+      timestamp: new Date().toISOString(),
+    };
+  }
 });
 
 // `as: 'scoped'` is required: a default-scope (`'local'`) hook only applies
@@ -67,21 +87,11 @@ const withdrawSchema = z.object({
 const borrowSchema = z.object({
   borrowAmount: z.string().regex(/^\d+(\.\d+)?$/, 'Must be a positive decimal string'),
   collateralAmount: z.string().regex(/^\d+(\.\d+)?$/, 'Must be a positive decimal string'),
-  collateralAsset: stellarAddressSchema,
+  collateralAsset: contractIdSchema,
 });
 
 const repaySchema = z.object({
   amount: z.string().regex(/^\d+(\.\d+)?$/, 'Must be a positive decimal string'),
-});
-
-const createPoolSchema = z.object({
-  name: z.string().min(1).max(255),
-  asset: z.string().min(1).max(20),
-  assetAddress: stellarAddressSchema,
-  collateralFactor: z.string().regex(/^\d+(\.\d+)?$/),
-  liquidationThreshold: z.string().regex(/^\d+(\.\d+)?$/),
-  liquidationPenalty: z.string().regex(/^\d+(\.\d+)?$/),
-  reserveFactor: z.coerce.number().int().nonnegative().optional(),
 });
 
 // Every route below registers its own `validate()` inside a group, so the
@@ -170,21 +180,63 @@ export const lendingRoutes = new Elysia({ prefix: '/lending' })
   // PROTECTED ROUTES
   .use(authPlugin)
 
-  // POST /pools - Create pool (auth required)
+  // POST /pools - Create pool (operator only). Served under the internal
+  // operations guard instead of a user JWT, and an Idempotency-Key is required
+  // so a retried request never submits create_pool twice. The header is checked
+  // in the handler, after validation, so an invalid body still reports the
+  // schema error instead of the missing header.
   .group('', (app) =>
     app
-      .use(validate({ body: createPoolSchema }))
-      .post('/pools', async (ctx) => LendingController.createPool(ctx), {
-        beforeHandle: [rateLimit({ keyGenerator: walletKeyGenerator })],
-        detail: {
-          summary: 'Create a lending pool',
-          description: 'Create a new lending pool (requires authentication)',
-          tags: ['Lending'],
+      .use(internalKeyAuth)
+      .use(idempotency)
+      .use(validate({ body: CreatePoolDto }))
+      .post(
+        '/pools',
+        async (ctx) => {
+          if (!ctx.headers['idempotency-key']) {
+            throw new ApiError(
+              400,
+              'IDEMPOTENCY_KEY_REQUIRED',
+              'An Idempotency-Key header is required to create a pool.',
+            );
+          }
+          return LendingController.createPool(ctx);
         },
-      }),
+        {
+          beforeHandle: [rateLimit()],
+          detail: {
+            summary: 'Create a lending pool',
+            description: 'Create a new lending pool on chain (operator access required)',
+            tags: ['Lending'],
+          },
+        },
+      ),
+  )
+
+  // POST /pools/:id/confirm-creation - Confirm a pending create_pool (operator
+  // only). No idempotency: the point is to re-check Soroban RPC on each call,
+  // so a cached 2xx would defeat it.
+  .group('', (app) =>
+    app
+      .use(internalKeyAuth)
+      .use(validate({ params: poolIdParamSchema }))
+      .post(
+        '/pools/:id/confirm-creation',
+        async (ctx) => LendingController.confirmPoolCreation(ctx),
+        {
+          beforeHandle: [rateLimit()],
+          detail: {
+            summary: 'Confirm a lending pool creation',
+            description:
+              'Check the submitted create_pool transaction on chain and activate the pool (operator access required)',
+            tags: ['Lending'],
+          },
+        },
+      ),
   )
 
   // POST /pools/:id/deposit - Deposit into pool (auth required)
+  .use(idempotency)
   .group('', (app) =>
     app
       .use(validate({ body: depositSchema }))
@@ -213,7 +265,6 @@ export const lendingRoutes = new Elysia({ prefix: '/lending' })
   )
 
   // POST /pools/:id/borrow - Borrow from pool (auth required)
-  .use(idempotency)
   .group('', (app) =>
     app
       .use(validate({ body: borrowSchema }))
@@ -229,7 +280,6 @@ export const lendingRoutes = new Elysia({ prefix: '/lending' })
   )
 
   // POST /pools/:id/repay - Repay loan (auth required)
-  .use(idempotency)
   .group('', (app) =>
     app
       .use(validate({ body: repaySchema }))
@@ -243,21 +293,39 @@ export const lendingRoutes = new Elysia({ prefix: '/lending' })
       }),
   )
 
-  // POST /pools/:id/positions/:borrowerId/liquidate - Execute liquidation (liquidator role required)
-  .use(liquidatorAuth)
+  // POST /pools/:id/positions/:borrowerId/liquidate - Confirm an on-chain liquidation
+  // (liquidator role required). The API never builds, signs or submits the transaction;
+  // it only reconciles database state against a verified Soroban transaction.
   .group('', (app) =>
     app
-      .use(validate({ params: liquidationParamsSchema }))
+      .use(liquidatorAuth)
+      .use(validate({ params: liquidationParamsSchema, body: LiquidateDto }))
       .post(
         '/pools/:id/positions/:borrowerId/liquidate',
         async (ctx) => LendingController.liquidate(ctx),
         {
           detail: {
-            summary: 'Liquidate position',
+            summary: 'Confirm liquidation',
             description:
-              'Execute liquidation on an undercollateralized position (requires liquidator role)',
+              'Reconcile database state with a confirmed on-chain liquidation transaction (requires liquidator role)',
             tags: ['Lending'],
           },
         },
       ),
+  )
+
+  // PUT /pools/:id/contract-pool - Link a legacy pool to its on-chain pool id
+  // (internal operations only).
+  .group('', (app) =>
+    app
+      .use(internalOperationsAuth)
+      .use(validate({ params: poolIdParamSchema, body: ContractPoolLinkDto }))
+      .put('/pools/:id/contract-pool', async (ctx) => LendingController.linkContractPool(ctx), {
+        detail: {
+          summary: 'Link legacy pool to on-chain pool id',
+          description:
+            'Set the on-chain pool_id for a legacy pool whose on-chain id differs from its UUID (requires internal operations access)',
+          tags: ['Lending'],
+        },
+      }),
   );

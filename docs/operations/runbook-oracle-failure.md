@@ -21,6 +21,8 @@ An oracle incident manifests as a typed `ContractError` from the Soroban contrac
 | `InvalidOracleConfig`  | 33   | Per-asset oracle config is invalid                             |
 | `PriceScalingOverflow` | 27   | Decimal normalization overflowed or underflowed                |
 
+Both the pool asset (what is borrowed) and the collateral asset are priced through this guarded path, so an incident on either feed has the same effect. `borrow()`, `liquidate()` and `get_health_factor()` return these errors as typed results.
+
 All of these terminate every `borrow()` / `liquidate()` call that needs a price. `deposit()`, `withdraw()`, and `repay()` are **not** affected - existing depositors and borrowers can still exit positions. Only new borrowing and liquidations that reprice collateral are blocked.
 
 Price fetches do not persist price snapshots. The retired `LastOraclePrice(asset)` key is no longer written.

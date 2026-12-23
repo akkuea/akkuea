@@ -3,7 +3,7 @@
  *
  * Covers the in-memory ring buffer behind /api/game/events/history: the
  * 1000-event cap, newest-first ordering, per-event-type player filtering, and
- * cursor pagination.
+ * cursor pagination, and deduplication by event id.
  *
  * The store is module-level state, so every test imports a fresh instance of
  * the module (a unique query string makes Bun evaluate it again).
@@ -31,6 +31,7 @@ const bought = (id: string, buyer: string): GameEvent => ({
   ...base(id),
   type: "PropertyBought",
   buyer,
+  seller: OTHER_PLAYER,
   price: "1500",
 });
 
@@ -92,6 +93,57 @@ describe("event-store - buffer", () => {
       "b",
       "a",
     ]);
+  });
+
+  it("stores an event once when it is appended twice", () => {
+    const event = rent("dup", PLAYER);
+    store.appendEvents([event]);
+    store.appendEvents([event]);
+
+    const result = store.queryHistory({ limit: 10 });
+
+    expect(ids(result.events)).toEqual(["dup"]);
+    expect(result.total).toBe(1);
+  });
+
+  it("ignores an event whose id is stored, even if its fields differ", () => {
+    store.appendEvents([rent("same-id", PLAYER)]);
+    store.appendEvents([rent("same-id", OTHER_PLAYER)]);
+
+    const result = store.queryHistory({ limit: 10 });
+
+    expect(result.total).toBe(1);
+    expect(result.events[0]).toMatchObject({ owner: PLAYER });
+  });
+
+  it("drops a repeat inside one batch and keeps the order of the rest", () => {
+    store.appendEvents([
+      rent("a", PLAYER),
+      rent("b", PLAYER),
+      rent("a", PLAYER),
+    ]);
+
+    expect(ids(store.queryHistory({ limit: 10 }).events)).toEqual(["b", "a"]);
+  });
+
+  it("returns only the events it actually added", () => {
+    store.appendEvents([rent("a", PLAYER)]);
+
+    const added = store.appendEvents([rent("a", PLAYER), rent("b", PLAYER)]);
+
+    expect(ids(added)).toEqual(["b"]);
+  });
+
+  it("accepts an id again once the cap has evicted it", () => {
+    store.appendEvents(
+      Array.from({ length: 1000 }, (_, n) => rent(`e${n}`, PLAYER)),
+    );
+    store.appendEvents([rent("newer", PLAYER)]); // evicts e0
+
+    const added = store.appendEvents([rent("e0", PLAYER)]);
+
+    expect(ids(added)).toEqual(["e0"]);
+    expect(store.queryHistory({ limit: 2000 }).total).toBe(1000);
   });
 
   it("starts empty in each test", () => {
@@ -184,6 +236,24 @@ describe("event-store - cursor pagination", () => {
     for (const page of [page1, page2, page3]) {
       expect(page.total).toBe(5);
     }
+  });
+
+  it("never returns a duplicate on any page after a repeated append", () => {
+    // The same batch arriving again (for example from a second poller) must not
+    // put copies behind a cursor.
+    store.appendEvents(
+      ["e0", "e1", "e2", "e3", "e4"].map((id) => rent(id, PLAYER)),
+    );
+
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = store.queryHistory({ limit: 2, cursor });
+      seen.push(...ids(page.events));
+      cursor = page.cursor ?? undefined;
+    } while (cursor);
+
+    expect(seen).toEqual(["e4", "e3", "e2", "e1", "e0"]);
   });
 
   it("returns no cursor when everything fits on one page", () => {

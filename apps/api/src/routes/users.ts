@@ -7,17 +7,8 @@ const walletParamSchema = z.object({
   address: z.string().length(56),
 });
 
-const createUserSchema = z.object({
-  walletAddress: z
-    .string()
-    .length(56)
-    .regex(/^G[A-Z2-7]{55}$/),
-  email: z.string().email().optional(),
-  displayName: z.string().min(2).max(50).optional(),
-});
-
 const updateUserSchema = z.object({
-  email: z.string().email().optional(),
+  email: z.email().optional(),
   displayName: z.string().min(2).max(50).optional(),
 });
 
@@ -37,19 +28,6 @@ export const userRoutes = new Elysia({ prefix: '/users' })
   // auth by itself, so applying it here lets /users/auth check for an
   // optional session without requiring one.
   .use(authPlugin)
-  // POST /users - Create user
-  .group('', (app) =>
-    app
-      .use(validate({ body: createUserSchema }))
-      .post('/', async (ctx) => UserController.create(ctx), {
-        detail: {
-          summary: 'Create a user',
-          description: 'Create a new user account with a Stellar wallet address',
-          tags: ['Users'],
-        },
-      }),
-  )
-
   // GET /users/:id - Get user by ID
   .group('', (app) =>
     app
@@ -75,6 +53,17 @@ export const userRoutes = new Elysia({ prefix: '/users' })
         },
       }),
   )
+
+  // GET /users/:id/portfolio - Get a wallet's property share holdings.
+  // The param is named :id because /:id already exists at this level.
+  .get('/:id/portfolio', async (ctx) => UserController.getPortfolio(ctx), {
+    beforeHandle: [rateLimit()],
+    detail: {
+      summary: 'Get user portfolio',
+      description: 'Retrieve the property share holdings for a Stellar wallet address',
+      tags: ['Users'],
+    },
+  })
 
   // POST /users/auth - Look up a user by wallet, or create one if the
   // caller holds a valid session (Bearer JWT from /auth/session) for that

@@ -5,6 +5,13 @@ use crate::access::ContractError;
 use super::interest::PRECISION;
 use super::keys::{lending_bump, LendingKey};
 
+/// Default debt, in pool asset base units, below which a liquidation may close
+/// the whole position regardless of the close factor (1 token at 7 decimals).
+pub const DEFAULT_MIN_POSITION_DEBT: i128 = 10_000_000;
+
+/// Maximum number of collateral assets allowed on a single pool's allowlist.
+pub const MAX_POOL_COLLATERAL_ASSETS: u32 = 20;
+
 /// Lending pool configuration and state
 #[derive(Clone)]
 #[contracttype]
@@ -129,6 +136,103 @@ impl PoolStorage {
             .ok_or(ContractError::BalanceOverflow)?;
         Self::set_reserves(env, pool_id, updated);
         Ok(())
+    }
+
+    /// Get the debt below which a liquidation may close the whole position
+    pub fn get_min_position_debt(env: &Env, pool_id: &String) -> i128 {
+        let key = LendingKey::PoolMinPositionDebt(pool_id.clone());
+        env.storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(DEFAULT_MIN_POSITION_DEBT)
+    }
+
+    /// Set the debt below which a liquidation may close the whole position
+    pub fn set_min_position_debt(env: &Env, pool_id: &String, amount: i128) {
+        let key = LendingKey::PoolMinPositionDebt(pool_id.clone());
+        env.storage().persistent().set(&key, &amount);
+        env.storage().persistent().extend_ttl(
+            &key,
+            lending_bump::PERSISTENT_BUMP,
+            lending_bump::PERSISTENT_BUMP,
+        );
+    }
+
+    /// Get the per-pool collateral allowlist
+    pub fn get_collateral_allowlist(env: &Env, pool_id: &String) -> Vec<Address> {
+        let key = LendingKey::PoolCollateralAllowlist(pool_id.clone());
+        if env.storage().persistent().has(&key) {
+            env.storage().persistent().extend_ttl(
+                &key,
+                lending_bump::PERSISTENT_BUMP,
+                lending_bump::PERSISTENT_BUMP,
+            );
+            env.storage()
+                .persistent()
+                .get(&key)
+                .unwrap_or(Vec::new(env))
+        } else {
+            Vec::new(env)
+        }
+    }
+
+    /// Return whether `asset` is on `pool_id`'s collateral allowlist
+    pub fn is_collateral_allowed(env: &Env, pool_id: &String, asset: &Address) -> bool {
+        let list = Self::get_collateral_allowlist(env, pool_id);
+        list.contains(asset)
+    }
+
+    /// Add `asset` to `pool_id`'s collateral allowlist.
+    ///
+    /// Returns `Ok(true)` if added, `Ok(false)` if already present (no-op), or
+    /// `Err(ContractError::CollateralAllowlistFull)` if the list is at capacity.
+    pub fn allow_collateral(
+        env: &Env,
+        pool_id: &String,
+        asset: &Address,
+    ) -> Result<bool, ContractError> {
+        let key = LendingKey::PoolCollateralAllowlist(pool_id.clone());
+        let mut list = Self::get_collateral_allowlist(env, pool_id);
+        if list.contains(asset) {
+            return Ok(false);
+        }
+        if list.len() >= MAX_POOL_COLLATERAL_ASSETS {
+            return Err(ContractError::CollateralAllowlistFull);
+        }
+        list.push_back(asset.clone());
+        env.storage().persistent().set(&key, &list);
+        env.storage().persistent().extend_ttl(
+            &key,
+            lending_bump::PERSISTENT_BUMP,
+            lending_bump::PERSISTENT_BUMP,
+        );
+        Ok(true)
+    }
+
+    /// Remove `asset` from `pool_id`'s collateral allowlist if present.
+    ///
+    /// Returns `true` if removed, `false` if not present.
+    pub fn disallow_collateral(env: &Env, pool_id: &String, asset: &Address) -> bool {
+        let key = LendingKey::PoolCollateralAllowlist(pool_id.clone());
+        let list = Self::get_collateral_allowlist(env, pool_id);
+        let mut updated = Vec::new(env);
+        let mut removed = false;
+        for existing in list.iter() {
+            if &existing == asset {
+                removed = true;
+            } else {
+                updated.push_back(existing);
+            }
+        }
+        if removed {
+            env.storage().persistent().set(&key, &updated);
+            env.storage().persistent().extend_ttl(
+                &key,
+                lending_bump::PERSISTENT_BUMP,
+                lending_bump::PERSISTENT_BUMP,
+            );
+        }
+        removed
     }
 
     /// Calculate utilization rate

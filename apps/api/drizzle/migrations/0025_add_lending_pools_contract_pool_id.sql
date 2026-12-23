@@ -1,0 +1,2 @@
+ALTER TABLE "lending_pools" ADD COLUMN "contract_pool_id" varchar(255);--> statement-breakpoint
+CREATE UNIQUE INDEX "lending_pools_contract_pool_id_unique" ON "lending_pools" USING btree ("contract_pool_id");

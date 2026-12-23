@@ -1,14 +1,8 @@
 import { eq, and, asc, lte, gte, isNotNull, sql } from 'drizzle-orm';
 import { db } from '../db';
 import { kycDocuments, users, type KycDocument, type NewKycDocument } from '../db/schema/users';
+import type { KycDocumentType } from '../config/kycRequirements';
 
-type DocumentType =
-  | 'passport'
-  | 'national_id'
-  | 'drivers_license'
-  | 'proof_of_address'
-  | 'bank_statement'
-  | 'tax_document';
 type DocumentStatus = 'pending' | 'approved' | 'rejected';
 
 const notRemindedForCurrentExpiry = sql`${users.kycReminderSentFor} IS DISTINCT FROM ${users.kycExpiresAt}`;
@@ -27,7 +21,10 @@ export class KYCRepository {
       .orderBy(asc(kycDocuments.uploadedAt));
   }
 
-  async findByUserIdAndType(userId: string, type: DocumentType): Promise<KycDocument | undefined> {
+  async findByUserIdAndType(
+    userId: string,
+    type: KycDocumentType,
+  ): Promise<KycDocument | undefined> {
     const results = await db
       .select()
       .from(kycDocuments)
@@ -43,10 +40,45 @@ export class KYCRepository {
     return doc;
   }
 
+  /**
+   * Insert or atomically replace the user's current document of the given type.
+   * Enforces one current row per (userId, type) and resets review state to pending.
+   */
+  async upsertByUserIdAndType(data: NewKycDocument): Promise<KycDocument> {
+    const uploadedAt = data.uploadedAt ?? new Date();
+    const results = await db
+      .insert(kycDocuments)
+      .values({
+        ...data,
+        status: 'pending',
+        rejectionReason: null,
+        reviewedAt: null,
+        uploadedAt,
+      })
+      .onConflictDoUpdate({
+        target: [kycDocuments.userId, kycDocuments.type],
+        set: {
+          fileName: data.fileName,
+          fileUrl: data.fileUrl,
+          status: 'pending',
+          rejectionReason: null,
+          reviewedAt: null,
+          uploadedAt,
+        },
+      })
+      .returning();
+    const doc = results[0];
+    if (!doc) throw new Error('Failed to upsert KYC document');
+    return doc;
+  }
+
   async update(
     id: string,
     data: Partial<
-      Pick<KycDocument, 'status' | 'rejectionReason' | 'reviewedAt' | 'fileName' | 'fileUrl'>
+      Pick<
+        KycDocument,
+        'status' | 'rejectionReason' | 'reviewedAt' | 'fileName' | 'fileUrl' | 'uploadedAt'
+      >
     >,
   ): Promise<KycDocument | undefined> {
     const results = await db

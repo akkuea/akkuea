@@ -108,6 +108,14 @@ pub enum LendingKey {
     /// Storage: Instance
     OracleMinPrice,
 
+    /// Maximum allowed deviation from the reference price, in basis points (0 = disabled)
+    /// Storage: Instance
+    OracleMaxDeviationBps,
+
+    /// Number of earlier fresh records used to build the reference price
+    /// Storage: Instance
+    OracleDeviationRecords,
+
     /// Last validated oracle price snapshot (price + timestamp) for an asset
     /// Retired: no longer written. Kept so existing key encodings do not change.
     /// Storage: Persistent
@@ -120,6 +128,21 @@ pub enum LendingKey {
     /// Per-asset oracle guardrail configuration
     /// Storage: Instance
     OracleAssetConfig(Address),
+    /// Decimals of a pool's asset token
+    /// Storage: Persistent
+    PoolAssetDecimals(String),
+
+    /// Cached decimals of a collateral token
+    /// Storage: Persistent
+    AssetDecimals(Address),
+
+    /// Debt below which a liquidation may close the whole position
+    /// Storage: Persistent
+    PoolMinPositionDebt(String),
+
+    /// Per-pool list of allowed collateral asset addresses
+    /// Storage: Persistent
+    PoolCollateralAllowlist(String),
 }
 
 /// TTL bump amounts for lending storage

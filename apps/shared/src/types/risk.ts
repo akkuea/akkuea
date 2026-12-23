@@ -1,14 +1,15 @@
-export type RiskLevel = "safe" | "warning" | "critical";
+export type RiskLevel = "safe" | "warning" | "critical" | "unpriced";
 
 export interface PositionHealth {
   positionId: string;
   borrower: string;
   poolId: string;
-  healthFactor: number;
+  healthFactor: number | null;
   riskLevel: RiskLevel;
-  collateralValue: number;
-  borrowValue: number;
+  collateralValue: number | null;
+  borrowValue: number | null;
   liquidationThreshold: number;
+  reason?: string;
 }
 
 export interface RiskStateTransition {
@@ -16,7 +17,7 @@ export interface RiskStateTransition {
   positionId: string;
   fromRiskLevel: RiskLevel;
   toRiskLevel: RiskLevel;
-  healthFactor: number;
+  healthFactor: number | null;
   timestamp: Date;
   reason: string;
 }
@@ -27,4 +28,5 @@ export interface LiquidationReadiness {
   collateralToSeize: number;
   debtToCover: number;
   estimatedProceeds: number;
+  reason?: string;
 }

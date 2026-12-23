@@ -51,6 +51,31 @@ pub enum ContractError {
     PriceAboveCeiling = 32,
     /// Oracle guardrail configuration values are invalid
     InvalidOracleConfig = 33,
+    InvestorNotApproved = 32,
+    /// A liquidation would repay no debt or seize no collateral
+    LiquidationAmountZero = 33,
+    /// A collateral top-up or withdrawal amount must be positive
+    InvalidAmount = 34,
+    /// The caller has no borrow position in this pool
+    PositionNotFound = 35,
+    /// A withdrawal asks for more collateral than the position holds
+    InsufficientCollateral = 36,
+    /// The position would end above the collateral factor limit
+    CollateralFactorExceeded = 37,
+    /// The position would end below the minimum health factor `borrow` enforces
+    HealthFactorTooLow = 38,
+    /// The collateral asset is not on this pool's allowlist
+    CollateralNotAllowed = 39,
+    /// The pool's collateral allowlist has reached its maximum size
+    CollateralAllowlistFull = 40,
+    /// The requested lending pool does not exist
+    PoolNotFound = 41,
+    /// Oracle deviation configuration is out of the allowed range
+    InvalidOracleDeviationConfig = 42,
+    /// Oracle price history is missing, too short, or does not contain the latest record
+    InsufficientPriceHistory = 43,
+    /// Latest oracle price deviates too far from the recent price reference
+    PriceDeviation = 44,
 }
 
 pub struct AdminControl;

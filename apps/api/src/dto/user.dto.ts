@@ -1,25 +1,11 @@
 import { z } from 'zod';
-import {
-  stellarAddressSchema,
-  kycStatusSchema,
-  kycTierSchema,
-  isoDateSchema,
-} from '@akkuea/shared';
-
-/**
- * Create user request schema
- */
-export const CreateUserDto = z.object({
-  walletAddress: stellarAddressSchema,
-  email: z.string().email().optional(),
-  displayName: z.string().min(2).max(50).optional(),
-});
+import { kycStatusSchema, kycTierSchema, isoDateSchema } from '@akkuea/shared';
 
 /**
  * Update user request schema
  */
 export const UpdateUserDto = z.object({
-  email: z.string().email().optional(),
+  email: z.email().optional(),
   displayName: z.string().min(2).max(50).optional(),
 });
 
@@ -27,9 +13,9 @@ export const UpdateUserDto = z.object({
  * User response schema
  */
 export const UserResponseDto = z.object({
-  id: z.string().uuid(),
+  id: z.uuid(),
   walletAddress: z.string(),
-  email: z.string().email().nullable(),
+  email: z.email().nullable(),
   displayName: z.string().nullable(),
   kycStatus: kycStatusSchema,
   kycTier: kycTierSchema,
@@ -38,6 +24,5 @@ export const UserResponseDto = z.object({
   lastLoginAt: isoDateSchema.nullable(),
 });
 
-export type CreateUserInput = z.infer<typeof CreateUserDto>;
 export type UpdateUserInput = z.infer<typeof UpdateUserDto>;
 export type UserResponse = z.infer<typeof UserResponseDto>;

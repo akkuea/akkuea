@@ -127,6 +127,62 @@
       "when": 1792785924870,
       "tag": "0017_notification_claiming",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1795257856241,
+      "tag": "0018_whitelist_active_request_unique",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1795369823479,
+      "tag": "0019_ancient_skreet",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1797567534379,
+      "tag": "0020_idempotency_request_hash",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1797567534380,
+      "tag": "0021_lending_pool_creation_tx",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1797820233386,
+      "tag": "0022_add_property_tokenization_status",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1797820637259,
+      "tag": "0023_kyc_document_type_other_and_unique",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1797882120000,
+      "tag": "0024_unique_deposit_position",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1797934282466,
+      "tag": "0025_add_lending_pools_contract_pool_id",
+      "breakpoints": true
     }
   ]
 }

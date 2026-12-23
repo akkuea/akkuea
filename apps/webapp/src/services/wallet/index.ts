@@ -2,8 +2,13 @@ export type {
   WalletProvider,
   SignableWalletProvider,
   AuthEntrySigningProvider,
+  MessageSigningProvider,
 } from "./types";
-export { isSignableWalletProvider, canSignAuthEntries } from "./types";
+export {
+  isSignableWalletProvider,
+  canSignAuthEntries,
+  canSignMessages,
+} from "./types";
 export { StellarWalletsKitProvider } from "./stellar-wallets-kit.provider";
 export {
   SmartAccountKitProvider,

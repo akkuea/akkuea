@@ -80,7 +80,11 @@ export const propertyApi = {
    * Create new property
    */
   async create(payload: CreatePropertyPayload): Promise<PropertyInfo> {
-    const response = await apiClient.post<PropertyInfo>("/properties", payload);
+    const response = await apiClient.post<PropertyInfo>(
+      "/properties",
+      payload,
+      { requiresAuth: true },
+    );
     return response.data;
   },
 
@@ -93,7 +97,7 @@ export const propertyApi = {
     const response = await apiClient.post<{
       tokenAddress: string;
       transactionHash: string;
-    }>(`/properties/${id}/tokenize`);
+    }>(`/properties/${id}/tokenize`, undefined, { requiresAuth: true });
     return response.data;
   },
 
@@ -113,6 +117,7 @@ export const propertyApi = {
         headers: {
           "x-user-address": buyer,
         },
+        requiresAuth: true,
       },
     );
     return response.data;
@@ -138,6 +143,7 @@ export const propertyApi = {
         headers: {
           "x-user-address": buyer,
         },
+        requiresAuth: true,
       },
     );
     return response.data;

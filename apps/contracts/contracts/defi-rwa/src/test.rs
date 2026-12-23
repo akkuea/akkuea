@@ -5,9 +5,9 @@ use super::oracle_types::{Asset, PriceData};
 use super::storage;
 use super::*;
 use soroban_sdk::{
-    testutils::{storage::Persistent as _, Address as _, Ledger as _},
+    testutils::{storage::Persistent as _, Address as _, Events as _, Ledger as _},
     token::{StellarAssetClient, TokenClient},
-    Address, Env, Error, String, Symbol,
+    Address, Env, Error, Event as _, String, Symbol,
 };
 
 use crate::{
@@ -2324,6 +2324,7 @@ impl MockOracleWithDecimals {
 
 struct OracleTestEnv {
     env: Env,
+    admin: Address,
     contract_id: Address,
     oracle_id: Address,
     asset_address: Address,
@@ -2344,6 +2345,7 @@ fn setup_oracle_test() -> OracleTestEnv {
 
     OracleTestEnv {
         env,
+        admin,
         contract_id,
         oracle_id,
         asset_address,
@@ -2372,17 +2374,14 @@ fn test_oracle_fresh_price() {
         "Fresh price should be returned as-is (18 dec oracle)"
     );
 
-    // Successful fetch persists price + timestamp together in storage
-    let snapshot = t.env.as_contract(&t.contract_id, || {
-        PriceOracle::get_last_oracle_price(&t.env, &t.asset_address)
+    // Successful fetch must not write a LastOraclePrice entry
+    let stored = t.env.as_contract(&t.contract_id, || {
+        t.env
+            .storage()
+            .persistent()
+            .has(&LendingKey::LastOraclePrice(t.asset_address.clone()))
     });
-    assert!(
-        snapshot.is_some(),
-        "Snapshot should be stored after fresh fetch"
-    );
-    let snapshot = snapshot.unwrap();
-    assert_eq!(snapshot.price, PRECISION);
-    assert_eq!(snapshot.timestamp, now);
+    assert!(!stored, "Price fetch must not write LastOraclePrice");
 }
 
 // ─── Test 2: Stale price → specific ContractError ──────
@@ -2419,14 +2418,14 @@ fn test_oracle_stale_price() {
         "Stale price must fail with ContractError::StalePrice"
     );
 
-    // Failed fetch must not write a snapshot
-    let snapshot = t.env.as_contract(&t.contract_id, || {
-        PriceOracle::get_last_oracle_price(&t.env, &t.asset_address)
+    // Failed fetch must not write a LastOraclePrice entry
+    let stored = t.env.as_contract(&t.contract_id, || {
+        t.env
+            .storage()
+            .persistent()
+            .has(&LendingKey::LastOraclePrice(t.asset_address.clone()))
     });
-    assert!(
-        snapshot.is_none(),
-        "Stale price must not persist a snapshot"
-    );
+    assert!(!stored, "Stale price must not write LastOraclePrice");
 }
 
 // ─── Test 3: Zero price → InvalidPrice ─────────────────
@@ -2743,6 +2742,419 @@ fn test_oracle_guarded_price_alias() {
         PRECISION * 2,
         "get_guarded_price should return same result as get_price"
     );
+}
+
+// ─── Per-asset oracle config, events and snapshot retirement ──────
+
+#[test]
+fn test_oracle_per_asset_bounds_cover_two_assets_with_different_prices() {
+    let t = setup_oracle_test();
+    let client = PropertyTokenContractClient::new(&t.env, &t.contract_id);
+    let asset_high = t.asset_address.clone();
+    let asset_low = Address::generate(&t.env);
+
+    // 60,000 and 0.10 have different order of magnitude
+    let high_price = 60_000_i128 * PRECISION;
+    let low_price = PRECISION / 10;
+
+    client.set_oracle_asset_config(
+        &t.admin,
+        &asset_high,
+        &0_u64,
+        &(50_000_i128 * PRECISION),
+        &(70_000_i128 * PRECISION),
+    );
+    client.set_oracle_asset_config(
+        &t.admin,
+        &asset_low,
+        &0_u64,
+        &(PRECISION / 20),
+        &(PRECISION / 5),
+    );
+
+    let now = t.env.ledger().timestamp();
+    t.env.as_contract(&t.oracle_id, || {
+        MockOracleContract::set_price(t.env.clone(), asset_high.clone(), high_price, now);
+        MockOracleContract::set_price(t.env.clone(), asset_low.clone(), low_price, now);
+    });
+
+    let high = t.env.as_contract(&t.contract_id, || {
+        PriceOracle::try_get_price(&t.env, &asset_high)
+    });
+    let low = t.env.as_contract(&t.contract_id, || {
+        PriceOracle::try_get_price(&t.env, &asset_low)
+    });
+    assert_eq!(high, Ok(high_price));
+    assert_eq!(low, Ok(low_price));
+
+    // Each asset rejects its own floor and ceiling independently
+    t.env.as_contract(&t.oracle_id, || {
+        MockOracleContract::set_price(
+            t.env.clone(),
+            asset_high.clone(),
+            40_000_i128 * PRECISION,
+            now,
+        );
+        MockOracleContract::set_price(t.env.clone(), asset_low.clone(), PRECISION / 100, now);
+    });
+    assert_eq!(
+        t.env
+            .as_contract(&t.contract_id, || PriceOracle::try_get_price(
+                &t.env,
+                &asset_high
+            )),
+        Err(ContractError::PriceBelowFloor)
+    );
+    assert_eq!(
+        t.env
+            .as_contract(&t.contract_id, || PriceOracle::try_get_price(
+                &t.env, &asset_low
+            )),
+        Err(ContractError::PriceBelowFloor)
+    );
+
+    t.env.as_contract(&t.oracle_id, || {
+        MockOracleContract::set_price(
+            t.env.clone(),
+            asset_high.clone(),
+            80_000_i128 * PRECISION,
+            now,
+        );
+        MockOracleContract::set_price(t.env.clone(), asset_low.clone(), PRECISION / 2, now);
+    });
+    assert_eq!(
+        t.env
+            .as_contract(&t.contract_id, || PriceOracle::try_get_price(
+                &t.env,
+                &asset_high
+            )),
+        Err(ContractError::PriceAboveCeiling)
+    );
+    assert_eq!(
+        t.env
+            .as_contract(&t.contract_id, || PriceOracle::try_get_price(
+                &t.env, &asset_low
+            )),
+        Err(ContractError::PriceAboveCeiling)
+    );
+}
+
+#[test]
+fn test_oracle_price_above_ceiling_rejected() {
+    let t = setup_oracle_test();
+
+    t.env.as_contract(&t.contract_id, || {
+        PriceOracle::set_asset_config(
+            &t.env,
+            &t.asset_address,
+            &OracleAssetConfig {
+                max_age: 0,
+                min_price: 0,
+                max_price: 2 * PRECISION,
+            },
+        )
+        .unwrap();
+    });
+
+    let now = t.env.ledger().timestamp();
+    t.env.as_contract(&t.oracle_id, || {
+        MockOracleContract::set_price(t.env.clone(), t.asset_address.clone(), 3 * PRECISION, now);
+    });
+
+    let result = t.env.as_contract(&t.contract_id, || {
+        PriceOracle::try_get_price(&t.env, &t.asset_address)
+    });
+    assert_eq!(result, Err(ContractError::PriceAboveCeiling));
+}
+
+#[test]
+fn test_oracle_asset_without_config_uses_global_values() {
+    let t = setup_oracle_test();
+    let client = PropertyTokenContractClient::new(&t.env, &t.contract_id);
+
+    client.set_oracle_config(&t.admin, &0_u64, &PRECISION);
+
+    let now = t.env.ledger().timestamp();
+    t.env.as_contract(&t.oracle_id, || {
+        MockOracleContract::set_price(t.env.clone(), t.asset_address.clone(), PRECISION / 2, now);
+    });
+    let below = t.env.as_contract(&t.contract_id, || {
+        PriceOracle::try_get_price(&t.env, &t.asset_address)
+    });
+    assert_eq!(below, Err(ContractError::PriceBelowFloor));
+
+    t.env.as_contract(&t.oracle_id, || {
+        MockOracleContract::set_price(t.env.clone(), t.asset_address.clone(), 2 * PRECISION, now);
+    });
+    let above = t.env.as_contract(&t.contract_id, || {
+        PriceOracle::try_get_price(&t.env, &t.asset_address)
+    });
+    assert_eq!(above, Ok(2 * PRECISION));
+}
+
+#[test]
+fn test_oracle_clear_asset_config_restores_global_behavior() {
+    let t = setup_oracle_test();
+    let client = PropertyTokenContractClient::new(&t.env, &t.contract_id);
+    let config = OracleAssetConfig {
+        max_age: 0,
+        min_price: 5 * PRECISION,
+        max_price: 10 * PRECISION,
+    };
+
+    client.set_oracle_asset_config(
+        &t.admin,
+        &t.asset_address,
+        &config.max_age,
+        &config.min_price,
+        &config.max_price,
+    );
+    assert_eq!(
+        client.get_oracle_asset_config(&t.asset_address),
+        Some(config.clone())
+    );
+
+    let now = t.env.ledger().timestamp();
+    t.env.as_contract(&t.oracle_id, || {
+        MockOracleContract::set_price(t.env.clone(), t.asset_address.clone(), PRECISION, now);
+    });
+    let blocked = t.env.as_contract(&t.contract_id, || {
+        PriceOracle::try_get_price(&t.env, &t.asset_address)
+    });
+    assert_eq!(blocked, Err(ContractError::PriceBelowFloor));
+
+    client.clear_oracle_asset_config(&t.admin, &t.asset_address);
+    assert_eq!(client.get_oracle_asset_config(&t.asset_address), None);
+
+    let allowed = t.env.as_contract(&t.contract_id, || {
+        PriceOracle::try_get_price(&t.env, &t.asset_address)
+    });
+    assert_eq!(allowed, Ok(PRECISION));
+}
+
+#[test]
+fn test_oracle_max_age_zero_resets_to_default() {
+    let t = setup_oracle_test();
+    let client = PropertyTokenContractClient::new(&t.env, &t.contract_id);
+
+    client.set_oracle_config(&t.admin, &600_u64, &0_i128);
+    assert_eq!(client.get_oracle_config(), (600, 0));
+
+    client.set_oracle_config(&t.admin, &0_u64, &0_i128);
+    assert_eq!(client.get_oracle_config(), (3600, 0));
+}
+
+#[test]
+fn test_oracle_asset_max_age_zero_uses_global_max_age() {
+    let t = setup_oracle_test();
+    let client = PropertyTokenContractClient::new(&t.env, &t.contract_id);
+
+    let mut li = t.env.ledger().get();
+    li.timestamp = 10_000;
+    t.env.ledger().set(li);
+
+    client.set_oracle_config(&t.admin, &60_u64, &0_i128);
+    client.set_oracle_asset_config(&t.admin, &t.asset_address, &0_u64, &0_i128, &0_i128);
+
+    t.env.as_contract(&t.oracle_id, || {
+        MockOracleContract::set_price(
+            t.env.clone(),
+            t.asset_address.clone(),
+            PRECISION,
+            10_000 - 120,
+        );
+    });
+
+    let result = t.env.as_contract(&t.contract_id, || {
+        PriceOracle::try_get_price(&t.env, &t.asset_address)
+    });
+    assert_eq!(result, Err(ContractError::StalePrice));
+}
+
+#[test]
+fn test_oracle_borrow_and_health_factor_leave_no_last_oracle_price() {
+    let s = setup_borrow_test();
+    let key = LendingKey::LastOraclePrice(s.xlm_address.clone());
+
+    let stored_after_borrow = s
+        .env
+        .as_contract(&s.contract_id, || s.env.storage().persistent().has(&key));
+    assert!(
+        !stored_after_borrow,
+        "borrow must not write LastOraclePrice"
+    );
+
+    let health_factor = s.contract_client.get_health_factor(&s.borrower, &s.pool_id);
+    assert!(health_factor > 0);
+
+    let stored_after_health_factor = s
+        .env
+        .as_contract(&s.contract_id, || s.env.storage().persistent().has(&key));
+    assert!(
+        !stored_after_health_factor,
+        "get_health_factor must not write LastOraclePrice"
+    );
+}
+
+#[test]
+fn test_oracle_set_oracle_emits_event() {
+    let t = setup_oracle_test();
+    let client = PropertyTokenContractClient::new(&t.env, &t.contract_id);
+    let first_oracle = Address::generate(&t.env);
+    let second_oracle = Address::generate(&t.env);
+
+    client.set_oracle(&first_oracle, &t.admin);
+    assert_eq!(
+        t.env.events().all(),
+        [OracleAddressUpdated {
+            caller: t.admin.clone(),
+            old_address: Some(t.oracle_id.clone()),
+            new_address: first_oracle.clone(),
+        }
+        .to_xdr(&t.env, &t.contract_id)]
+    );
+
+    client.set_oracle(&second_oracle, &t.admin);
+    assert_eq!(
+        t.env.events().all(),
+        [OracleAddressUpdated {
+            caller: t.admin.clone(),
+            old_address: Some(first_oracle),
+            new_address: second_oracle,
+        }
+        .to_xdr(&t.env, &t.contract_id)]
+    );
+}
+
+#[test]
+fn test_oracle_set_oracle_config_emits_event() {
+    let t = setup_oracle_test();
+    let client = PropertyTokenContractClient::new(&t.env, &t.contract_id);
+
+    client.set_oracle_config(&t.admin, &600_u64, &PRECISION);
+    assert_eq!(
+        t.env.events().all(),
+        [OracleConfigUpdated {
+            caller: t.admin.clone(),
+            old_max_age: 3600,
+            new_max_age: 600,
+            old_min_price: 0,
+            new_min_price: PRECISION,
+        }
+        .to_xdr(&t.env, &t.contract_id)]
+    );
+
+    client.set_oracle_config(&t.admin, &0_u64, &0_i128);
+    assert_eq!(
+        t.env.events().all(),
+        [OracleConfigUpdated {
+            caller: t.admin.clone(),
+            old_max_age: 600,
+            new_max_age: 3600,
+            old_min_price: PRECISION,
+            new_min_price: 0,
+        }
+        .to_xdr(&t.env, &t.contract_id)]
+    );
+}
+
+#[test]
+fn test_oracle_asset_config_set_and_clear_emit_events() {
+    let t = setup_oracle_test();
+    let client = PropertyTokenContractClient::new(&t.env, &t.contract_id);
+    let config = OracleAssetConfig {
+        max_age: 120,
+        min_price: PRECISION / 10,
+        max_price: 10 * PRECISION,
+    };
+
+    client.set_oracle_asset_config(
+        &t.admin,
+        &t.asset_address,
+        &config.max_age,
+        &config.min_price,
+        &config.max_price,
+    );
+    assert_eq!(
+        t.env.events().all(),
+        [OracleAssetConfigUpdated {
+            caller: t.admin.clone(),
+            asset: t.asset_address.clone(),
+            old_config: None,
+            new_config: Some(config.clone()),
+        }
+        .to_xdr(&t.env, &t.contract_id)]
+    );
+
+    client.clear_oracle_asset_config(&t.admin, &t.asset_address);
+    assert_eq!(
+        t.env.events().all(),
+        [OracleAssetConfigUpdated {
+            caller: t.admin.clone(),
+            asset: t.asset_address.clone(),
+            old_config: Some(config),
+            new_config: None,
+        }
+        .to_xdr(&t.env, &t.contract_id)]
+    );
+}
+
+#[test]
+fn test_oracle_invalid_asset_configs_rejected() {
+    let t = setup_oracle_test();
+    let client = PropertyTokenContractClient::new(&t.env, &t.contract_id);
+
+    let invalid = Error::from_contract_error(ContractError::InvalidOracleConfig as u32);
+
+    let negative_min =
+        client.try_set_oracle_asset_config(&t.admin, &t.asset_address, &0_u64, &-1_i128, &0_i128);
+    assert_eq!(negative_min, Err(Ok(invalid)));
+
+    let negative_max =
+        client.try_set_oracle_asset_config(&t.admin, &t.asset_address, &0_u64, &0_i128, &-1_i128);
+    assert_eq!(negative_max, Err(Ok(invalid)));
+
+    let equal_bounds = client.try_set_oracle_asset_config(
+        &t.admin,
+        &t.asset_address,
+        &0_u64,
+        &PRECISION,
+        &PRECISION,
+    );
+    assert_eq!(equal_bounds, Err(Ok(invalid)));
+
+    let inverted_bounds = client.try_set_oracle_asset_config(
+        &t.admin,
+        &t.asset_address,
+        &0_u64,
+        &(2 * PRECISION),
+        &PRECISION,
+    );
+    assert_eq!(inverted_bounds, Err(Ok(invalid)));
+
+    // A zero bound disables that side, so min > 0 with max = 0 is valid
+    let no_ceiling =
+        client.try_set_oracle_asset_config(&t.admin, &t.asset_address, &0_u64, &PRECISION, &0_i128);
+    assert_eq!(no_ceiling, Ok(Ok(())));
+}
+
+#[test]
+fn test_oracle_unauthorized_callers_rejected() {
+    let t = setup_oracle_test();
+    let client = PropertyTokenContractClient::new(&t.env, &t.contract_id);
+    let caller = Address::generate(&t.env);
+    let oracle = Address::generate(&t.env);
+
+    assert!(client.try_set_oracle(&oracle, &caller).is_err());
+    assert!(client
+        .try_set_oracle_config(&caller, &600_u64, &0_i128)
+        .is_err());
+    assert!(client
+        .try_set_oracle_asset_config(&caller, &t.asset_address, &0_u64, &0_i128, &0_i128)
+        .is_err());
+    assert!(client
+        .try_clear_oracle_asset_config(&caller, &t.asset_address)
+        .is_err());
 }
 
 // ─── Test 12: End-to-end borrow with stale oracle ──────

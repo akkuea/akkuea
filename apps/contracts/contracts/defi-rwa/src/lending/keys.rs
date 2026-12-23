@@ -1,9 +1,9 @@
 use soroban_sdk::{contracttype, Address, String};
 
-/// Last validated oracle observation for an asset: normalized price + feed timestamp.
+/// Retired oracle price snapshot: normalized price + feed timestamp.
 ///
-/// Persisted after a successful guarded price fetch so price and timestamp travel
-/// together in contract storage (issue #981).
+/// The contract no longer writes [`LendingKey::LastOraclePrice`] entries.
+/// The type and key variant remain so existing storage encodings do not change.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
 pub struct OraclePriceSnapshot {
@@ -11,6 +11,21 @@ pub struct OraclePriceSnapshot {
     pub price: i128,
     /// Timestamp reported by the SEP-40 oracle feed
     pub timestamp: u64,
+}
+
+/// Per-asset oracle guardrail configuration.
+///
+/// When set under [`LendingKey::OracleAssetConfig`], these values override the
+/// global oracle max age and price bounds for that asset.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
+pub struct OracleAssetConfig {
+    /// Maximum acceptable price age in seconds. `0` means use the global max age
+    pub max_age: u64,
+    /// Minimum acceptable normalized price (floor). `0` disables the floor
+    pub min_price: i128,
+    /// Maximum acceptable normalized price (ceiling). `0` disables the ceiling
+    pub max_price: i128,
 }
 
 /// Storage key types for the lending module
@@ -94,12 +109,17 @@ pub enum LendingKey {
     OracleMinPrice,
 
     /// Last validated oracle price snapshot (price + timestamp) for an asset
+    /// Retired: no longer written. Kept so existing key encodings do not change.
     /// Storage: Persistent
     LastOraclePrice(Address),
 
     /// Pool's accumulated depositor supply index
     /// Storage: Persistent
     PoolSupplyIndex(String),
+
+    /// Per-asset oracle guardrail configuration
+    /// Storage: Instance
+    OracleAssetConfig(Address),
 }
 
 /// TTL bump amounts for lending storage

@@ -1036,7 +1036,9 @@ impl PropertyTokenContract {
     pub fn set_oracle(env: Env, oracle_address: Address, caller: Address) {
         caller.require_auth();
         AdminControl::require_admin(&env, &caller).unwrap_or_else(|e| panic_with_error!(&env, e));
+        let old_address = PriceOracle::get_oracle_address_optional(&env);
         PriceOracle::set_oracle_address(&env, &oracle_address);
+        LendingEvents::oracle_address_updated(&env, caller, old_address, oracle_address);
     }
 
     /// Configure oracle guardrail parameters.
@@ -1046,10 +1048,64 @@ impl PropertyTokenContract {
     pub fn set_oracle_config(env: Env, caller: Address, max_age: u64, min_price: i128) {
         caller.require_auth();
         AdminControl::require_admin(&env, &caller).unwrap_or_else(|e| panic_with_error!(&env, e));
-        if max_age > 0 {
-            PriceOracle::set_max_age(&env, max_age);
-        }
+        let old_max_age = PriceOracle::get_max_age(&env);
+        let old_min_price = PriceOracle::get_min_price(&env);
+        PriceOracle::set_max_age(&env, max_age);
         PriceOracle::set_min_price(&env, min_price);
+        let new_max_age = PriceOracle::get_max_age(&env);
+        let new_min_price = PriceOracle::get_min_price(&env);
+        LendingEvents::oracle_config_updated(
+            &env,
+            caller,
+            old_max_age,
+            new_max_age,
+            old_min_price,
+            new_min_price,
+        );
+    }
+
+    /// Configure oracle guardrails for a single asset.
+    ///
+    /// * `max_age`   – maximum acceptable price age in seconds (0 = use global max age).
+    /// * `min_price` – minimum normalized price (floor). Set to 0 to disable.
+    /// * `max_price` – maximum normalized price (ceiling). Set to 0 to disable.
+    ///
+    /// Panics with [`ContractError::InvalidOracleConfig`] for negative prices or
+    /// when both bounds are non-zero and `min_price >= max_price`.
+    pub fn set_oracle_asset_config(
+        env: Env,
+        caller: Address,
+        asset: Address,
+        max_age: u64,
+        min_price: i128,
+        max_price: i128,
+    ) {
+        caller.require_auth();
+        AdminControl::require_admin(&env, &caller).unwrap_or_else(|e| panic_with_error!(&env, e));
+        let old_config = PriceOracle::get_asset_config(&env, &asset);
+        let new_config = OracleAssetConfig {
+            max_age,
+            min_price,
+            max_price,
+        };
+        PriceOracle::set_asset_config(&env, &asset, &new_config)
+            .unwrap_or_else(|e| panic_with_error!(&env, e));
+        LendingEvents::oracle_asset_config_updated(
+            &env,
+            caller,
+            asset,
+            old_config,
+            Some(new_config),
+        );
+    }
+
+    /// Remove the per-asset oracle guardrail configuration for `asset`.
+    pub fn clear_oracle_asset_config(env: Env, caller: Address, asset: Address) {
+        caller.require_auth();
+        AdminControl::require_admin(&env, &caller).unwrap_or_else(|e| panic_with_error!(&env, e));
+        let old_config = PriceOracle::get_asset_config(&env, &asset);
+        PriceOracle::clear_asset_config(&env, &asset);
+        LendingEvents::oracle_asset_config_updated(&env, caller, asset, old_config, None);
     }
 
     // ─── Query Views ────────────────────────────
@@ -1060,6 +1116,11 @@ impl PropertyTokenContract {
             PriceOracle::get_max_age(&env),
             PriceOracle::get_min_price(&env),
         )
+    }
+
+    /// Return the per-asset oracle guardrail configuration, if set.
+    pub fn get_oracle_asset_config(env: Env, asset: Address) -> Option<OracleAssetConfig> {
+        PriceOracle::get_asset_config(&env, &asset)
     }
 
     pub fn get_balance(env: Env, property_id: u64, owner: Address) -> u64 {

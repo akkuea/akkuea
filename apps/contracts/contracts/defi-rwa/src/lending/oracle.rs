@@ -3,7 +3,7 @@ use soroban_sdk::{panic_with_error, Address, Env};
 
 use crate::access::ContractError;
 
-use super::keys::{lending_bump, LendingKey, OraclePriceSnapshot};
+use super::keys::{LendingKey, OracleAssetConfig};
 
 /// Default maximum age for price data (1 hour in seconds).
 const DEFAULT_MAX_AGE: u64 = 3600;
@@ -16,10 +16,11 @@ const MAX_FUTURE_TIME: u64 = 5; // 5 seconds
 ///
 /// Every price-sensitive code path in the contract MUST go through
 /// [`try_get_price`] (or the panic wrappers [`get_price`] / [`get_guarded_price`])
-/// so that staleness, validity, and floor checks are applied uniformly.
+/// so that staleness, validity, floor, and ceiling checks are applied uniformly.
 ///
-/// On a successful fetch the contract also persists an [`OraclePriceSnapshot`]
-/// (normalized price + oracle timestamp) under [`LendingKey::LastOraclePrice`].
+/// Each asset may have its own [`OracleAssetConfig`] under
+/// [`LendingKey::OracleAssetConfig`]. When absent, the global max age and
+/// minimum price apply and no ceiling is enforced.
 pub struct PriceOracle;
 
 impl PriceOracle {
@@ -32,12 +33,14 @@ impl PriceOracle {
             .set(&LendingKey::OracleAddress, oracle_address);
     }
 
+    /// Retrieve the configured oracle address, if any.
+    pub fn get_oracle_address_optional(env: &Env) -> Option<Address> {
+        env.storage().instance().get(&LendingKey::OracleAddress)
+    }
+
     /// Retrieve the configured oracle address.
     pub fn get_oracle_address(env: &Env) -> Result<Address, ContractError> {
-        env.storage()
-            .instance()
-            .get(&LendingKey::OracleAddress)
-            .ok_or(ContractError::OracleNotConfigured)
+        Self::get_oracle_address_optional(env).ok_or(ContractError::OracleNotConfigured)
     }
 
     // ─── Configurable Guardrail Parameters ──────────
@@ -52,12 +55,17 @@ impl PriceOracle {
             .set(&LendingKey::OracleMaxAge, &max_age);
     }
 
-    /// Get the configured maximum age. Returns [`DEFAULT_MAX_AGE`] if not set.
+    /// Get the configured maximum age. Returns [`DEFAULT_MAX_AGE`] if not set
+    /// or if the stored value is `0`.
     pub fn get_max_age(env: &Env) -> u64 {
-        env.storage()
+        match env
+            .storage()
             .instance()
-            .get(&LendingKey::OracleMaxAge)
-            .unwrap_or(DEFAULT_MAX_AGE)
+            .get::<_, u64>(&LendingKey::OracleMaxAge)
+        {
+            Some(max_age) if max_age > 0 => max_age,
+            _ => DEFAULT_MAX_AGE,
+        }
     }
 
     /// Set the minimum acceptable *normalized* price (floor).
@@ -78,32 +86,44 @@ impl PriceOracle {
             .unwrap_or(0_i128)
     }
 
-    // ─── Snapshot storage ───────────────────────────
+    // ─── Per-Asset Guardrail Config ─────────────────
 
-    /// Persist a validated price snapshot (price + timestamp) for `asset`.
-    fn store_price_snapshot(env: &Env, asset: &Address, snapshot: &OraclePriceSnapshot) {
-        let key = LendingKey::LastOraclePrice(asset.clone());
-        env.storage().persistent().set(&key, snapshot);
-        env.storage().persistent().extend_ttl(
-            &key,
-            lending_bump::PERSISTENT_BUMP,
-            lending_bump::PERSISTENT_BUMP,
-        );
+    /// Validate a per-asset oracle configuration.
+    pub fn validate_asset_config(config: &OracleAssetConfig) -> Result<(), ContractError> {
+        if config.min_price < 0 || config.max_price < 0 {
+            return Err(ContractError::InvalidOracleConfig);
+        }
+        if config.min_price > 0 && config.max_price > 0 && config.min_price >= config.max_price {
+            return Err(ContractError::InvalidOracleConfig);
+        }
+        Ok(())
     }
 
-    /// Read the last validated oracle snapshot for `asset`, if any.
-    pub fn get_last_oracle_price(env: &Env, asset: &Address) -> Option<OraclePriceSnapshot> {
-        let key = LendingKey::LastOraclePrice(asset.clone());
-        if env.storage().persistent().has(&key) {
-            env.storage().persistent().extend_ttl(
-                &key,
-                lending_bump::PERSISTENT_BUMP,
-                lending_bump::PERSISTENT_BUMP,
-            );
-            env.storage().persistent().get(&key)
-        } else {
-            None
-        }
+    /// Store a validated per-asset oracle configuration.
+    pub fn set_asset_config(
+        env: &Env,
+        asset: &Address,
+        config: &OracleAssetConfig,
+    ) -> Result<(), ContractError> {
+        Self::validate_asset_config(config)?;
+        env.storage()
+            .instance()
+            .set(&LendingKey::OracleAssetConfig(asset.clone()), config);
+        Ok(())
+    }
+
+    /// Read the per-asset oracle configuration, if set.
+    pub fn get_asset_config(env: &Env, asset: &Address) -> Option<OracleAssetConfig> {
+        env.storage()
+            .instance()
+            .get(&LendingKey::OracleAssetConfig(asset.clone()))
+    }
+
+    /// Remove the per-asset oracle configuration for `asset`.
+    pub fn clear_asset_config(env: &Env, asset: &Address) {
+        env.storage()
+            .instance()
+            .remove(&LendingKey::OracleAssetConfig(asset.clone()));
     }
 
     // ─── Guarded Price Fetch ────────────────────────
@@ -111,16 +131,16 @@ impl PriceOracle {
     /// Fetch the price for `asset` with full production guardrails.
     ///
     /// Returns `Result::Err` with a typed [`ContractError`] when any guardrail
-    /// fails (including staleness). On success, stores an
-    /// [`OraclePriceSnapshot`] alongside the normalized price and returns it.
+    /// fails (including staleness). The call does not write to storage.
     ///
     /// Guardrails:
     /// 1. Oracle address must be configured
     /// 2. Rejects missing prices (`None` from oracle)
     /// 3. Rejects zero or negative raw prices
-    /// 4. Rejects stale prices (age > configurable max age)
+    /// 4. Rejects stale prices (age > max age)
     /// 5. Normalizes decimals to 18-decimal precision using checked math
-    /// 6. Enforces the configurable minimum price floor after normalization
+    /// 6. Enforces the minimum price floor after normalization
+    /// 7. Enforces the maximum price ceiling after normalization when set
     pub fn try_get_price(env: &Env, asset: &Address) -> Result<i128, ContractError> {
         let oracle_address = Self::get_oracle_address(env)?;
         let price_feed_client = PriceFeedClient::new(env, &oracle_address);
@@ -136,9 +156,22 @@ impl PriceOracle {
             return Err(ContractError::InvalidPrice);
         }
 
+        // Resolve per-asset config, falling back to the global values
+        let (max_age, min_price, max_price) = match Self::get_asset_config(env, asset) {
+            Some(config) => (
+                if config.max_age == 0 {
+                    Self::get_max_age(env)
+                } else {
+                    config.max_age
+                },
+                config.min_price,
+                config.max_price,
+            ),
+            None => (Self::get_max_age(env), Self::get_min_price(env), 0_i128),
+        };
+
         // 3. Staleness check - configurable max age
         let current_time = env.ledger().timestamp();
-        let max_age = Self::get_max_age(env);
         if price_data.timestamp > current_time {
             // Reject prices that are too far in the future
             let future_delta = price_data
@@ -163,17 +196,14 @@ impl PriceOracle {
         let normalized_price = Self::normalize_price(price_data.price, oracle_decimals)?;
 
         // 5. Minimum price floor
-        let min_price = Self::get_min_price(env);
         if min_price > 0 && normalized_price < min_price {
             return Err(ContractError::PriceBelowFloor);
         }
 
-        // 6. Persist price + timestamp together in contract storage
-        let snapshot = OraclePriceSnapshot {
-            price: normalized_price,
-            timestamp: price_data.timestamp,
-        };
-        Self::store_price_snapshot(env, asset, &snapshot);
+        // 6. Maximum price ceiling (0 disables the ceiling)
+        if max_price > 0 && normalized_price > max_price {
+            return Err(ContractError::PriceAboveCeiling);
+        }
 
         Ok(normalized_price)
     }

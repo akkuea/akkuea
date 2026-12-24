@@ -1592,6 +1592,7 @@ impl PropertyTokenContract {
         min_price: i128,
         max_price: i128,
     ) {
+        ttl::extend_instance(&env);
         caller.require_auth();
         AdminControl::require_admin(&env, &caller).unwrap_or_else(|e| panic_with_error!(&env, e));
         let old_config = PriceOracle::get_asset_config(&env, &asset);
@@ -1613,6 +1614,7 @@ impl PropertyTokenContract {
 
     /// Remove the per-asset oracle guardrail configuration for `asset`.
     pub fn clear_oracle_asset_config(env: Env, caller: Address, asset: Address) {
+        ttl::extend_instance(&env);
         caller.require_auth();
         AdminControl::require_admin(&env, &caller).unwrap_or_else(|e| panic_with_error!(&env, e));
         let old_config = PriceOracle::get_asset_config(&env, &asset);

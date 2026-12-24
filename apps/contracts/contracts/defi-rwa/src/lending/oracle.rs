@@ -139,6 +139,10 @@ impl PriceOracle {
         }
         if config.min_price > 0 && config.max_price > 0 && config.min_price >= config.max_price {
             return Err(ContractError::InvalidOracleConfig);
+        }
+        Ok(())
+    }
+
     // ─── Deviation Guard Configuration ──────────────
 
     /// Configure the price deviation guard.
@@ -185,35 +189,6 @@ impl PriceOracle {
             .get(&LendingKey::OracleDeviationRecords)
             .unwrap_or(0_u32);
         (max_deviation_bps, records)
-    }
-
-    // ─── Snapshot storage ───────────────────────────
-
-    /// Persist a validated price snapshot (price + timestamp) for `asset`.
-    fn store_price_snapshot(env: &Env, asset: &Address, snapshot: &OraclePriceSnapshot) {
-        let key = LendingKey::LastOraclePrice(asset.clone());
-        env.storage().persistent().set(&key, snapshot);
-        env.storage().persistent().extend_ttl(
-            &key,
-            lending_bump::PERSISTENT_BUMP,
-            lending_bump::PERSISTENT_BUMP,
-        );
-    }
-
-    /// Read the last validated oracle snapshot for `asset`, if any.
-    pub fn get_last_oracle_price(env: &Env, asset: &Address) -> Option<OraclePriceSnapshot> {
-        let key = LendingKey::LastOraclePrice(asset.clone());
-        if env.storage().persistent().has(&key) {
-            env.storage().persistent().extend_ttl(
-                &key,
-                lending_bump::PERSISTENT_BUMP,
-                lending_bump::PERSISTENT_BUMP,
-            );
-            env.storage().persistent().get(&key)
-        } else {
-            None
-        }
-        Ok(())
     }
 
     /// Store a validated per-asset oracle configuration.
@@ -303,11 +278,6 @@ impl PriceOracle {
 
         // 3. Staleness check - configurable max age
         let current_time = env.ledger().timestamp();
-        if price_data.timestamp > current_time {
-            // Reject prices that are too far in the future
-            let future_delta = price_data
-                .timestamp
-        let max_age = Self::get_max_age(env);
         Self::check_timestamp_freshness(price_data.timestamp, current_time, max_age)?;
 
         // 4. Decimal normalization (target = 18 decimals, overflow-safe)
@@ -315,12 +285,16 @@ impl PriceOracle {
         let normalized_price = Self::normalize_price(price_data.price, oracle_decimals)?;
 
         // 5. Minimum price floor
-        let min_price = Self::get_min_price(env);
         if min_price > 0 && normalized_price < min_price {
             return Err(ContractError::PriceBelowFloor);
         }
 
-        // 6. Deviation guard (when enabled)
+        // 6. Maximum price ceiling (0 disables the ceiling)
+        if max_price > 0 && normalized_price > max_price {
+            return Err(ContractError::PriceAboveCeiling);
+        }
+
+        // 7. Deviation guard (when enabled)
         let (max_deviation_bps, records) = Self::get_oracle_deviation_config(env);
         let effective_price = if max_deviation_bps == 0 {
             normalized_price
@@ -338,13 +312,6 @@ impl PriceOracle {
                 purpose,
             )?
         };
-
-        // 7. Persist price + timestamp together in contract storage
-        let snapshot = OraclePriceSnapshot {
-            price: effective_price,
-            timestamp: price_data.timestamp,
-        };
-        Self::store_price_snapshot(env, asset, &snapshot);
 
         Ok(effective_price)
     }
@@ -395,15 +362,6 @@ impl PriceOracle {
             .checked_add(1)
             .ok_or(ContractError::InsufficientPriceHistory)?;
 
-        // 5. Minimum price floor
-        if min_price > 0 && normalized_price < min_price {
-            return Err(ContractError::PriceBelowFloor);
-        }
-
-        // 6. Maximum price ceiling (0 disables the ceiling)
-        if max_price > 0 && normalized_price > max_price {
-            return Err(ContractError::PriceAboveCeiling);
-        }
         let history: Option<Vec<PriceData>> = price_feed_client.prices(asset_enum, &request_count);
 
         let reference = match history {

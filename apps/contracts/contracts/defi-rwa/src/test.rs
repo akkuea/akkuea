@@ -7,8 +7,7 @@ use super::*;
 use soroban_sdk::{
     testutils::{storage::Persistent as _, Address as _, Events as _, Ledger as _},
     token::{StellarAssetClient, TokenClient},
-    Address, Env, Error, Event as _, String, Symbol,
-    xdr, Address, Env, Error, IntoVal, Map, String, Symbol, TryFromVal, Val,
+    xdr, Address, Env, Error, Event as _, IntoVal, Map, String, Symbol, TryFromVal, Val,
 };
 
 use crate::{

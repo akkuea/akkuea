@@ -125,9 +125,6 @@ pub enum LendingKey {
     /// Storage: Persistent
     PoolSupplyIndex(String),
 
-    /// Per-asset oracle guardrail configuration
-    /// Storage: Instance
-    OracleAssetConfig(Address),
     /// Decimals of a pool's asset token
     /// Storage: Persistent
     PoolAssetDecimals(String),
@@ -143,6 +140,10 @@ pub enum LendingKey {
     /// Per-pool list of allowed collateral asset addresses
     /// Storage: Persistent
     PoolCollateralAllowlist(String),
+
+    /// Per-asset oracle guardrail configuration
+    /// Storage: Instance
+    OracleAssetConfig(Address),
 }
 
 /// TTL bump amounts for lending storage

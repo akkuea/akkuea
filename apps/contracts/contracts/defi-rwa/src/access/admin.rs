@@ -47,10 +47,6 @@ pub enum ContractError {
     CollateralAssetMismatch = 30,
     /// The requested reserve withdrawal exceeds withdrawable reserves
     InsufficientReserves = 31,
-    /// Normalized price is above the configured maximum ceiling
-    PriceAboveCeiling = 32,
-    /// Oracle guardrail configuration values are invalid
-    InvalidOracleConfig = 33,
     InvestorNotApproved = 32,
     /// A liquidation would repay no debt or seize no collateral
     LiquidationAmountZero = 33,
@@ -76,6 +72,10 @@ pub enum ContractError {
     InsufficientPriceHistory = 43,
     /// Latest oracle price deviates too far from the recent price reference
     PriceDeviation = 44,
+    /// Normalized price is above the configured maximum ceiling
+    PriceAboveCeiling = 45,
+    /// Oracle guardrail configuration values are invalid
+    InvalidOracleConfig = 46,
 }
 
 pub struct AdminControl;

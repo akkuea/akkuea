@@ -1,5 +1,7 @@
 use soroban_sdk::{contractevent, Address, Env, String};
 
+use crate::lending::OracleAssetConfig;
+
 /// Emitted when a new lending pool is created
 #[contractevent]
 pub struct PoolCreated {
@@ -106,6 +108,33 @@ pub struct PoolPauseToggled {
     pub pool_id: String,
     pub paused: bool,
     pub by_admin: Address,
+}
+
+/// Emitted when the oracle contract address changes
+#[contractevent]
+pub struct OracleAddressUpdated {
+    pub caller: Address,
+    pub old_address: Option<Address>,
+    pub new_address: Address,
+}
+
+/// Emitted when the global oracle guardrail configuration changes
+#[contractevent]
+pub struct OracleConfigUpdated {
+    pub caller: Address,
+    pub old_max_age: u64,
+    pub new_max_age: u64,
+    pub old_min_price: i128,
+    pub new_min_price: i128,
+}
+
+/// Emitted when a per-asset oracle configuration is set or cleared
+#[contractevent]
+pub struct OracleAssetConfigUpdated {
+    pub caller: Address,
+    pub asset: Address,
+    pub old_config: Option<OracleAssetConfig>,
+    pub new_config: Option<OracleAssetConfig>,
 }
 
 /// Event helper functions for lending operations
@@ -303,6 +332,57 @@ impl LendingEvents {
             pool_id,
             paused,
             by_admin,
+        }
+        .publish(env);
+    }
+
+    /// Emitted when the oracle contract address changes
+    pub fn oracle_address_updated(
+        env: &Env,
+        caller: Address,
+        old_address: Option<Address>,
+        new_address: Address,
+    ) {
+        OracleAddressUpdated {
+            caller,
+            old_address,
+            new_address,
+        }
+        .publish(env);
+    }
+
+    /// Emitted when the global oracle guardrail configuration changes
+    pub fn oracle_config_updated(
+        env: &Env,
+        caller: Address,
+        old_max_age: u64,
+        new_max_age: u64,
+        old_min_price: i128,
+        new_min_price: i128,
+    ) {
+        OracleConfigUpdated {
+            caller,
+            old_max_age,
+            new_max_age,
+            old_min_price,
+            new_min_price,
+        }
+        .publish(env);
+    }
+
+    /// Emitted when a per-asset oracle configuration is set or cleared
+    pub fn oracle_asset_config_updated(
+        env: &Env,
+        caller: Address,
+        asset: Address,
+        old_config: Option<OracleAssetConfig>,
+        new_config: Option<OracleAssetConfig>,
+    ) {
+        OracleAssetConfigUpdated {
+            caller,
+            asset,
+            old_config,
+            new_config,
         }
         .publish(env);
     }

@@ -17,15 +17,17 @@ An oracle incident manifests as a typed `ContractError` from the Soroban contrac
 | `InvalidPrice`         | 24   | Oracle returned a zero or negative raw price                   |
 | `StalePrice`           | 22   | Price timestamp exceeds the configured `max_age` threshold     |
 | `PriceBelowFloor`      | 25   | Normalized price is below the configured `min_price` floor     |
+| `PriceAboveCeiling`    | 32   | Normalized price is above the configured `max_price` ceiling   |
+| `InvalidOracleConfig`  | 33   | Per-asset oracle config is invalid                             |
 | `PriceScalingOverflow` | 27   | Decimal normalization overflowed or underflowed                |
 
 Both the pool asset (what is borrowed) and the collateral asset are priced through this guarded path, so an incident on either feed has the same effect. `borrow()`, `liquidate()` and `get_health_factor()` return these errors as typed results.
 
 All of these terminate every `borrow()` / `liquidate()` call that needs a price. `deposit()`, `withdraw()`, and `repay()` are **not** affected - existing depositors and borrowers can still exit positions. Only new borrowing and liquidations that reprice collateral are blocked.
 
-On each **successful** guarded fetch the contract also stores an `OraclePriceSnapshot` `{ price, timestamp }` under `LastOraclePrice(asset)` for observability. Stale or invalid prices are never persisted.
+Price fetches do not persist price snapshots. The retired `LastOraclePrice(asset)` key is no longer written.
 
-> **Issue #729 / #981.** The staleness threshold is **configurable** via `set_oracle_config(caller, max_age, min_price)`. The default is `DEFAULT_MAX_AGE = 3600` seconds if `set_oracle_config` has not been called. Run `get_oracle_config()` on your deployed contract to confirm the active values before citing any specific threshold in an incident report.
+> **Issue #729 / #981.** The staleness threshold is **configurable** via `set_oracle_config(caller, max_age, min_price)`. The default is `DEFAULT_MAX_AGE = 3600` seconds if `set_oracle_config` has not been called or if `max_age = 0` is stored. Each asset can override the global values with `set_oracle_asset_config`; assets without a per-asset config use the global values. Run `get_oracle_config()` on your deployed contract to confirm the active values before citing any specific threshold in an incident report.
 
 ---
 
@@ -55,6 +57,8 @@ Read the error (variant name or contract error code):
 - `InvalidPrice` / `#24` → go to **Scenario C** (bad price feed)
 - `StalePrice` / `#22` → go to **Scenario B** (staleness)
 - `PriceBelowFloor` / `#25` → go to **Scenario C** (price floor breach)
+- `PriceAboveCeiling` / `#32` → go to **Scenario C** (price ceiling breach)
+- `InvalidOracleConfig` / `#33` → correct the per-asset oracle config values
 - `PriceScalingOverflow` / `#27` → go to **Scenario C** (bad decimals / feed scale)
 - Any other error → oracle is not the root cause; check pool status and contract pause state
 
@@ -74,14 +78,14 @@ Keep this output in your incident notes - it tells you the exact thresholds the 
 
 ### 2. Check oracle address on-chain
 
-There is no `get_oracle` view function exposed at the contract level. Verify by checking the oracle event history:
+There is no `get_oracle` view function exposed at the contract level. Verify by checking the oracle event history for `OracleAddressUpdated` events:
 
 ```bash
 stellar contract events \
   --contract-id $CONTRACT_ID \
   --network $NETWORK \
   --start-ledger <ledger-at-deployment>
-# Look for set_oracle invocation events
+# Look for OracleAddressUpdated events
 ```
 
 ---
@@ -280,7 +284,7 @@ stellar contract invoke \
 # Expected: (1800, 1000000000000000)
 ```
 
-`max_age = 0` in the call preserves the current value. `min_price = 0` disables the floor check entirely.
+`max_age = 0` in the call restores the default of `3600` seconds. `min_price = 0` disables the floor check entirely. Per-asset overrides can be set with `set_oracle_asset_config(caller, asset, max_age, min_price, max_price)` and removed with `clear_oracle_asset_config(caller, asset)`; `max_age = 0` in a per-asset config uses the global max age, and `max_price = 0` disables the ceiling.
 
 ---
 
@@ -298,7 +302,10 @@ stellar contract invoke \
 | Item                                            | Source                             | Notes                                                                                           |
 | ----------------------------------------------- | ---------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `set_oracle(oracle_address, caller)`            | `lib.rs`                           | Sets SEP-40 oracle address. Admin only                                                          |
-| `set_oracle_config(caller, max_age, min_price)` | `lib.rs`                           | Configures staleness threshold and price floor. Admin only. `max_age=0` preserves current value |
+| `set_oracle_config(caller, max_age, min_price)` | `lib.rs`                           | Configures staleness threshold and price floor. Admin only. `max_age=0` restores default 3600 |
+| `set_oracle_asset_config(caller, asset, max_age, min_price, max_price)` | `lib.rs` | Configures per-asset staleness and price bounds. Admin only |
+| `clear_oracle_asset_config(caller, asset)` | `lib.rs` | Removes a per-asset config so the asset uses global values. Admin only |
+| `get_oracle_asset_config(asset)` | `lib.rs` | Returns the per-asset config, if set |
 | `get_oracle_config()`                           | `lib.rs`                           | Returns `(max_age, min_price)` tuple - use to confirm active guardrail values                   |
 | `DEFAULT_MAX_AGE`                               | `oracle.rs`                        | `3600` seconds - applied when `set_oracle_config` has never been called                         |
 | `"Oracle address not configured"`               | `oracle.rs` - `get_oracle_address` | `set_oracle` not called post-deploy                                                             |

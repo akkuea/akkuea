@@ -72,6 +72,10 @@ pub enum ContractError {
     InsufficientPriceHistory = 43,
     /// Latest oracle price deviates too far from the recent price reference
     PriceDeviation = 44,
+    /// Normalized price is above the configured maximum ceiling
+    PriceAboveCeiling = 45,
+    /// Oracle guardrail configuration values are invalid
+    InvalidOracleConfig = 46,
 }
 
 pub struct AdminControl;

@@ -8,5 +8,8 @@ mod lending;
 mod property;
 
 pub use emergency::EmergencyEvents;
-pub use lending::{CollateralAdded, CollateralWithdrawn, LendingEvents, Repay};
+pub use lending::{
+    CollateralAdded, CollateralWithdrawn, LendingEvents, OracleAddressUpdated,
+    OracleAssetConfigUpdated, OracleConfigUpdated, Repay,
+};
 pub use property::PropertyEvents;

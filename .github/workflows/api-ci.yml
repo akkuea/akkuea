@@ -107,7 +107,6 @@ jobs:
       env:
         DATABASE_URL: postgresql://test:test@localhost:5432/akkuea_test
         TEST_DATABASE_URL: postgresql://test:test@localhost:5432/akkuea_test
-        JWT_SECRET: ci-test-jwt-secret-key-with-at-least-32-characters-0123456789
       run: |
         cd apps/api
         # --isolate: confirmed by diagnostic runs that the E2E tokenization

@@ -1,12 +1,23 @@
 "use client";
 
-import React, { useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { PrivyProvider, usePrivy } from "@privy-io/react-auth";
+import { Transaction } from "@stellar/stellar-sdk";
 import {
   privyProvider,
   type StellarWalletRef,
 } from "@/services/wallet/privy.provider";
 import { TIMEOUTS } from "@/lib/constants";
+import {
+  SigningPolicyAllowed,
+  validateSigningPolicy,
+} from "@/lib/privy-sign-policy";
 
 interface LinkedAccountLike {
   type: string;
@@ -82,7 +93,34 @@ async function signStellarTransaction(
   address: string,
   txXdr: string,
   networkPassphrase: string,
+  onConfirm?: (summary: SigningPolicyAllowed) => Promise<boolean>,
 ): Promise<string> {
+  // Preflight: decode and validate the transaction locally so the user can
+  // review what they are about to sign. Uses the same module as the server.
+  let summary: SigningPolicyAllowed | undefined;
+  try {
+    const tx = new Transaction(txXdr, networkPassphrase);
+    const result = validateSigningPolicy(tx);
+    if (!result.ok) {
+      throw new Error(result.reason);
+    }
+    summary = result;
+  } catch (e) {
+    if (e instanceof Error) {
+      throw new Error(e.message);
+    }
+    throw new Error("Invalid transaction.");
+  }
+
+  // Client-side confirmation: the user reviews the decoded summary before
+  // anything is sent to the signing route.
+  if (onConfirm) {
+    const confirmed = await onConfirm(summary);
+    if (!confirmed) {
+      throw new Error("Signing cancelled by user.");
+    }
+  }
+
   const accessToken = await getAccessToken();
   if (!accessToken) {
     throw new Error("Not authenticated with Privy");
@@ -116,6 +154,15 @@ function PrivyBridge() {
   const { login, logout, authenticated, ready, getAccessToken, user } =
     usePrivy();
   const authWaiters = useRef<AuthWaiter[]>([]);
+  const [confirmation, setConfirmation] = useState<{
+    resolve: (value: string) => void;
+    reject: (reason?: unknown) => void;
+    walletId: string;
+    address: string;
+    txXdr: string;
+    networkPassphrase: string;
+    summary: SigningPolicyAllowed;
+  } | null>(null);
   const privyStateRef = useRef({
     login,
     logout,
@@ -145,21 +192,64 @@ function PrivyBridge() {
   }, []);
 
   const wireStellarWallet = useCallback((wallet: StellarWalletRef) => {
-    const { login, logout, getAccessToken } = privyStateRef.current;
+    const { login, logout } = privyStateRef.current;
     privyProvider.setPrivyInterface({
       connect: () => Promise.resolve(login()),
       disconnect: logout,
       getAddress: () => wallet.address,
       signTransaction: (txXdr, networkPassphrase) =>
-        signStellarTransaction(
-          getAccessToken,
-          wallet.id,
-          wallet.address,
-          txXdr,
-          networkPassphrase,
-        ),
+        new Promise<string>((resolve, reject) => {
+          // Decode the summary so the confirmation dialog can render it.
+          let summary: SigningPolicyAllowed;
+          try {
+            const tx = new Transaction(txXdr, networkPassphrase);
+            const result = validateSigningPolicy(tx);
+            if (!result.ok) {
+              reject(new Error(result.reason));
+              return;
+            }
+            summary = result;
+          } catch {
+            reject(new Error("Invalid transaction."));
+            return;
+          }
+          setConfirmation({
+            resolve,
+            reject,
+            walletId: wallet.id,
+            address: wallet.address,
+            txXdr,
+            networkPassphrase,
+            summary,
+          });
+        }),
     });
   }, []);
+
+  const handleConfirm = useCallback(async () => {
+    if (!confirmation) return;
+    const { resolve, reject, walletId, address, txXdr, networkPassphrase } =
+      confirmation;
+    setConfirmation(null);
+    try {
+      const signedXdr = await signStellarTransaction(
+        () => Promise.resolve(getAccessToken()),
+        walletId,
+        address,
+        txXdr,
+        networkPassphrase,
+      );
+      resolve(signedXdr);
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  }, [confirmation, getAccessToken]);
+
+  const handleCancel = useCallback(() => {
+    if (!confirmation) return;
+    confirmation.reject(new Error("Signing cancelled by user."));
+    setConfirmation(null);
+  }, [confirmation]);
 
   // Resolve any connect() calls waiting for authentication
   useEffect(() => {
@@ -231,6 +321,67 @@ function PrivyBridge() {
       wireStellarWallet(existing);
     }
   }, [ready, authenticated, user, wireStellarWallet]);
+
+  if (confirmation) {
+    const { summary } = confirmation;
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+        <div
+          className="bg-white rounded-lg shadow-xl p-6 max-w-md w-full border"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="sign-confirm-title"
+        >
+          <h2 id="sign-confirm-title" className="text-lg font-semibold mb-2">
+            Confirm contract signature
+          </h2>
+          <p className="text-sm text-gray-600 mb-4">
+            You are about to sign a transaction with your embedded wallet. This
+            action cannot be undone.
+          </p>
+          <div className="mb-4">
+            <p className="text-xs font-medium text-gray-500 uppercase mb-1">
+              Contract
+            </p>
+            <p className="text-sm break-all">{summary.contractLabel}</p>
+          </div>
+          <div className="mb-4">
+            <p className="text-xs font-medium text-gray-500 uppercase mb-1">
+              Function
+            </p>
+            <p className="text-sm font-mono">{summary.functionName}</p>
+          </div>
+          <div className="mb-6">
+            <p className="text-xs font-medium text-gray-500 uppercase mb-1">
+              Arguments
+            </p>
+            <ul className="text-sm space-y-2">
+              {Object.entries(summary.args).map(([key, value]) => (
+                <li key={key} className="flex justify-between">
+                  <span className="text-gray-500">{key}:</span>
+                  <span className="font-mono break-all">{String(value)}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <div className="flex gap-3">
+            <button
+              onClick={handleCancel}
+              className="flex-1 px-4 py-2 text-gray-700 border border-gray-300 rounded hover:bg-gray-50 disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              onClick={handleConfirm}
+              className="flex-1 px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
+            >
+              Confirm
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return null;
 }

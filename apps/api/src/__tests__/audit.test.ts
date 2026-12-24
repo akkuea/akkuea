@@ -1,5 +1,6 @@
 import { describe, expect, it, beforeAll } from 'bun:test';
 import { Elysia } from 'elysia';
+import { getTestJwtSecret } from '../tests/helpers/jwtTestHelper';
 import { kycRoutes } from '../routes/kyc';
 import { adminRoutes } from '../routes/admin';
 import { errorHandler } from '../middleware/errorHandler';
@@ -9,7 +10,7 @@ import jwt from 'jsonwebtoken';
 
 const skipIfNoDatabase = !process.env.DATABASE_URL;
 const TEST_WALLET = 'GAUDITTESTWALLETXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX';
-const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-default-key-for-dev';
+const JWT_SECRET = getTestJwtSecret();
 const INTERNAL_KEY = process.env.INTERNAL_API_KEY || 'test-internal-api-key';
 const OPS_CREDENTIAL = process.env.OPERATIONS_BACKEND_CREDENTIAL || 'test-ops-credential';
 process.env.INTERNAL_API_KEY = INTERNAL_KEY;

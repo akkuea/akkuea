@@ -1,6 +1,7 @@
 import { describe, expect, it, beforeAll, spyOn } from 'bun:test';
 import { Elysia } from 'elysia';
 import { desc, eq } from 'drizzle-orm';
+import { getTestJwtSecret } from '../tests/helpers/jwtTestHelper';
 import { kycRoutes } from '../routes/kyc';
 import { errorHandler } from '../middleware/errorHandler';
 import { VALID_UUID } from '@akkuea/shared';
@@ -17,7 +18,7 @@ const skipIfNoDatabase = !process.env.DATABASE_URL;
 const TEST_WALLET = 'GAKYCTESTWALLETXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX';
 const NON_EXISTENT_USER_ID = crypto.randomUUID();
 const NON_EXISTENT_DOC_ID = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
-const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-default-key-for-dev';
+const JWT_SECRET = getTestJwtSecret();
 const INTERNAL_KEY = process.env.INTERNAL_API_KEY || 'test-internal-api-key';
 process.env.INTERNAL_API_KEY = INTERNAL_KEY;
 

@@ -480,6 +480,21 @@ export const pilotUuidSchema = (name: string) =>
     undefined,
   );
 
+export const MIN_JWT_SECRET_LENGTH = 32;
+export const FORBIDDEN_JWT_SECRET_PLACEHOLDER =
+  "super-secret-default-key-for-dev";
+
+export const jwtSecretSchema = z
+  .string({ error: "JWT_SECRET is required" })
+  .min(1, "JWT_SECRET is required")
+  .refine((value) => value !== FORBIDDEN_JWT_SECRET_PLACEHOLDER, {
+    message:
+      "JWT_SECRET must not use the default placeholder 'super-secret-default-key-for-dev'",
+  })
+  .refine((value) => value.trim().length >= MIN_JWT_SECRET_LENGTH, {
+    message: `JWT_SECRET must be at least ${MIN_JWT_SECRET_LENGTH} characters long`,
+  });
+
 export const apiEnvSchema = z.object({
   DATABASE_URL: z
     .string({ error: "DATABASE_URL is required" })
@@ -494,6 +509,7 @@ export const apiEnvSchema = z.object({
     .enum(["development", "production", "test"])
     .default("development"),
   LOG_LEVEL: z.enum(["debug", "info", "warn", "error"]).optional(),
+  JWT_SECRET: jwtSecretSchema,
   WEBHOOK_SECRET: z
     .string({ error: "WEBHOOK_SECRET is required" })
     .min(1, "WEBHOOK_SECRET is required"),

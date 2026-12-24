@@ -1,11 +1,12 @@
 import { describe, test, expect, spyOn, beforeEach, afterEach } from 'bun:test';
 import { Elysia } from 'elysia';
+import { getTestJwtSecret } from './helpers/jwtTestHelper';
 import { errorHandler } from '../middleware/errorHandler';
 import { notificationRoutes } from '../routes/notifications';
 import { NotificationService } from '../services/NotificationService';
 import jwt from 'jsonwebtoken';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-default-key-for-dev';
+const JWT_SECRET = getTestJwtSecret();
 const TEST_USER_ID = '00000000-0000-0000-0000-000000000001';
 const TEST_WALLET = 'GCVCMAB2RFWXYUOURL7XY3MW6LZUK6FQ5T6E7UFRHH4Y6OL43WER4QYF';
 

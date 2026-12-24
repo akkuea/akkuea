@@ -30,6 +30,7 @@ const VALID_API_ENV = {
   PORT: "3001",
   NODE_ENV: "development",
   LOG_LEVEL: "info",
+  JWT_SECRET: "0123456789abcdef0123456789abcdef",
   WEBHOOK_SECRET: "0123456789abcdef0123456789abcdef",
   OPERATIONS_BACKEND_CREDENTIAL: "0123456789abcdef0123456789abcdef",
   OPERATIONS_ALLOWED_WALLETS: "*",
@@ -155,6 +156,27 @@ describe("Environment Validation Module", () => {
       } catch (err) {
         const error = err as EnvValidationError;
         expect(error.message).toContain("STELLAR_SEP40_ORACLE_CONTRACT_ID");
+      }
+    });
+
+    it("fails when JWT_SECRET is missing, too short, or uses the legacy default placeholder", () => {
+      const missingJwtEnv = { ...VALID_API_ENV };
+      delete (missingJwtEnv as Record<string, string | undefined>).JWT_SECRET;
+      expect(() => validateApiEnv(missingJwtEnv)).toThrow(EnvValidationError);
+
+      for (const badSecret of [
+        "too-short-secret",
+        "   short-after-trim   ",
+        "super-secret-default-key-for-dev",
+      ]) {
+        expect(() =>
+          validateApiEnv({ ...VALID_API_ENV, JWT_SECRET: badSecret }),
+        ).toThrow(EnvValidationError);
+        try {
+          validateApiEnv({ ...VALID_API_ENV, JWT_SECRET: badSecret });
+        } catch (err) {
+          expect((err as EnvValidationError).message).toContain("JWT_SECRET");
+        }
       }
     });
 

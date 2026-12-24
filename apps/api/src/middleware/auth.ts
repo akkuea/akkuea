@@ -1,8 +1,7 @@
 import { Elysia } from 'elysia';
 import { jwt } from '@elysiajs/jwt';
+import { getJwtSecret } from '../config/jwt';
 import { ApiError } from '../errors/ApiError';
-
-const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-default-key-for-dev';
 
 /**
  * The shape of context properties derived by authPlugin.
@@ -16,7 +15,7 @@ export const authPlugin = new Elysia()
   .use(
     jwt({
       name: 'jwt',
-      secret: JWT_SECRET,
+      secret: getJwtSecret(),
     }),
   )
   .derive({ as: 'global' }, ({ jwt, headers }) => {

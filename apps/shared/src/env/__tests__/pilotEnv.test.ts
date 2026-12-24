@@ -21,6 +21,7 @@ function breakChecksum(key: string): string {
 
 const BASE_API_ENV: Record<string, string | undefined> = {
   DATABASE_URL: "postgresql://user:password@localhost:5432/akkuea_defi",
+  JWT_SECRET: "0123456789abcdef0123456789abcdef",
   WEBHOOK_SECRET: "0123456789abcdef0123456789abcdef",
   OPERATIONS_BACKEND_CREDENTIAL: "0123456789abcdef0123456789abcdef",
   LIQUIDATOR_API_KEY: "0123456789abcdef0123456789abcdef",

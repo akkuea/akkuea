@@ -236,7 +236,7 @@ All the following routes require a valid JWT in the `Authorization` header:
 
 ### Recommendations for Production
 
-1. **Set `JWT_SECRET`** - The default development secret must be replaced with a cryptographically strong random value via the `JWT_SECRET` environment variable
+1. **Set `JWT_SECRET`** - `JWT_SECRET` is required in every environment (minimum 32 characters, no fallback default). Generate a cryptographically strong random secret (for example, `openssl rand -hex 32`)
 2. **Use HTTPS** - JWTs are bearer tokens; transmit them only over TLS
 3. **Token rotation** - Consider implementing refresh tokens for long-lived sessions
 4. **Challenge store** - The current in-memory store does not survive restarts. For multi-instance deployments, use Redis or a similar shared store
@@ -245,6 +245,6 @@ All the following routes require a valid JWT in the `Authorization` header:
 
 ## Environment Variables
 
-| Variable     | Default                            | Description                                                     |
-| ------------ | ---------------------------------- | --------------------------------------------------------------- |
-| `JWT_SECRET` | `super-secret-default-key-for-dev` | Secret key for signing JWTs. **Must** be changed in production. |
+| Variable     | Default            | Description                                                                                   |
+| ------------ | ------------------ | --------------------------------------------------------------------------------------------- |
+| `JWT_SECRET` | None *(required)*  | Secret key for signing and verifying session JWTs (at least 32 characters; validated at boot) |

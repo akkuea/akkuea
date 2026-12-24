@@ -10,6 +10,7 @@ import { describe, test, expect, beforeEach, afterEach, mock } from 'bun:test';
 import Elysia from 'elysia';
 import jwt from 'jsonwebtoken';
 import { Keypair } from '@stellar/stellar-sdk';
+import { getTestJwtSecret } from './helpers/jwtTestHelper';
 import { db } from '../db';
 import { whitelistRoutes } from '../routes/whitelist';
 import { errorHandler } from '../middleware/errorHandler';
@@ -38,7 +39,7 @@ const TEST_CLIENT_HEADER = 'x-ratelimit-test-client';
  */
 setClientAddressResolverForTesting((context) => context.request.headers.get(TEST_CLIENT_HEADER));
 
-const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-default-key-for-dev';
+const JWT_SECRET = getTestJwtSecret();
 
 // Setup a minimal app for testing routes
 import { internalOperationsRoutes } from '../routes/internalOperations';

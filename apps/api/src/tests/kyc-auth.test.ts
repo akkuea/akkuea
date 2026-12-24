@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { Elysia } from 'elysia';
 import jwt from 'jsonwebtoken';
+import { getTestJwtSecret } from './helpers/jwtTestHelper';
 import { KYCController } from '../controllers/KYCController';
 import { errorHandler } from '../middleware/errorHandler';
 import { kycRoutes } from '../routes/kyc';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-default-key-for-dev';
+const JWT_SECRET = getTestJwtSecret();
 const USER_A = '00000000-0000-0000-0000-000000000001';
 const USER_B = '00000000-0000-0000-0000-000000000002';
 const DOC_ID = '00000000-0000-0000-0000-000000000003';

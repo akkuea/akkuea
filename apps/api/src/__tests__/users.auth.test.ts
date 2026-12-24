@@ -2,12 +2,13 @@ import { describe, expect, it, beforeEach, afterEach, spyOn } from 'bun:test';
 import { Elysia } from 'elysia';
 import { jwt } from '@elysiajs/jwt';
 import jsonwebtoken from 'jsonwebtoken';
+import { getTestJwtSecret } from '../tests/helpers/jwtTestHelper';
 import { userRoutes } from '../routes/users';
 import { userRepository } from '../repositories/UserRepository';
 import { errorHandler } from '../middleware/errorHandler';
 import type { User } from '../db/schema';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-default-key-for-dev';
+const JWT_SECRET = getTestJwtSecret();
 
 const WALLET_A = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2T';
 const WALLET_B = 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';

@@ -2,6 +2,7 @@ import { Elysia } from 'elysia';
 import { z } from 'zod';
 import { jwt } from '@elysiajs/jwt';
 import { validate, rateLimit } from '../middleware';
+import { getJwtSecret } from '../config/jwt';
 import { AuthController } from '../controllers/AuthController';
 
 const challengeSchema = z.object({
@@ -21,10 +22,8 @@ const sessionSchema = z.object({
   signature: z.string().min(1).max(88),
 });
 
-const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-default-key-for-dev';
-
 export const authRoutes = new Elysia({ prefix: '/auth' })
-  .use(jwt({ name: 'jwt', secret: JWT_SECRET }))
+  .use(jwt({ name: 'jwt', secret: getJwtSecret() }))
   // POST /auth/challenge - Get a nonce to sign
   .group('', (app) =>
     app

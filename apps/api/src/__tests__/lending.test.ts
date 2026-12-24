@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Elysia } from 'elysia';
 import { and, eq, sql } from 'drizzle-orm';
+import { getTestJwtSecret } from '../tests/helpers/jwtTestHelper';
 import { lendingRoutes } from '../routes/lending';
 import { errorHandler } from '../middleware/errorHandler';
 import {
@@ -219,7 +220,7 @@ describe('Lending Routes', () => {
     it('should return 403 for a user JWT without the operations key', async () => {
       const validToken = jwt.sign(
         { id: VALID_UUID, walletAddress: VALID_STELLAR_ADDRESS },
-        process.env.JWT_SECRET || 'super-secret-default-key-for-dev',
+        getTestJwtSecret(),
       );
 
       const response = await app.handle(
@@ -286,7 +287,7 @@ describe('Lending Routes', () => {
     it('should reject invalid amount', async () => {
       const validToken = jwt.sign(
         { id: VALID_UUID, walletAddress: VALID_STELLAR_ADDRESS },
-        process.env.JWT_SECRET || 'super-secret-default-key-for-dev',
+        getTestJwtSecret(),
       );
 
       const response = await app.handle(
@@ -337,7 +338,7 @@ describe('Lending Routes', () => {
     it('should reject a G account as collateral asset with 400', async () => {
       const validToken = jwt.sign(
         { id: VALID_UUID, walletAddress: VALID_STELLAR_ADDRESS },
-        process.env.JWT_SECRET || 'super-secret-default-key-for-dev',
+        getTestJwtSecret(),
       );
       const response = await app.handle(
         new Request(`http://localhost/lending/pools/${VALID_UUID}/borrow`, {
@@ -361,7 +362,7 @@ describe('Lending Routes', () => {
     it('should reject a malformed contract ID with 400', async () => {
       const validToken = jwt.sign(
         { id: VALID_UUID, walletAddress: VALID_STELLAR_ADDRESS },
-        process.env.JWT_SECRET || 'super-secret-default-key-for-dev',
+        getTestJwtSecret(),
       );
       const response = await app.handle(
         new Request(`http://localhost/lending/pools/${VALID_UUID}/borrow`, {
@@ -385,7 +386,7 @@ describe('Lending Routes', () => {
     it('should reject invalid body', async () => {
       const validToken = jwt.sign(
         { id: VALID_UUID, walletAddress: VALID_STELLAR_ADDRESS },
-        process.env.JWT_SECRET || 'super-secret-default-key-for-dev',
+        getTestJwtSecret(),
       );
       const response = await app.handle(
         new Request(`http://localhost/lending/pools/${VALID_UUID}/borrow`, {
@@ -650,7 +651,7 @@ describe.skipIf(!process.env.DATABASE_URL)('Lending Integration Tests (DB requir
 
     testToken = jwt.sign(
       { id: testUserId, walletAddress: VALID_STELLAR_ADDRESS },
-      process.env.JWT_SECRET || 'super-secret-default-key-for-dev',
+      getTestJwtSecret(),
     );
   });
 
@@ -833,7 +834,7 @@ describe.skipIf(!process.env.DATABASE_URL)('Lending Integration Tests (DB requir
   });
 
   describe('Deposit upsert, withdrawal balance/concurrency/precision, idempotency, and migration', () => {
-    const JWT_SECRET = process.env.JWT_SECRET || 'super-secret-default-key-for-dev';
+    const JWT_SECRET = getTestJwtSecret();
 
     async function createIsolatedPoolAndUser(suffix: string) {
       const wallet = `G${crypto.randomUUID().replace(/-/g, '').toUpperCase().padEnd(55, suffix)}`;

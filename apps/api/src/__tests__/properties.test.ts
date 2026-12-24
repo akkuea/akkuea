@@ -1,3 +1,4 @@
+import { getTestJwtSecret } from '../test-helpers/jwt';
 import { describe, expect, it, beforeAll, afterAll } from 'bun:test';
 import { Elysia } from 'elysia';
 import { propertyRoutes } from '../routes/properties';
@@ -21,10 +22,7 @@ describe.skipIf(skipIfNoDatabase)('Property Routes Integration Tests', () => {
     if (!skipIfNoDatabase) {
       await userRepository.getOrCreateByWallet(TEST_WALLET);
     }
-    testToken = jwt.sign(
-      { id: VALID_UUID, walletAddress: TEST_WALLET },
-      process.env.JWT_SECRET || 'super-secret-default-key-for-dev',
-    );
+    testToken = jwt.sign({ id: VALID_UUID, walletAddress: TEST_WALLET }, getTestJwtSecret());
   });
 
   afterAll(() => {

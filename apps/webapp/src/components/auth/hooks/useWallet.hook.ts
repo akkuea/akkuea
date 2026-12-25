@@ -3,7 +3,11 @@
 import { useCallback, useEffect, useMemo } from "react";
 import { Networks } from "@creit.tech/stellar-wallets-kit";
 import { useAuthenticationStore } from "../store/data/slices/authentication.slice";
-import { initializeWalletKit, getWalletKit } from "../constant/walletKit";
+import {
+  initializeWalletKit,
+  getWalletKit,
+  isUnsupportedGetNetworkError,
+} from "../constant/walletKit";
 import {
   canSignAuthEntries,
   canSignMessages,
@@ -42,20 +46,10 @@ function isUnsupportedSignMessageError(error: unknown): boolean {
  */
 const SESSION_CHECK_TIMEOUT_MS = 3000;
 
-/**
- * True when a wallet module rejected `getNetwork()` only because it has no
- * such capability (Albedo, xBull, Lobstr, Rabet, Hana, hardware wallets).
- * The kit reuses code -3 for "no wallet selected", which is a lost session,
- * so the method name in the message is what tells the two apart.
- */
-function isUnsupportedGetNetworkError(error: unknown): boolean {
-  if (typeof error !== "object" || error === null) return false;
-  const { code, message } = error as { code?: unknown; message?: unknown };
-  return (
-    code === -3 &&
-    typeof message === "string" &&
-    /not support.*getNetwork/i.test(message)
-  );
+let startupRestoreCompleted = false;
+
+export function resetStartupRestore(): void {
+  startupRestoreCompleted = false;
 }
 
 /**
@@ -275,6 +269,41 @@ export const useWallet = () => {
     } else {
       clearStoredAuthSession();
     }
+
+    const restorePersistedKitSession = () => {
+      if (startupRestoreCompleted) return;
+      startupRestoreCompleted = true;
+
+      const state = useAuthenticationStore.getState();
+      if (!state.isConnected || !state.address || !state.selectedWalletId) {
+        return;
+      }
+      const provider = walletRegistry.get(state.selectedWalletId);
+      if (!(provider instanceof StellarWalletsKitProvider)) return;
+      if (provider.isConnected) return;
+
+      const expectedNetwork =
+        state.network === "mainnet" ? Networks.PUBLIC : Networks.TESTNET;
+      const expectedAddress = state.address;
+
+      void provider
+        .restore(expectedNetwork, expectedAddress)
+        .then((restored) => {
+          if (!restored) {
+            clearStoredAuthSession();
+            markReauthNeeded(false);
+            useAuthenticationStore.getState().resetSession();
+          }
+        });
+    };
+
+    if (useAuthenticationStore.persist.hasHydrated()) {
+      restorePersistedKitSession();
+    } else {
+      return useAuthenticationStore.persist.onFinishHydration(
+        restorePersistedKitSession,
+      );
+    }
   }, []);
 
   /**
@@ -413,19 +442,18 @@ export const useWallet = () => {
       if (!kit) return;
 
       try {
-        const [{ address: currentAddress }, { networkPassphrase }] =
-          await Promise.all([kit.getAddress(), kit.getNetwork()]);
+        const { address: currentAddress } = await kit.fetchAddress();
+        if (currentAddress !== address) {
+          clearStoredAuthSession();
+          useAuthenticationStore.getState().triggerReconnectionPrompt();
+          return;
+        }
 
+        const { networkPassphrase } = await kit.getNetwork();
         const expectedPassphrase =
           network === "mainnet" ? Networks.PUBLIC : Networks.TESTNET;
 
-        if (
-          currentAddress !== address ||
-          networkPassphrase !== expectedPassphrase
-        ) {
-          if (currentAddress !== address) {
-            clearStoredAuthSession();
-          }
+        if (networkPassphrase !== expectedPassphrase) {
           useAuthenticationStore.getState().triggerReconnectionPrompt();
         }
       } catch (error) {
@@ -662,20 +690,52 @@ export const useWallet = () => {
     : false;
 
   /**
-   * Re-invokes whichever connect path established the current session
-   * (registry provider vs. legacy raw-kit connect) using the id already saved
-   * in the store. Note: for the Stellar Wallets Kit this still opens its
-   * selection modal - the kit has no headless "resume session" API.
+   * Reconnects the active wallet session. For Stellar Wallets Kit sessions,
+   * tries a headless `restore()` first using the kit's persisted module and
+   * opens the selection modal only if restoring fails.
    */
   const reconnect = useCallback(async () => {
     const provider = store.selectedWalletId
       ? walletRegistry.get(store.selectedWalletId)
       : undefined;
+    const kitProvider =
+      provider instanceof StellarWalletsKitProvider
+        ? provider
+        : !provider
+          ? walletRegistry
+              .getAll()
+              .find(
+                (p): p is StellarWalletsKitProvider =>
+                  p instanceof StellarWalletsKitProvider,
+              )
+          : undefined;
 
-    if (provider) {
-      await connectWith(provider.id);
-    } else {
-      await connect();
+    let restoredHeadlessly = false;
+    if (kitProvider && store.address) {
+      const expectedNetwork =
+        store.network === "mainnet" ? Networks.PUBLIC : Networks.TESTNET;
+      restoredHeadlessly = await kitProvider.restore(
+        expectedNetwork,
+        store.address,
+      );
+      if (restoredHeadlessly) {
+        store.setSelectedWalletId(kitProvider.id);
+        store.setIsConnected(true);
+        const result = await fetchBalance(store.address, store.network);
+        applyBalanceResult(result, store);
+        const existingSession = getStoredAuthSession();
+        if (!existingSession || existingSession.address !== store.address) {
+          await authenticateSession(store.address, kitProvider, store.network);
+        }
+      }
+    }
+
+    if (!restoredHeadlessly) {
+      if (provider) {
+        await connectWith(provider.id);
+      } else {
+        await connect();
+      }
     }
 
     // The legacy connect() path resolves even when the user closes the
@@ -697,7 +757,7 @@ export const useWallet = () => {
         store.triggerReconnectionPrompt(pendingAction);
       }
     }
-  }, [store, connect, connectWith]);
+  }, [store, connect, connectWith, authenticateSession]);
 
   return {
     address: store.address,

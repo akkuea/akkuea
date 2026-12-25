@@ -27,3 +27,17 @@ export const getWalletKit = (): typeof StellarWalletsKit | null => {
 export const resetWalletKit = (): void => {
   initialized = false;
 };
+
+/**
+ * True when a wallet module rejected `getNetwork()` only because it has no
+ * such capability (Albedo, xBull, Lobstr, Rabet, Hana, hardware wallets).
+ */
+export function isUnsupportedGetNetworkError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const { code, message } = error as { code?: unknown; message?: unknown };
+  return (
+    code === -3 &&
+    typeof message === "string" &&
+    /not support.*getNetwork/i.test(message)
+  );
+}

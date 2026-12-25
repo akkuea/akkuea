@@ -35,6 +35,13 @@ fn setup() -> Setup<'static> {
     let admin = Address::generate(&env);
     let contract = env.register(PropertyTokenContract, (&admin,));
     let client = PropertyTokenContractClient::new(&env, &contract);
+    crate::test::list_property_for_shares(
+        &client,
+        &admin,
+        PROPERTY_ID,
+        100_000,
+        &Address::generate(&env),
+    );
     Setup {
         alice: Address::generate(&env),
         bob: Address::generate(&env),
@@ -43,6 +50,18 @@ fn setup() -> Setup<'static> {
         admin,
         client,
     }
+}
+
+fn refresh_listing(s: &Setup) {
+    s.env.as_contract(&s.contract, || {
+        use crate::storage::property::{self, PropertyMetadata};
+        let metadata = PropertyMetadata::load(&s.env, PROPERTY_ID).unwrap();
+        metadata.save(&s.env);
+        property::set_verified(&s.env, PROPERTY_ID, true);
+        property::set_available_shares(&s.env, PROPERTY_ID, 100_000);
+        property::set_price_per_share(&s.env, PROPERTY_ID, 1_000_000);
+        property::set_payment_token(&s.env, PROPERTY_ID, &Address::generate(&s.env));
+    });
 }
 
 fn persistent_ttl(s: &Setup, key: &StorageKey) -> u32 {
@@ -271,6 +290,7 @@ fn state_changing_calls_extend_the_instance() {
     // registry check rejects recipients it has not approved.
     let calls: [(&str, &dyn Fn()); 6] = [
         ("mint_shares", &|| {
+            refresh_listing(&s);
             s.client.mint_shares(&s.admin, &PROPERTY_ID, &s.alice, &100)
         }),
         ("approve", &|| {
@@ -310,14 +330,12 @@ fn state_changing_calls_extend_the_instance() {
 #[test]
 fn the_instance_survives_far_past_the_constructor_window() {
     let s = setup();
-    // The constructor extended the instance by ~30 days; run well past that
-    // with only an ordinary call to keep it alive.
-    s.env.ledger().set_sequence_number(500_000);
+    let near_expiry = instance_ttl(&s).saturating_sub(TTL_THRESHOLD) + 10;
+    s.env.ledger().set_sequence_number(near_expiry);
+    refresh_listing(&s);
     s.client.approve(&s.alice, &s.bob, &PROPERTY_ID, &1);
-    s.env.ledger().set_sequence_number(1_000_000);
+    s.env.ledger().set_sequence_number(near_expiry + 500_000);
 
-    // The ordinary call re-armed the instance at 500_000, so it is still live
-    // at 1_000_000 (the constructor window alone ended at ~518_400).
     assert_eq!(instance_ttl(&s), TTL_EXTEND_TO - 500_000);
 
     // Admin, pause state and config are still readable: the instance is live.

@@ -1,5 +1,9 @@
 import { StellarWalletsKit, Networks } from "@creit.tech/stellar-wallets-kit";
-import { defaultModules } from "@creit.tech/stellar-wallets-kit/modules/utils";
+import {
+  getWalletKit,
+  initializeWalletKit,
+  isUnsupportedGetNetworkError,
+} from "@/components/auth/constant/walletKit";
 import type { AuthEntrySigningProvider, MessageSigningProvider } from "./types";
 
 export class StellarWalletsKitProvider
@@ -8,7 +12,6 @@ export class StellarWalletsKitProvider
   readonly id = "stellar-wallets-kit";
   readonly name = "Stellar Wallet";
 
-  private initialized = false;
   private _isConnected = false;
 
   get isConnected(): boolean {
@@ -16,15 +19,7 @@ export class StellarWalletsKitProvider
   }
 
   private getKit(network: Networks): typeof StellarWalletsKit {
-    if (!this.initialized) {
-      StellarWalletsKit.init({
-        network,
-        selectedWalletId: undefined,
-        modules: defaultModules(),
-      });
-      this.initialized = true;
-    }
-    return StellarWalletsKit;
+    return initializeWalletKit(network);
   }
 
   async connect(
@@ -42,8 +37,49 @@ export class StellarWalletsKitProvider
     }
   }
 
+  async restore(
+    network: Networks = Networks.TESTNET,
+    expectedAddress?: string,
+  ): Promise<boolean> {
+    const kit = this.getKit(network);
+    try {
+      const selectedModule = kit.selectedModule;
+      if (!selectedModule) {
+        this._isConnected = false;
+        return false;
+      }
+      const targetAddress = expectedAddress ?? (await kit.getAddress()).address;
+      const { address } = await kit.fetchAddress();
+      if (!address || address !== targetAddress) {
+        this._isConnected = false;
+        return false;
+      }
+      try {
+        const { networkPassphrase } = await kit.getNetwork();
+        if (networkPassphrase !== network) {
+          this._isConnected = false;
+          return false;
+        }
+      } catch (error) {
+        if (!isUnsupportedGetNetworkError(error)) {
+          this._isConnected = false;
+          return false;
+        }
+      }
+      this._isConnected = true;
+      return true;
+    } catch {
+      this._isConnected = false;
+      return false;
+    }
+  }
+
   async disconnect(): Promise<void> {
     this._isConnected = false;
+    const kit = getWalletKit() ?? StellarWalletsKit;
+    if (typeof kit.disconnect === "function") {
+      await kit.disconnect();
+    }
   }
 
   /**
@@ -112,9 +148,9 @@ export class StellarWalletsKitProvider
   }
 
   private requireInitializedKit(): typeof StellarWalletsKit {
-    if (!this.initialized) {
+    if (!this._isConnected) {
       throw new Error("Stellar wallet is not connected. Call connect() first.");
     }
-    return StellarWalletsKit;
+    return getWalletKit() ?? StellarWalletsKit;
   }
 }

@@ -30,14 +30,30 @@ interface MockKit {
   authModal: () => Promise<{ address: string }>;
   selectedModule: { productId: string };
   getAddress: () => Promise<{ address: string }>;
+  fetchAddress: () => Promise<{ address: string }>;
   getNetwork: () => Promise<{ networkPassphrase: string }>;
+  disconnect: () => Promise<void>;
+  signTransaction?: (
+    xdr: string,
+    opts?: { networkPassphrase?: string },
+  ) => Promise<{ signedTxXdr: string }>;
 }
 
 let mockKit: MockKit | null = null;
 
 mock.module("../../constant/walletKit", () => ({
-  initializeWalletKit: () => {},
+  initializeWalletKit: () => mockKit,
   getWalletKit: () => mockKit,
+  resetWalletKit: () => {},
+  isUnsupportedGetNetworkError: (error: unknown) => {
+    if (typeof error !== "object" || error === null) return false;
+    const { code, message } = error as { code?: unknown; message?: unknown };
+    return (
+      code === -3 &&
+      typeof message === "string" &&
+      /not support.*getNetwork/i.test(message)
+    );
+  },
 }));
 
 const fetchBalanceMock = mock(() =>
@@ -55,7 +71,9 @@ mock.module("@/lib/stellar", () => ({
 // barrel itself. A cache-busting query string forces a fresh module load
 // that isn't subject to that stale resolution.
 const freshWalletHookSpecifier: string = "../useWallet.hook.ts?fresh-import";
-const { useWallet } = await import(freshWalletHookSpecifier);
+const { useWallet, resetStartupRestore } = await import(
+  freshWalletHookSpecifier
+);
 const { useAuthenticationStore } =
   await import("../../store/data/slices/authentication.slice");
 const { walletRegistry, StellarWalletsKitProvider } =
@@ -84,7 +102,9 @@ function resetStore() {
 function makeMockKit(overrides: Partial<MockKit> = {}): MockKit {
   return {
     getAddress: async () => ({ address: "GADDRESSRECONNECTED" }),
+    fetchAddress: async () => ({ address: "GADDRESSRECONNECTED" }),
     getNetwork: async () => ({ networkPassphrase: TEST_NETWORK_PASSPHRASE }),
+    disconnect: async () => {},
     selectedModule: { productId: "freighter" },
     authModal: async () => {
       throw { code: -1, message: "The user closed the modal." };
@@ -1365,5 +1385,194 @@ describe("useWallet - API sign-in flow", () => {
     } finally {
       getSpy.mockRestore();
     }
+  });
+});
+
+describe("useWallet - startup session restore and focus fetchAddress", () => {
+  let getSpy: ReturnType<typeof spyOn> | null = null;
+  let getAllSpy: ReturnType<typeof spyOn> | null = null;
+
+  beforeEach(() => {
+    resetStore();
+    resetStartupRestore();
+    mockKit = null;
+    fetchBalanceMock.mockClear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    getSpy?.mockRestore();
+    getAllSpy?.mockRestore();
+    getSpy = null;
+    getAllSpy = null;
+  });
+
+  function registerFreshKitProvider() {
+    const provider = new StellarWalletsKitProvider();
+    getSpy = spyOn(walletRegistry, "get").mockImplementation((id: string) =>
+      id === provider.id ? provider : undefined,
+    );
+    getAllSpy = spyOn(walletRegistry, "getAll").mockReturnValue([provider]);
+    return provider;
+  }
+
+  it("keeps a persisted kit session on startup when restore succeeds and signs without opening the picker", async () => {
+    const provider = registerFreshKitProvider();
+    const authModal = mock(async () => ({ address: "GPICKER" }));
+    const signTransaction = mock(async () => ({ signedTxXdr: "signed-xdr" }));
+    mockKit = makeMockKit({
+      fetchAddress: async () => ({ address: "GPERSISTED" }),
+      getNetwork: async () => ({ networkPassphrase: TEST_NETWORK_PASSPHRASE }),
+      authModal,
+      signTransaction,
+    });
+
+    useAuthenticationStore.setState({
+      address: "GPERSISTED",
+      isConnected: true,
+      selectedWalletId: "stellar-wallets-kit",
+      network: "testnet",
+    });
+
+    const { result } = renderHook(() => useWallet());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(provider.isConnected).toBe(true);
+    expect(useAuthenticationStore.getState().isConnected).toBe(true);
+    expect(useAuthenticationStore.getState().address).toBe("GPERSISTED");
+
+    let signed = "";
+    await act(async () => {
+      signed = await result.current.signTransaction(
+        "raw-xdr",
+        TEST_NETWORK_PASSPHRASE,
+      );
+    });
+    expect(signed).toBe("signed-xdr");
+    expect(authModal).not.toHaveBeenCalled();
+    expect(signTransaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears a persisted kit session on startup when the wallet is locked or mismatched", async () => {
+    const provider = registerFreshKitProvider();
+    mockKit = makeMockKit({
+      fetchAddress: async () => {
+        throw new Error("Extension locked");
+      },
+    });
+
+    useAuthenticationStore.setState({
+      address: "GPERSISTED",
+      isConnected: true,
+      selectedWalletId: "stellar-wallets-kit",
+      network: "testnet",
+    });
+
+    renderHook(() => useWallet());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(provider.isConnected).toBe(false);
+    const state = useAuthenticationStore.getState();
+    expect(state.isConnected).toBe(false);
+    expect(state.address).toBeNull();
+    expect(state.selectedWalletId).toBeNull();
+  });
+});
+
+describe("useWallet - focus probe fetchAddress and headless reconnect", () => {
+  let getSpy: ReturnType<typeof spyOn> | null = null;
+  let getAllSpy: ReturnType<typeof spyOn> | null = null;
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    resetStore();
+    resetStartupRestore();
+    mockKit = null;
+    fetchBalanceMock.mockClear();
+    globalThis.fetch = mock(async () => {
+      throw new Error("no API in this test");
+    }) as unknown as typeof fetch;
+  });
+
+  afterEach(() => {
+    cleanup();
+    getSpy?.mockRestore();
+    getAllSpy?.mockRestore();
+    getSpy = null;
+    getAllSpy = null;
+    globalThis.fetch = originalFetch;
+  });
+
+  it("uses fetchAddress on window focus and triggers reconnection prompt when locked", async () => {
+    const provider = new StellarWalletsKitProvider();
+    getSpy = spyOn(walletRegistry, "get").mockImplementation((id: string) =>
+      id === provider.id ? provider : undefined,
+    );
+    let locked = false;
+    const getAddress = mock(async () => ({ address: "GPERSISTED" }));
+    const fetchAddress = mock(async () => {
+      if (locked) throw new Error("Extension locked");
+      return { address: "GPERSISTED" };
+    });
+    mockKit = makeMockKit({ getAddress, fetchAddress });
+
+    useAuthenticationStore.setState({
+      address: "GPERSISTED",
+      isConnected: true,
+      selectedWalletId: "stellar-wallets-kit",
+      network: "testnet",
+    });
+
+    renderHook(() => useWallet());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(useAuthenticationStore.getState().isWalletDisconnected).toBe(false);
+
+    locked = true;
+    await act(async () => {
+      window.dispatchEvent(new window.Event("focus"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(fetchAddress.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(getAddress).not.toHaveBeenCalled();
+    expect(useAuthenticationStore.getState().isWalletDisconnected).toBe(true);
+  });
+
+  it("reconnect() restores headlessly without opening authModal when wallet answers", async () => {
+    const provider = new StellarWalletsKitProvider();
+    getSpy = spyOn(walletRegistry, "get").mockImplementation((id: string) =>
+      id === provider.id ? provider : undefined,
+    );
+    getAllSpy = spyOn(walletRegistry, "getAll").mockReturnValue([provider]);
+    const authModal = mock(async () => ({ address: "GPICKER" }));
+    mockKit = makeMockKit({
+      fetchAddress: async () => ({ address: "GPERSISTED" }),
+      getNetwork: async () => ({ networkPassphrase: TEST_NETWORK_PASSPHRASE }),
+      authModal,
+    });
+
+    useAuthenticationStore.setState({
+      address: "GPERSISTED",
+      isConnected: true,
+      isWalletDisconnected: true,
+      selectedWalletId: "stellar-wallets-kit",
+      network: "testnet",
+    });
+
+    const { result } = renderHook(() => useWallet());
+    await act(async () => {
+      await result.current.reconnect();
+    });
+
+    expect(authModal).not.toHaveBeenCalled();
+    expect(provider.isConnected).toBe(true);
+    expect(useAuthenticationStore.getState().isWalletDisconnected).toBe(false);
+    expect(useAuthenticationStore.getState().isConnected).toBe(true);
   });
 });

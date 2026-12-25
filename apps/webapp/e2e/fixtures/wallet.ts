@@ -41,7 +41,21 @@ export async function mockConnectedWallet(
           version: 2,
         }),
       );
+      window.localStorage.setItem(
+        "@StellarWalletsKit/selectedModuleId",
+        "hana",
+      );
+      window.localStorage.setItem("@StellarWalletsKit/activeAddress", addr);
       window.localStorage.setItem("auth_token", "e2e-api-session-token");
+      (
+        window as Window & {
+          hanaWallet?: { stellar: { getPublicKey: () => Promise<string> } };
+        }
+      ).hanaWallet = {
+        stellar: {
+          getPublicKey: async () => addr,
+        },
+      };
     },
     { key: WALLET_STORAGE_KEY, addr: address },
   );

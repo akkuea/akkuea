@@ -425,3 +425,43 @@ pub fn emit_dust_released(env: &Env, recipient: Address, amount: i128) {
         DustReleasedEvent { recipient, amount },
     );
 }
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ComplianceHeldEvent {
+    pub cycle_id: String,
+    pub holder: Address,
+    pub amount_usdc: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ComplianceHoldClaimedEvent {
+    pub holder: Address,
+    pub amount_usdc: i128,
+}
+
+/// Emitted when a revoked holder's pro-rata USDC share is held in the
+/// compliance reserve during `execute_distribution` instead of halting the
+/// cycle for approved holders.
+pub fn emit_compliance_held(env: &Env, cycle_id: String, holder: Address, amount_usdc: i128) {
+    env.events().publish(
+        (symbol_short!("comphold"),),
+        ComplianceHeldEvent {
+            cycle_id,
+            holder,
+            amount_usdc,
+        },
+    );
+}
+
+/// Emitted when a re-approved holder claims their compliance-held USDC.
+pub fn emit_compliance_hold_claimed(env: &Env, holder: Address, amount_usdc: i128) {
+    env.events().publish(
+        (symbol_short!("compclm"),),
+        ComplianceHoldClaimedEvent {
+            holder,
+            amount_usdc,
+        },
+    );
+}

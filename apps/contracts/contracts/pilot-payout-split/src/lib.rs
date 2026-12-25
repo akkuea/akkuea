@@ -318,6 +318,7 @@ struct PayoutLeg {
     holder: Address,
     amount: i128,
     currency: Currency,
+    approved: bool,
 }
 
 struct ExecutionGuard<'a> {
@@ -740,10 +741,12 @@ impl PilotPayoutSplit {
         // income *on top of* every outstanding reserve is what guarantees a
         // withheld share can never be spent on someone else's payout.
         let reserved_before = Storage::total_withheld(&env);
+        let compliance_hold_before = Storage::total_compliance_hold(&env);
         let dust_before = Storage::total_dust(&env);
         let required_balance = record
             .total_income
             .checked_add(reserved_before)
+            .and_then(|value| value.checked_add(compliance_hold_before))
             .and_then(|value| value.checked_add(dust_before))
             .unwrap_or_else(|| panic_with_error!(&env, PayoutError::ArithmeticOverflow));
         if contract_balance < required_balance {
@@ -765,9 +768,8 @@ impl PilotPayoutSplit {
                 .unwrap_or_else(|| panic_with_error!(&env, PayoutError::InternalInvariant));
 
             // The balance is read before the whitelist check so an entry that
-            // is owed nothing (for example a departed, revoked investor) is
-            // skipped instead of blocking the cycle. A revoked holder who still
-            // has a balance keeps blocking it.
+            // is owed nothing (for example a departed, revoked investor whose
+            // tokens were transferred away) is skipped cleanly.
             let holder_balance = income_token.balance(&holder);
             if holder_balance <= 0 {
                 continue;
@@ -781,9 +783,7 @@ impl PilotPayoutSplit {
                 panic_with_error!(&env, PayoutError::TooManyHolders);
             }
 
-            if !whitelist.is_approved(&holder) {
-                panic_with_error!(&env, PayoutError::RecipientNotApproved);
-            }
+            let approved = whitelist.is_approved(&holder);
 
             let payout = holder_amount
                 .checked_mul(holder_balance)
@@ -793,10 +793,15 @@ impl PilotPayoutSplit {
             // Every positive-balance holder gets a leg, including one whose
             // share floors to 0, so the delivery loop records a settlement
             // for them instead of leaving them indistinguishable from an
-            // address that never held the token. A zero leg moves no funds
-            // and does not trigger the EURC price guard.
-            let currency = Storage::currency_preference(&env, &holder).unwrap_or(Currency::Usdc);
-            if payout > 0 && currency == Currency::Eurc {
+            // address that never held the token. A revoked holder is held in
+            // USDC with no swap attempted, so their preference is not read and
+            // does not trigger the EURC price guard.
+            let currency = if approved {
+                Storage::currency_preference(&env, &holder).unwrap_or(Currency::Usdc)
+            } else {
+                Currency::Usdc
+            };
+            if approved && payout > 0 && currency == Currency::Eurc {
                 any_eurc = true;
             }
             computed_total = computed_total
@@ -806,6 +811,7 @@ impl PilotPayoutSplit {
                 holder,
                 amount: payout,
                 currency,
+                approved,
             });
         }
 
@@ -841,6 +847,7 @@ impl PilotPayoutSplit {
         let mut eurc_distributed_total = 0i128;
         let mut swaps_failed = 0u32;
         let mut undistributed_failed_swaps = 0i128;
+        let mut compliance_held_total = 0i128;
         for i in 0..legs.len() {
             // Unreachable: `i` is bounded by `legs.len()`, so this lookup
             // always succeeds. Kept typed for the same reason as the holder
@@ -861,6 +868,30 @@ impl PilotPayoutSplit {
                     usdc_share: 0,
                     withheld: false,
                 });
+                continue;
+            }
+            if !leg.approved {
+                // Compliance hold: reserve this revoked holder's pro-rata USDC
+                // share separately from failed-swap reserves and continue
+                // paying every approved holder.
+                compliance_held_total = compliance_held_total
+                    .checked_add(leg.amount)
+                    .unwrap_or_else(|| panic_with_error!(&env, PayoutError::ArithmeticOverflow));
+                Storage::add_compliance_hold(&env, &leg.holder, leg.amount);
+                settlements.push_back(HolderSettlement {
+                    holder: leg.holder.clone(),
+                    cycle_id: cycle_id.clone(),
+                    currency: Currency::Usdc,
+                    amount: 0,
+                    usdc_share: leg.amount,
+                    withheld: true,
+                });
+                events::emit_compliance_held(
+                    &env,
+                    cycle_id.clone(),
+                    leg.holder.clone(),
+                    leg.amount,
+                );
                 continue;
             }
             match leg.currency {
@@ -1005,6 +1036,12 @@ impl PilotPayoutSplit {
                 .checked_add(undistributed_failed_swaps)
                 .unwrap_or_else(|| panic_with_error!(&env, PayoutError::ArithmeticOverflow));
             Storage::set_total_withheld(&env, reserved_after);
+        }
+        if compliance_held_total > 0 {
+            let compliance_after = compliance_hold_before
+                .checked_add(compliance_held_total)
+                .unwrap_or_else(|| panic_with_error!(&env, PayoutError::ArithmeticOverflow));
+            Storage::set_total_compliance_hold(&env, compliance_after);
         }
         if dust > 0 {
             Storage::add_dust(&env, dust);
@@ -1237,8 +1274,10 @@ impl PilotPayoutSplit {
         let contract_balance = usdc.balance(&contract_address);
 
         let total_withheld = Storage::total_withheld(&env);
+        let total_compliance_hold = Storage::total_compliance_hold(&env);
         let required_balance = amount
             .checked_add(total_withheld)
+            .and_then(|value| value.checked_add(total_compliance_hold))
             .unwrap_or_else(|| panic_with_error!(&env, PayoutError::ArithmeticOverflow));
         if contract_balance < required_balance {
             panic_with_error!(&env, PayoutError::InsufficientPayoutBalance);
@@ -1281,6 +1320,59 @@ impl PilotPayoutSplit {
         let usdc = token::Client::new(&env, &usdc_token_address);
         usdc.transfer(&env.current_contract_address(), &holder, &amount);
         events::emit_withheld_claimed(&env, holder, amount);
+    }
+
+    /// Return the USDC currently held in compliance reserve for a holder who
+    /// was revoked on the whitelist during one or more distribution cycles.
+    /// Zero means nothing is held.
+    pub fn get_compliance_hold(env: Env, holder: Address) -> i128 {
+        Storage::compliance_hold_balance(&env, &holder)
+    }
+
+    /// Return the total USDC currently held in compliance reserve across all
+    /// revoked holders.
+    pub fn total_compliance_hold(env: Env) -> i128 {
+        Storage::total_compliance_hold(&env)
+    }
+
+    /// Release USDC held in compliance reserve for a holder whose whitelist
+    /// approval has been restored.
+    ///
+    /// Requires the holder's authorization and `whitelist.is_approved(&holder)`
+    /// to be true. Deliberately NOT gated by `pause` or `exit`, for the same
+    /// reason as `claim_withheld`: once compliance clearance is restored,
+    /// operational pauses or pilot exit must not strand funds already reserved
+    /// for their owner. The held balance is zeroed before the transfer under
+    /// `ExecutionGuard`, so a repeat or re-entrant call fails with
+    /// `NothingToClaim`.
+    pub fn claim_compliance_hold(env: Env, holder: Address) {
+        extend_instance(&env);
+        holder.require_auth();
+        let _guard = ExecutionGuard::acquire(&env).unwrap_or_else(|e| panic_with_error!(&env, e));
+
+        let whitelist_address = Storage::address(&env, &DataKey::Whitelist)
+            .unwrap_or_else(|| panic_with_error!(&env, PayoutError::NotInitialized));
+        let whitelist = WhitelistClient::new(&env, &whitelist_address);
+        if !whitelist.is_approved(&holder) {
+            panic_with_error!(&env, PayoutError::RecipientNotApproved);
+        }
+
+        let amount = Storage::take_compliance_hold(&env, &holder);
+        if amount <= 0 {
+            panic_with_error!(&env, PayoutError::NothingToClaim);
+        }
+
+        let usdc_token_address = Storage::address(&env, &DataKey::UsdcToken)
+            .unwrap_or_else(|| panic_with_error!(&env, PayoutError::NotInitialized));
+        let total = Storage::total_compliance_hold(&env);
+        let updated_total = total
+            .checked_sub(amount)
+            .unwrap_or_else(|| panic_with_error!(&env, PayoutError::InternalInvariant));
+        Storage::set_total_compliance_hold(&env, updated_total);
+
+        let usdc = token::Client::new(&env, &usdc_token_address);
+        usdc.transfer(&env.current_contract_address(), &holder, &amount);
+        events::emit_compliance_hold_claimed(&env, holder, amount);
     }
 
     /// Pause evidence recording, preference changes, and distribution execution.
@@ -2639,24 +2731,45 @@ pub mod tests {
     }
 
     #[test]
-    fn revoked_holder_blocks_distribution() {
-        let s = setup();
-        s.whitelist
-            .revoke(&s.whitelist_admin, &s.holders.get(2).unwrap());
+    fn revoked_holder_share_is_held_while_approved_holders_are_paid() {
+        let s = setup_with_balance_values(&[500, 300, 200]);
+        let h0 = s.holders.get(0).unwrap();
+        let h1 = s.holders.get(1).unwrap();
+        let h2 = s.holders.get(2).unwrap();
+        s.whitelist.revoke(&s.whitelist_admin, &h2);
         record_default(&s);
 
-        let res = s.payout.try_execute_distribution(
-            &s.operator,
-            &s.ally,
-            &cycle(&s.env, "2026-08"),
-            &TEST_MIN_RATE,
-        );
+        // Balances in setup() are [500, 300, 200] (supply 1000).
+        // Total income 10_000 -> fee 1_000, holder pool 9_000 -> shares [4_500, 2_700, 1_800].
+        let c = cycle(&s.env, "2026-08");
+        let summary = s
+            .payout
+            .execute_distribution(&s.operator, &s.ally, &c, &TEST_MIN_RATE);
 
+        assert_eq!(summary.holder_count, 3);
+        assert_eq!(summary.platform_fee, 1_000);
+        assert_eq!(summary.distributed_total, 7_200);
+        assert_eq!(summary.undistributed_failed_swaps, 0);
+        assert_eq!(summary.dust, 0);
+        assert_eq!(s.usdc.balance(&h0), 4_500);
+        assert_eq!(s.usdc.balance(&h1), 2_700);
+        assert_eq!(s.usdc.balance(&h2), 0);
+        assert_eq!(s.payout.get_compliance_hold(&h2), 1_800);
+        assert_eq!(s.payout.total_compliance_hold(), 1_800);
+        assert_eq!(s.payout.get_withheld_balance(&h2), 0);
+        assert_eq!(s.payout.total_withheld_balance(), 0);
+
+        let settlement = s.payout.get_holder_settlement(&c, &h2).unwrap();
         assert_eq!(
-            res,
-            Err(Ok(Error::from_contract_error(
-                PayoutError::RecipientNotApproved as u32
-            )))
+            settlement,
+            HolderSettlement {
+                holder: h2,
+                cycle_id: c,
+                currency: Currency::Usdc,
+                amount: 0,
+                usdc_share: 1_800,
+                withheld: true,
+            }
         );
     }
 
@@ -5759,6 +5872,342 @@ pub mod tests {
         let at_max = string_of_len(&s.env, MAX_REASON_LEN);
         s.payout.exit(&s.operator, &s.ally, &at_max);
         assert_eq!(s.payout.exit_status().unwrap().reason, at_max);
+    }
+
+    #[test]
+    fn revoked_holder_cannot_claim_until_reapproved_then_claims_exact_amount_once() {
+        let s = setup_with_balance_values(&[500, 300, 200]);
+        let revoked = s.holders.get(2).unwrap();
+        s.whitelist.revoke(&s.whitelist_admin, &revoked);
+        record_default(&s);
+
+        let c = cycle(&s.env, "2026-08");
+        s.payout
+            .execute_distribution(&s.operator, &s.ally, &c, &TEST_MIN_RATE);
+        assert_eq!(s.payout.get_compliance_hold(&revoked), 1_800);
+        assert_eq!(s.payout.total_compliance_hold(), 1_800);
+
+        // Cannot claim while still revoked.
+        let while_revoked = s.payout.try_claim_compliance_hold(&revoked);
+        assert_eq!(
+            while_revoked,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::RecipientNotApproved as u32
+            )))
+        );
+        assert_eq!(s.payout.get_compliance_hold(&revoked), 1_800);
+        assert_eq!(s.usdc.balance(&revoked), 0);
+
+        // Re-approve on whitelist -> claims exact held amount once.
+        s.whitelist.approve(&s.whitelist_admin, &revoked);
+        s.payout.claim_compliance_hold(&revoked);
+        assert_eq!(s.usdc.balance(&revoked), 1_800);
+        assert_eq!(s.payout.get_compliance_hold(&revoked), 0);
+        assert_eq!(s.payout.total_compliance_hold(), 0);
+
+        // Second claim fails with NothingToClaim.
+        let repeat = s.payout.try_claim_compliance_hold(&revoked);
+        assert_eq!(
+            repeat,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::NothingToClaim as u32
+            )))
+        );
+    }
+
+    #[test]
+    fn later_cycle_cannot_spend_compliance_held_reserve() {
+        let s = setup_with_balance_values(&[500, 300, 200]);
+        let revoked = s.holders.get(2).unwrap();
+        s.whitelist.revoke(&s.whitelist_admin, &revoked);
+
+        // Cycle 1: 10_000 income -> 1_800 compliance hold.
+        let c1 = cycle(&s.env, "2026-08");
+        s.payout.record_evidence(
+            &s.operator,
+            &s.ally,
+            &c1,
+            &evidence_hash(&s.env),
+            &String::from_str(&s.env, "ipfs://evidence/c1"),
+            &10_000,
+        );
+        s.payout
+            .execute_distribution(&s.operator, &s.ally, &c1, &TEST_MIN_RATE);
+        assert_eq!(s.payout.total_compliance_hold(), 1_800);
+
+        // Burn contract balance down to 10_000 (covers cycle 2 income alone,
+        // but NOT cycle 2 income + 1_800 compliance hold).
+        let bal = s.usdc.balance(&s.payout_id);
+        s.usdc.burn(&s.payout_id, &(bal - 10_000));
+        assert_eq!(s.usdc.balance(&s.payout_id), 10_000);
+
+        let c2 = cycle(&s.env, "2026-09");
+        s.payout.record_evidence(
+            &s.operator,
+            &s.ally,
+            &c2,
+            &evidence_hash(&s.env),
+            &String::from_str(&s.env, "ipfs://evidence/c2"),
+            &10_000,
+        );
+
+        let fail = s
+            .payout
+            .try_execute_distribution(&s.operator, &s.ally, &c2, &TEST_MIN_RATE);
+        assert_eq!(
+            fail,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::InsufficientPayoutBalance as u32
+            )))
+        );
+
+        // Top up exact missing 1_800 -> cycle 2 succeeds and accumulates hold to 3_600.
+        s.usdc.mint(&s.payout_id, &1_800);
+        s.payout
+            .execute_distribution(&s.operator, &s.ally, &c2, &TEST_MIN_RATE);
+        assert_eq!(s.payout.get_compliance_hold(&revoked), 3_600);
+        assert_eq!(s.payout.total_compliance_hold(), 3_600);
+
+        // Re-approve and claim both cycles at once.
+        s.whitelist.approve(&s.whitelist_admin, &revoked);
+        s.payout.claim_compliance_hold(&revoked);
+        assert_eq!(s.usdc.balance(&revoked), 3_600);
+        assert_eq!(s.payout.total_compliance_hold(), 0);
+    }
+
+    #[test]
+    fn release_dust_never_touches_compliance_hold() {
+        let s = setup_with_balance_values(&[1, 1]);
+        let revoked = s.holders.get(0).unwrap();
+        s.whitelist.revoke(&s.whitelist_admin, &revoked);
+
+        // Income: 101 -> fee 10, holder pool 91 -> 45 each, 1 dust.
+        // Holder 0 is revoked -> 45 USDC compliance hold, 1 USDC dust.
+        let c1 = cycle(&s.env, "2026-01");
+        s.payout.record_evidence(
+            &s.operator,
+            &s.ally,
+            &c1,
+            &evidence_hash(&s.env),
+            &String::from_str(&s.env, "ipfs://evidence/dust-hold"),
+            &101,
+        );
+        s.usdc.mint(&s.payout_id, &101);
+        s.payout
+            .execute_distribution(&s.operator, &s.ally, &c1, &TEST_MIN_RATE);
+
+        assert_eq!(s.payout.total_compliance_hold(), 45);
+        assert_eq!(s.payout.total_dust(), 1);
+
+        // Burn balance down to 45 (only covers compliance hold, not dust).
+        let bal = s.usdc.balance(&s.payout_id);
+        s.usdc.burn(&s.payout_id, &(bal - 45));
+        assert_eq!(s.usdc.balance(&s.payout_id), 45);
+
+        // Attempting to release dust must fail because it would encroach on held funds.
+        let fail_res = s.payout.try_release_dust(&s.operator, &s.ally, &1);
+        assert_eq!(
+            fail_res,
+            Err(Ok(Error::from_contract_error(
+                PayoutError::InsufficientPayoutBalance as u32
+            )))
+        );
+
+        // Restore 1 USDC -> dust release succeeds and leaves 45 intact for holder 0.
+        s.usdc.mint(&s.payout_id, &1);
+        let released = s.payout.release_dust(&s.operator, &s.ally, &1);
+        assert_eq!(released, 1);
+        assert_eq!(s.payout.total_dust(), 0);
+        assert_eq!(s.usdc.balance(&s.payout_id), 45);
+
+        s.whitelist.approve(&s.whitelist_admin, &revoked);
+        s.payout.claim_compliance_hold(&revoked);
+        assert_eq!(s.usdc.balance(&revoked), 45);
+        assert_eq!(s.usdc.balance(&s.payout_id), 0);
+        assert_eq!(s.payout.total_compliance_hold(), 0);
+    }
+
+    #[test]
+    fn revoked_eurc_holder_is_held_in_usdc_without_attempting_swap() {
+        let s = setup_with_balance_values(&[500, 300, 200]);
+        let h0 = s.holders.get(0).unwrap();
+        let h1 = s.holders.get(1).unwrap();
+        let h2 = s.holders.get(2).unwrap();
+
+        // Set h2 preference to EURC while approved, then revoke h2.
+        s.payout.set_currency_preference(&h2, &Currency::Eurc);
+        s.whitelist.revoke(&s.whitelist_admin, &h2);
+
+        // Router has zero reserves AND we pass min_eurc_per_usdc = 0:
+        // if any swap were attempted or any_eurc were flagged, this would fail.
+        s.router.set_reserves(&0, &0);
+        record_default(&s);
+
+        let c = cycle(&s.env, "2026-08");
+        let summary = s.payout.execute_distribution(&s.operator, &s.ally, &c, &0);
+
+        assert_eq!(summary.swaps_failed, 0);
+        assert_eq!(summary.undistributed_failed_swaps, 0);
+        assert_eq!(summary.eurc_distributed_total, 0);
+        assert_eq!(summary.distributed_total, 7_200);
+        assert_eq!(s.usdc.balance(&h0), 4_500);
+        assert_eq!(s.usdc.balance(&h1), 2_700);
+        assert_eq!(s.usdc.balance(&h2), 0);
+        assert_eq!(s.eurc.balance(&h2), 0);
+        assert_eq!(s.payout.get_swap_failures(&c).len(), 0);
+        assert_eq!(s.payout.get_withheld_balance(&h2), 0);
+        assert_eq!(s.payout.total_withheld_balance(), 0);
+        assert_eq!(s.payout.get_compliance_hold(&h2), 1_800);
+        assert_eq!(s.payout.total_compliance_hold(), 1_800);
+
+        let settlement = s.payout.get_holder_settlement(&c, &h2).unwrap();
+        assert_eq!(settlement.currency, Currency::Usdc);
+        assert_eq!(settlement.amount, 0);
+        assert_eq!(settlement.usdc_share, 1_800);
+        assert!(settlement.withheld);
+    }
+
+    #[test]
+    fn claim_compliance_hold_works_while_paused_and_after_exit() {
+        // 1. Claim while paused (once re-approved).
+        let s = setup_with_balance_values(&[500, 300, 200]);
+        let revoked = s.holders.get(2).unwrap();
+        s.whitelist.revoke(&s.whitelist_admin, &revoked);
+        record_default(&s);
+        s.payout.execute_distribution(
+            &s.operator,
+            &s.ally,
+            &cycle(&s.env, "2026-08"),
+            &TEST_MIN_RATE,
+        );
+        s.payout.pause(&s.admin);
+
+        // Still blocked while revoked even when paused.
+        assert_eq!(
+            s.payout.try_claim_compliance_hold(&revoked),
+            Err(Ok(Error::from_contract_error(
+                PayoutError::RecipientNotApproved as u32
+            )))
+        );
+
+        // Works while paused once re-approved.
+        s.whitelist.approve(&s.whitelist_admin, &revoked);
+        s.payout.claim_compliance_hold(&revoked);
+        assert_eq!(s.usdc.balance(&revoked), 1_800);
+        assert_eq!(s.payout.total_compliance_hold(), 0);
+
+        // 2. Claim after permanent exit (once re-approved).
+        let s2 = setup_with_balance_values(&[500, 300, 200]);
+        let revoked2 = s2.holders.get(2).unwrap();
+        s2.whitelist.revoke(&s2.whitelist_admin, &revoked2);
+        record_default(&s2);
+        s2.payout.execute_distribution(
+            &s2.operator,
+            &s2.ally,
+            &cycle(&s2.env, "2026-08"),
+            &TEST_MIN_RATE,
+        );
+        s2.payout.exit(
+            &s2.operator,
+            &s2.ally,
+            &String::from_str(&s2.env, "pilot concluded"),
+        );
+
+        s2.whitelist.approve(&s2.whitelist_admin, &revoked2);
+        s2.payout.claim_compliance_hold(&revoked2);
+        assert_eq!(s2.usdc.balance(&revoked2), 1_800);
+        assert_eq!(s2.payout.total_compliance_hold(), 0);
+    }
+
+    #[test]
+    fn compliance_hold_and_swap_withheld_balances_stay_independent() {
+        let s = setup_with_balance_values(&[500, 300, 200]);
+        let eurc_holder = s.holders.get(0).unwrap();
+        let revoked_holder = s.holders.get(2).unwrap();
+
+        // h0 prefers EURC and its swap fails (zero reserves); h2 is revoked.
+        s.payout
+            .set_currency_preference(&eurc_holder, &Currency::Eurc);
+        s.router.set_reserves(&0, &0);
+        s.whitelist.revoke(&s.whitelist_admin, &revoked_holder);
+        record_default(&s);
+
+        let c = cycle(&s.env, "2026-08");
+        let summary = s
+            .payout
+            .execute_distribution(&s.operator, &s.ally, &c, &TEST_MIN_RATE);
+
+        // h0: 4_500 swap-failure withheld; h1: 2_700 paid USDC; h2: 1_800 compliance hold.
+        assert_eq!(summary.distributed_total, 2_700);
+        assert_eq!(summary.swaps_failed, 1);
+        assert_eq!(summary.undistributed_failed_swaps, 4_500);
+        assert_eq!(s.payout.get_withheld_balance(&eurc_holder), 4_500);
+        assert_eq!(s.payout.total_withheld_balance(), 4_500);
+        assert_eq!(s.payout.get_compliance_hold(&revoked_holder), 1_800);
+        assert_eq!(s.payout.total_compliance_hold(), 1_800);
+
+        // Even if eurc_holder is later revoked, swap-failure reserve stays claimable via claim_withheld.
+        s.whitelist.revoke(&s.whitelist_admin, &eurc_holder);
+        s.payout.claim_withheld(&eurc_holder);
+        assert_eq!(s.usdc.balance(&eurc_holder), 4_500);
+        assert_eq!(s.payout.total_withheld_balance(), 0);
+        // Compliance hold for h2 is completely unaffected.
+        assert_eq!(s.payout.get_compliance_hold(&revoked_holder), 1_800);
+        assert_eq!(s.payout.total_compliance_hold(), 1_800);
+    }
+
+    #[test]
+    fn budget_check_execute_distribution_for_ten_holders_with_compliance_holds() {
+        let s = setup_with_balance_values(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        s.usdc.mint(&s.payout_id, &1_000_000);
+        fund_pool(&s, 10_000_000, 10_000_000);
+        for i in [0u32, 2, 4, 6, 8] {
+            s.payout
+                .set_currency_preference(&s.holders.get(i).unwrap(), &Currency::Eurc);
+        }
+        // Revoke 3 holders across both USDC and EURC preferences.
+        for i in [1u32, 4, 9] {
+            s.whitelist
+                .revoke(&s.whitelist_admin, &s.holders.get(i).unwrap());
+        }
+        s.payout.record_evidence(
+            &s.operator,
+            &s.ally,
+            &cycle(&s.env, "2026-12"),
+            &evidence_hash(&s.env),
+            &String::from_str(&s.env, "ipfs://evidence/budget-held"),
+            &325_000,
+        );
+
+        s.env.cost_estimate().budget().reset_unlimited();
+        let summary = s.payout.execute_distribution(
+            &s.operator,
+            &s.ally,
+            &cycle(&s.env, "2026-12"),
+            &TEST_MIN_RATE,
+        );
+        let cpu = s.env.cost_estimate().budget().cpu_instruction_cost();
+        let mem = s.env.cost_estimate().budget().memory_bytes_cost();
+        std::println!("MEASURED_HELD cpu={} mem={}", cpu, mem);
+
+        assert_eq!(summary.holder_count, 10);
+        assert_eq!(summary.swaps_failed, 0);
+        assert!(s.payout.total_compliance_hold() > 0);
+        assert_eq!(
+            summary.distributed_total
+                + s.payout.total_compliance_hold()
+                + summary.undistributed_failed_swaps
+                + summary.dust,
+            summary.holder_amount
+        );
+        assert!(
+            cpu <= 120_000_000,
+            "execute_distribution CPU budget exceeded with held holders"
+        );
+        assert!(
+            mem <= 12_000_000,
+            "execute_distribution memory budget exceeded with held holders"
+        );
     }
 }
 

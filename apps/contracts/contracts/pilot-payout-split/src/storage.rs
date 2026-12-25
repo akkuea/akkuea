@@ -40,6 +40,19 @@ pub enum DataKey {
     PendingOperator,
     PendingAlly,
     PendingPlatformFeeRecipient,
+    /// USDC reserved in this contract for a holder whose whitelist approval
+    /// was revoked before a distribution cycle and who has not yet reclaimed
+    /// it after re-approval.
+    ///
+    /// Kept separate from `WithheldBalance` (failed EURC swap legs) so
+    /// compliance holds remain whitelist-gated on claim while swap-failure
+    /// reserves stay unconditionally claimable. Only written when a revoked
+    /// holder has a positive share, so normal distributions add no ledger keys.
+    ComplianceHold(Address),
+    /// Sum of every outstanding `ComplianceHold`. Instance storage, so it
+    /// costs no additional footprint entry and lets `execute_distribution` and
+    /// `release_dust` prove they never spend compliance-held funds.
+    TotalComplianceHold,
 }
 
 pub struct Storage;
@@ -165,6 +178,54 @@ impl Storage {
         env.storage()
             .instance()
             .set(&DataKey::TotalWithheld, &amount);
+    }
+
+    /// USDC currently held in compliance reserve for a revoked holder.
+    pub fn compliance_hold_balance(env: &Env, holder: &Address) -> i128 {
+        let key = DataKey::ComplianceHold(holder.clone());
+        extend_persistent(env, &key);
+        env.storage().persistent().get(&key).unwrap_or(0)
+    }
+
+    pub fn set_compliance_hold_balance(env: &Env, holder: &Address, amount: i128) {
+        let key = DataKey::ComplianceHold(holder.clone());
+        env.storage().persistent().set(&key, &amount);
+        extend_persistent(env, &key);
+    }
+
+    /// Adds a cycle's compliance-held share to a holder's reserved balance.
+    pub fn add_compliance_hold(env: &Env, holder: &Address, amount: i128) {
+        let updated = Self::compliance_hold_balance(env, holder)
+            .checked_add(amount)
+            .unwrap_or_else(|| panic_with_error!(env, PayoutError::ArithmeticOverflow));
+        Self::set_compliance_hold_balance(env, holder, updated);
+    }
+
+    /// Returns the holder's compliance-held balance and clears it in the same
+    /// call, so a re-entrant or repeated claim can never release the same USDC
+    /// twice.
+    pub fn take_compliance_hold(env: &Env, holder: &Address) -> i128 {
+        let amount = Self::compliance_hold_balance(env, holder);
+        if amount > 0 {
+            Self::set_compliance_hold_balance(env, holder, 0);
+        }
+        amount
+    }
+
+    /// Sum of every outstanding compliance hold across all holders. Stored in
+    /// instance storage so `execute_distribution` and `release_dust` can read
+    /// it without touching each holder.
+    pub fn total_compliance_hold(env: &Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::TotalComplianceHold)
+            .unwrap_or(0)
+    }
+
+    pub fn set_total_compliance_hold(env: &Env, amount: i128) {
+        env.storage()
+            .instance()
+            .set(&DataKey::TotalComplianceHold, &amount);
     }
 
     /// Sum of unreleased rounding dust across all distribution cycles.

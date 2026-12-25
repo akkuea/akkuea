@@ -243,4 +243,73 @@ mod tests {
             }
         }
     }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(200))]
+
+        #[test]
+        fn fuzz_mixed_approved_and_revoked_conservation(
+            total_income in 1i128..10_000_000i128,
+            holders_spec in prop::collection::vec((1i128..1_000_000i128, any::<bool>()), 1..=10)
+        ) {
+            let balances: std::vec::Vec<i128> = holders_spec.iter().map(|(b, _)| *b).collect();
+            let s = setup_with_balance_values(&balances);
+            s.usdc.mint(&s.payout_id, &total_income);
+
+            for (idx, (_, is_revoked)) in holders_spec.iter().enumerate() {
+                if *is_revoked {
+                    let holder = s.holders.get(idx as u32).unwrap();
+                    s.whitelist.revoke(&s.whitelist_admin, &holder);
+                }
+            }
+
+            let cycle_id = cycle(&s.env, "2026-06");
+            s.payout.record_evidence(
+                &s.operator,
+                &s.ally,
+                &cycle_id,
+                &evidence_hash(&s.env),
+                &String::from_str(&s.env, "ipfs://fuzz-compliance"),
+                &total_income,
+            );
+
+            let summary = s.payout.execute_distribution(
+                &s.operator,
+                &s.ally,
+                &cycle_id,
+                &TEST_MIN_RATE,
+            );
+
+            let total_held = s.payout.total_compliance_hold();
+            let total_withheld = s.payout.total_withheld_balance();
+
+            // Exact conservation: payouts + compliance holds + swap withheld + dust == holder pool.
+            assert_eq!(summary.platform_fee, total_income * 10 / 100);
+            assert_eq!(summary.platform_fee + summary.holder_amount, summary.total_income);
+            assert_eq!(
+                summary.distributed_total + total_held + total_withheld + summary.dust,
+                summary.holder_amount
+            );
+
+            // Verify per-holder balances and compliance holds match exact pro-rata shares.
+            let total_supply: i128 = balances.iter().sum();
+            let mut sum_paid = 0i128;
+            let mut sum_held = 0i128;
+            for (idx, (bal, is_revoked)) in holders_spec.iter().enumerate() {
+                let holder = s.holders.get(idx as u32).unwrap();
+                let expected_share = summary.holder_amount * *bal / total_supply;
+                if *is_revoked {
+                    assert_eq!(s.usdc.balance(&holder), 0);
+                    assert_eq!(s.payout.get_compliance_hold(&holder), expected_share);
+                    sum_held += expected_share;
+                } else {
+                    assert_eq!(s.usdc.balance(&holder), expected_share);
+                    assert_eq!(s.payout.get_compliance_hold(&holder), 0);
+                    sum_paid += expected_share;
+                }
+            }
+            assert_eq!(sum_paid, summary.distributed_total);
+            assert_eq!(sum_held, total_held);
+        }
+    }
 }

@@ -1,5 +1,5 @@
 {
-  "lockfileVersion": 3,
+  "lockfileVersion": 2,
   "configVersion": 1,
   "workspaces": {
     "": {
@@ -158,19 +158,17 @@
     "brace-expansion": "^5.0.12",
     "browserslist": "^4.28.8",
     "cross-spawn": "^7.1.2",
+    "css-select": "^7.0.0",
     "domutils": "^4.1.2",
     "es-toolkit": "^1.54.0",
     "eslint-visitor-keys": "^5.0.1",
     "file-type": "^21.3.4",
     "flatted": "^3.4.0",
+    "htmlparser2": "^12.0.0",
     "minimatch": ">=10.2.1",
     "nanoid": "^5.1.16",
     "next": "^16.3.6",
     "postcss": "^8.5.18",
-    "renderkid": {
-      "css-select": "^7.0.0",
-      "htmlparser2": "^12.0.0",
-    },
     "sharp": "^0.35.5",
     "shell-quote": "^1.11.0",
     "source-map-js": "^1.2.2",

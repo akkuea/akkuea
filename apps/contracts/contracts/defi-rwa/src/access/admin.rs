@@ -80,6 +80,8 @@ pub enum ContractError {
     PropertyNotActive = 47,
     /// Requested shares exceed the remaining listed share inventory
     InsufficientSharesAvailable = 48,
+    /// The pool is deactivated and does not accept new deposits or borrows
+    PoolInactive = 45,
 }
 
 pub struct AdminControl;

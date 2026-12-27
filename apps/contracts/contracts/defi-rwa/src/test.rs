@@ -1168,8 +1168,8 @@ fn expected_event_data(env: &Env, fields: &[(&str, Val)]) -> Val {
 fn assert_single_event(env: &Env, topic: &str, fields: &[(&str, Val)]) {
     let events = env.events().all();
     let events = events.events();
-    let event = events.last().expect("expected at least one event");
-    let xdr::ContractEventBody::V0(body) = &event.body;
+    assert_eq!(events.len(), 1, "expected exactly one event");
+    let xdr::ContractEventBody::V0(body) = &events[0].body;
     assert_eq!(body.topics.len(), 1, "expected exactly one topic");
     let expected_topic: Val = Symbol::new(env, topic).into_val(env);
     let expected_topic_xdr = xdr::ScVal::try_from_val(env, &expected_topic).unwrap();

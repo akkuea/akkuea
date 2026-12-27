@@ -74,6 +74,10 @@ pub enum ContractError {
     PriceDeviation = 44,
     /// The pool is deactivated and does not accept new deposits or borrows
     PoolInactive = 45,
+    /// Pool risk parameter is out of bounds
+    InvalidRiskParams = 46,
+    /// Interest rate model parameter is out of bounds
+    InvalidInterestModel = 47,
 }
 
 pub struct AdminControl;

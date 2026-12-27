@@ -66,16 +66,18 @@ pub enum ContractError {
     CollateralAllowlistFull = 40,
     /// The requested lending pool does not exist
     PoolNotFound = 41,
-    /// Pool risk parameter is out of bounds
-    InvalidRiskParams = 42,
-    /// Interest rate model parameter is out of bounds
-    InvalidInterestModel = 43,
     /// Oracle deviation configuration is out of the allowed range
-    InvalidOracleDeviationConfig = 44,
+    InvalidOracleDeviationConfig = 42,
     /// Oracle price history is missing, too short, or does not contain the latest record
-    InsufficientPriceHistory = 45,
+    InsufficientPriceHistory = 43,
     /// Latest oracle price deviates too far from the recent price reference
-    PriceDeviation = 46,
+    PriceDeviation = 44,
+    /// The pool is deactivated and does not accept new deposits or borrows
+    PoolInactive = 45,
+    /// Pool risk parameter is out of bounds
+    InvalidRiskParams = 46,
+    /// Interest rate model parameter is out of bounds
+    InvalidInterestModel = 47,
 }
 
 pub struct AdminControl;

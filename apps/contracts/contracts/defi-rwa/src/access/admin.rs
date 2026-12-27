@@ -76,6 +76,8 @@ pub enum ContractError {
     PriceAboveCeiling = 45,
     /// Oracle guardrail configuration values are invalid
     InvalidOracleConfig = 46,
+    /// The pool is deactivated and does not accept new deposits or borrows
+    PoolInactive = 45,
 }
 
 pub struct AdminControl;

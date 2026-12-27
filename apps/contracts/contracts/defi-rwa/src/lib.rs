@@ -754,6 +754,44 @@ impl PropertyTokenContract {
         Ok(())
     }
 
+    /// Activate or deactivate a lending pool.
+    ///
+    /// Deactivating a pool retires it for new business: `deposit` and `borrow`
+    /// fail with `PoolInactive`, while every exit stays open so existing
+    /// positions can wind down. `withdraw`, `repay`, `liquidate`,
+    /// `withdraw_reserves`, `add_collateral`, `withdraw_collateral`,
+    /// `accrue_interest` and the views do not depend on `is_active`.
+    /// Reactivating the pool restores every operation. The global pause and
+    /// the per-pool pause keep applying on top of this switch.
+    ///
+    /// Emits `pool_updated` with parameter `is_active` and the old and new
+    /// state as `0` or `1`.
+    ///
+    /// # Errors
+    /// * Panics with `only admin` when `caller` is not the contract admin.
+    /// * `PoolNotFound` when the pool does not exist.
+    pub fn set_pool_active(
+        env: Env,
+        caller: Address,
+        pool_id: String,
+        active: bool,
+    ) -> Result<(), ContractError> {
+        ttl::extend_instance(&env);
+        require_admin(&env, &caller);
+        let mut pool = PoolStorage::get(&env, &pool_id).ok_or(ContractError::PoolNotFound)?;
+        let old = pool.is_active;
+        pool.is_active = active;
+        PoolStorage::set(&env, &pool);
+        LendingEvents::pool_updated(
+            &env,
+            pool_id,
+            String::from_str(&env, "is_active"),
+            if old { 1 } else { 0 },
+            if active { 1 } else { 0 },
+        );
+        Ok(())
+    }
+
     // ─── Lending Operations ─────────────────────
 
     pub fn deposit(

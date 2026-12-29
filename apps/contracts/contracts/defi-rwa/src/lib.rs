@@ -641,6 +641,44 @@ impl PropertyTokenContract {
         lending_events::emit_pool_created(&env, &admin, &pool_id);
     }
 
+    /// Activate or deactivate a lending pool.
+    ///
+    /// Deactivating a pool retires it for new business: `deposit` and `borrow`
+    /// fail with `PoolInactive`, while every exit stays open so existing
+    /// positions can wind down. `withdraw`, `repay`, `liquidate`,
+    /// `withdraw_reserves`, `add_collateral`, `withdraw_collateral`,
+    /// `accrue_interest` and the views do not depend on `is_active`.
+    /// Reactivating the pool restores every operation. The global pause and
+    /// the per-pool pause keep applying on top of this switch.
+    ///
+    /// Emits `pool_updated` with parameter `is_active` and the old and new
+    /// state as `0` or `1`.
+    ///
+    /// # Errors
+    /// * Panics with `only admin` when `caller` is not the contract admin.
+    /// * `PoolNotFound` when the pool does not exist.
+    pub fn set_pool_active(
+        env: Env,
+        caller: Address,
+        pool_id: String,
+        active: bool,
+    ) -> Result<(), ContractError> {
+        ttl::extend_instance(&env);
+        require_admin(&env, &caller);
+        let mut pool = PoolStorage::get(&env, &pool_id).ok_or(ContractError::PoolNotFound)?;
+        let old = pool.is_active;
+        pool.is_active = active;
+        PoolStorage::set(&env, &pool);
+        LendingEvents::pool_updated(
+            &env,
+            pool_id,
+            String::from_str(&env, "is_active"),
+            if old { 1 } else { 0 },
+            if active { 1 } else { 0 },
+        );
+        Ok(())
+    }
+
     // ─── Lending Operations ─────────────────────
 
     pub fn deposit(
@@ -657,7 +695,7 @@ impl PropertyTokenContract {
         }
         let pool = PoolStorage::get(&env, &pool_id).expect("pool not found");
         if !pool.is_active {
-            panic!("pool is not active");
+            return Err(ContractError::PoolInactive);
         }
         PoolStorage::require_not_paused(&env, &pool_id)?;
 
@@ -722,6 +760,8 @@ impl PropertyTokenContract {
         // if the pool was paused because its own accounting or price feed is
         // suspect, letting depositors withdraw against that same bad state is
         // exactly the kind of risk-increasing action a pause is meant to stop.
+        // An inactive pool, by contrast, does not block withdraw: depositors
+        // must be able to leave while the pool winds down.
         PoolStorage::require_not_paused(&env, &pool_id)?;
 
         accrue_interest_internal(&env, &pool_id)?;
@@ -780,7 +820,7 @@ impl PropertyTokenContract {
         PauseControl::require_not_paused(&env)?;
         let pool = PoolStorage::get(&env, &pool_id).expect("Pool not found");
         if !pool.is_active {
-            panic!("Pool is not active");
+            return Err(ContractError::PoolInactive);
         }
         PoolStorage::require_not_paused(&env, &pool_id)?;
 
@@ -934,9 +974,9 @@ impl PropertyTokenContract {
         }
 
         let pool = PoolStorage::get(&env, &pool_id).expect("Pool not found");
-        if !pool.is_active {
-            panic!("Pool is not active");
-        }
+        // Deliberately not gated by `is_active`: underwater positions in a
+        // retired pool must still be closable. The global and per-pool pause
+        // checks below still apply.
         PoolStorage::require_not_paused(&env, &pool_id)?;
 
         accrue_interest_internal(&env, &pool_id)?;
@@ -1169,15 +1209,12 @@ impl PropertyTokenContract {
         }
 
         let pool = PoolStorage::get(&env, &pool_id).expect("Pool not found");
-        if !pool.is_active {
-            panic!("Pool is not active");
-        }
-        // Deliberately not gated by either the global or the per-pool pause:
-        // repay only reduces the caller's own debt, so blocking it would trap
-        // borrowers under an accruing balance, and could force a liquidation
-        // the moment the pause lifts. See PauseControl/PoolStorage pause checks
-        // on deposit/withdraw/borrow/liquidate for the operations a pause does
-        // block.
+        // Deliberately not gated by the global pause, the per-pool pause or the
+        // pool's `is_active` switch: repay only reduces the caller's own debt,
+        // so blocking it would trap borrowers under an accruing balance, and
+        // could force a liquidation the moment the pause lifts. See
+        // PauseControl/PoolStorage pause checks on deposit/withdraw/borrow and
+        // liquidate for the operations a pause does block.
 
         accrue_interest_internal(&env, &pool_id)?;
 
@@ -1293,14 +1330,15 @@ impl PropertyTokenContract {
 
     /// Withdraw collateral a borrow position does not need.
     ///
-    /// Blocked by the global and the per-pool pause, and by an inactive pool,
-    /// like `borrow`. Interest accrues first. The position left after the
-    /// withdrawal must pass the same two checks `borrow` applies: debt value at
-    /// or below collateral value times the collateral factor, and a health
-    /// factor of at least the minimum `borrow` enforces. The position is valued
-    /// through `value_position`, so a stale, missing or guarded-out price
-    /// rejects the call. Withdrawing all collateral while debt remains always
-    /// fails.
+    /// Blocked by the global and the per-pool pause, like `borrow`, but
+    /// allowed on an inactive pool so a borrower can release collateral the
+    /// position does not need while the pool winds down. Interest accrues
+    /// first. The position left after the withdrawal must pass the same two
+    /// checks `borrow` applies: debt value at or below collateral value times
+    /// the collateral factor, and a health factor of at least the minimum
+    /// `borrow` enforces. The position is valued through `value_position`, so
+    /// a stale, missing or guarded-out price rejects the call. Withdrawing all
+    /// collateral while debt remains always fails.
     ///
     /// Follows checks-effects-interactions: the position is written before the
     /// token transfer.
@@ -1326,9 +1364,6 @@ impl PropertyTokenContract {
             return Err(ContractError::InvalidAmount);
         }
         let pool = PoolStorage::get(&env, &pool_id).expect("Pool not found");
-        if !pool.is_active {
-            panic!("Pool is not active");
-        }
         PoolStorage::require_not_paused(&env, &pool_id)?;
 
         accrue_interest_internal(&env, &pool_id)?;

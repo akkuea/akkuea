@@ -4762,73 +4762,35 @@ fn test_liquidate_negative_debt_to_cover() {
     });
 }
 
-/// Liquidate from an inactive pool is rejected.
+/// Liquidate on an inactive pool stays open: deactivating a pool only stops
+/// new deposits and borrows, so underwater positions must still be closable.
 #[test]
-#[should_panic(expected = "Pool is not active")]
 fn test_liquidate_inactive_pool() {
-    use soroban_sdk::token::StellarAssetClient;
+    let (env, contract_id, _oracle_id, borrower, liquidator, pool_id, _usdc_addr, _xlm_addr) =
+        setup_liquidation_env();
 
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let admin = Address::generate(&env);
-    let contract_id = env.register(PropertyTokenContract, (&admin,));
-    let oracle_id = env.register(MockOracleContract, ());
-
-    let borrower = Address::generate(&env);
-    let liquidator = Address::generate(&env);
-
-    let usdc_admin = Address::generate(&env);
-    let usdc_contract = env.register_stellar_asset_contract_v2(usdc_admin.clone());
-    let usdc_token = StellarAssetClient::new(&env, &usdc_contract.address());
-
-    let _xlm_admin = Address::generate(&env);
-    let _xlm_contract = env.register_stellar_asset_contract_v2(_xlm_admin.clone());
-    let _xlm_token = StellarAssetClient::new(&env, &_xlm_contract.address());
-
-    let pool_id = String::from_str(&env, "USDC-POOL");
-
-    // Create pool with is_active = false
-    let pool = LendingPool {
-        id: pool_id.clone(),
-        name: String::from_str(&env, "USDC Lending Pool"),
-        asset: String::from_str(&env, "USDC"),
-        asset_address: usdc_contract.address().clone(),
-        collateral_factor: 750_000_000_000_000_000,
-        liquidation_threshold: 800_000_000_000_000_000,
-        liquidation_penalty: 50_000_000_000_000_000,
-        close_factor: 500_000_000_000_000_000,
-        reserve_factor: 1000,
-        is_active: false, // Inactive!
-        created_at: env.ledger().timestamp(),
-    };
-
+    // Retire the pool the same way the admin switch does.
     env.as_contract(&contract_id, || {
+        let mut pool = PoolStorage::get(&env, &pool_id).unwrap();
+        pool.is_active = false;
         PoolStorage::set(&env, &pool);
-        PoolStorage::set_total_deposits(&env, &pool_id, 10_000_000_000);
-        PoolStorage::set_total_borrows(&env, &pool_id, 0);
-
-        let model = InterestRateModel::default();
-        InterestStorage::set_model(&env, &pool_id, &model);
-        InterestStorage::set_interest_index(&env, &pool_id, PRECISION);
-        InterestStorage::set_last_accrual(&env, &pool_id, env.ledger().timestamp());
-        PriceOracle::set_oracle_address(&env, &oracle_id);
-        price_pool_asset(&env, &oracle_id, &pool.asset_address);
+        assert!(!PoolStorage::get(&env, &pool_id).unwrap().is_active);
     });
 
-    usdc_token.mint(&liquidator, &2_000_000_000);
+    // Liquidation of an inactive pool succeeds.
+    let position = env
+        .as_contract(&contract_id, || {
+            PropertyTokenContract::liquidate(
+                env.clone(),
+                liquidator.clone(),
+                pool_id.clone(),
+                borrower.clone(),
+                100_000_000_i128,
+            )
+        })
+        .expect("liquidation must stay open on an inactive pool");
 
-    // Liquidation of inactive pool should panic
-    env.as_contract(&contract_id, || {
-        PropertyTokenContract::liquidate(
-            env.clone(),
-            liquidator.clone(),
-            pool_id.clone(),
-            borrower.clone(),
-            100_000_000_i128,
-        )
-        .unwrap()
-    });
+    assert_eq!(position.principal, 400_000_000_i128);
 }
 
 /// Liquidate from a paused pool is rejected.
@@ -6749,4 +6711,250 @@ fn test_deviation_liquidate_falls_back_when_no_timestamp_match() {
 
     t.contract_client
         .liquidate(&liquidator, &t.pool_id, &t.borrower, &100_000_000);
+}
+
+// =========================================================================
+// Pool activation switch and wind-down policy (issue #1538)
+// =========================================================================
+
+/// The admin can deactivate and reactivate a pool, and `get_pool` reports the
+/// new state.
+#[test]
+fn test_set_pool_active_toggles_pool_state() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    assert!(s.contract_client.get_pool(&pool_id).is_active);
+
+    s.contract_client
+        .set_pool_active(&s.admin, &pool_id, &false);
+    assert!(!s.contract_client.get_pool(&pool_id).is_active);
+
+    s.contract_client.set_pool_active(&s.admin, &pool_id, &true);
+    assert!(s.contract_client.get_pool(&pool_id).is_active);
+}
+
+/// The toggle emits `pool_updated` with parameter `is_active` and the old and
+/// new state as 0 or 1.
+#[test]
+fn test_set_pool_active_emits_pool_updated_event() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+
+    s.contract_client
+        .set_pool_active(&s.admin, &pool_id, &false);
+    assert_single_event(
+        &s.env,
+        "pool_updated",
+        &[
+            ("pool_id", pool_id.clone().into_val(&s.env)),
+            (
+                "parameter",
+                String::from_str(&s.env, "is_active").into_val(&s.env),
+            ),
+            ("old_value", 1_i128.into_val(&s.env)),
+            ("new_value", 0_i128.into_val(&s.env)),
+        ],
+    );
+
+    s.contract_client.set_pool_active(&s.admin, &pool_id, &true);
+    assert_single_event(
+        &s.env,
+        "pool_updated",
+        &[
+            ("pool_id", pool_id.clone().into_val(&s.env)),
+            (
+                "parameter",
+                String::from_str(&s.env, "is_active").into_val(&s.env),
+            ),
+            ("old_value", 0_i128.into_val(&s.env)),
+            ("new_value", 1_i128.into_val(&s.env)),
+        ],
+    );
+}
+
+/// A non-admin cannot toggle the pool state.
+#[test]
+#[should_panic(expected = "only admin")]
+fn test_set_pool_active_requires_admin() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let attacker = Address::generate(&s.env);
+
+    s.contract_client
+        .set_pool_active(&attacker, &pool_id, &false);
+}
+
+/// Toggling a pool that does not exist fails with `PoolNotFound`.
+#[test]
+fn test_set_pool_active_missing_pool_fails() {
+    let s = setup();
+    let missing = String::from_str(&s.env, "MISSING-POOL");
+
+    assert_eq!(
+        s.contract_client
+            .try_set_pool_active(&s.admin, &missing, &false),
+        Err(Ok(ContractError::PoolNotFound))
+    );
+}
+
+/// On an inactive pool `deposit` fails with the typed error while `withdraw`
+/// stays open, and reactivating restores deposits.
+#[test]
+fn test_inactive_pool_rejects_deposit_and_allows_withdraw() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let user = Address::generate(&s.env);
+    let amount: i128 = 500_000_000;
+
+    mint_tokens(&s, &user, amount * 2);
+    s.contract_client.deposit(&user, &pool_id, &amount);
+
+    s.contract_client
+        .set_pool_active(&s.admin, &pool_id, &false);
+
+    assert_eq!(
+        s.contract_client.try_deposit(&user, &pool_id, &amount),
+        Err(Ok(ContractError::PoolInactive))
+    );
+    assert_eq!(s.contract_client.get_total_deposits(&pool_id), amount);
+
+    // Depositors must be able to leave an inactive pool.
+    s.contract_client.withdraw(&user, &pool_id, &amount);
+    assert_eq!(s.contract_client.get_total_deposits(&pool_id), 0);
+
+    // Reactivating restores deposits.
+    s.contract_client.set_pool_active(&s.admin, &pool_id, &true);
+    s.contract_client.deposit(&user, &pool_id, &amount);
+    assert_eq!(s.contract_client.get_total_deposits(&pool_id), amount);
+}
+
+/// On an inactive pool `borrow` fails with the typed error while `repay`
+/// stays open, and a full repayment returns the collateral.
+#[test]
+fn test_inactive_pool_rejects_borrow_and_allows_full_repay() {
+    let t = setup_borrow_test();
+    let admin = t
+        .env
+        .as_contract(&t.contract_id, || AdminControl::get_admin(&t.env).unwrap());
+
+    t.contract_client
+        .set_pool_active(&admin, &t.pool_id, &false);
+
+    assert!(matches!(
+        t.contract_client.try_borrow(
+            &t.borrower,
+            &t.pool_id,
+            &100_000_000_i128,
+            &t.xlm_address,
+            &100_000_000_i128,
+        ),
+        Err(Ok(ContractError::PoolInactive))
+    ));
+
+    let xlm = TokenClient::new(&t.env, &t.xlm_address);
+    assert_eq!(xlm.balance(&t.borrower), 0);
+
+    let repaid = t
+        .contract_client
+        .repay(&t.borrower, &t.pool_id, &1_000_000_000_i128);
+
+    assert_eq!(repaid.principal, 0);
+    assert_eq!(repaid.collateral_amount, 0);
+    assert_eq!(xlm.balance(&t.borrower), 2_000_000_000_i128);
+    assert!(t.env.as_contract(&t.contract_id, || {
+        PositionStorage::get_borrow(&t.env, &t.borrower, &t.pool_id).is_none()
+    }));
+}
+
+/// Collateral can still be added and withdrawn on an inactive pool, subject to
+/// the withdrawal's own health checks.
+#[test]
+fn test_inactive_pool_allows_collateral_management() {
+    let t = setup_borrow_test();
+    let admin = t
+        .env
+        .as_contract(&t.contract_id, || AdminControl::get_admin(&t.env).unwrap());
+    let xlm = StellarAssetClient::new(&t.env, &t.xlm_address);
+
+    t.contract_client
+        .set_pool_active(&admin, &t.pool_id, &false);
+
+    // add_collateral only lowers risk, so it stays open.
+    xlm.mint(&t.borrower, &100_000_000);
+    t.contract_client
+        .add_collateral(&t.borrower, &t.pool_id, &100_000_000);
+    assert_eq!(
+        t.contract_client
+            .get_borrow_position(&t.borrower, &t.pool_id)
+            .collateral_amount,
+        2_100_000_000_i128
+    );
+
+    // withdraw_collateral stays open too, down to the health check floor.
+    t.contract_client
+        .withdraw_collateral(&t.borrower, &t.pool_id, &225_000_000_i128);
+    assert_eq!(
+        t.contract_client
+            .get_borrow_position(&t.borrower, &t.pool_id)
+            .collateral_amount,
+        1_875_000_000_i128
+    );
+
+    // Withdrawing past the health check floor is still rejected.
+    assert!(matches!(
+        t.contract_client
+            .try_withdraw_collateral(&t.borrower, &t.pool_id, &1_i128),
+        Err(Ok(ContractError::HealthFactorTooLow))
+    ));
+}
+
+/// `withdraw_reserves` and `accrue_interest` stay open on an inactive pool.
+#[test]
+fn test_inactive_pool_allows_withdraw_reserves_and_accrue_interest() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let amount: i128 = 500_000_000;
+
+    mint_tokens(&s, &s.contract_address, 1_000_000_000);
+    s.env.as_contract(&s.contract_address, || {
+        PoolStorage::set_reserves(&s.env, &pool_id, amount);
+        PoolStorage::set_total_deposits(&s.env, &pool_id, amount);
+        PoolStorage::set_total_borrows(&s.env, &pool_id, 0);
+    });
+
+    s.contract_client
+        .set_pool_active(&s.admin, &pool_id, &false);
+
+    s.contract_client.accrue_interest(&pool_id);
+
+    s.contract_client
+        .withdraw_reserves(&s.admin, &pool_id, &s.admin, &amount);
+    assert_eq!(s.contract_client.get_reserves(&pool_id), 0);
+}
+
+/// The pause rules keep applying on top of the inactive switch: an inactive
+/// pool that is also paused still blocks what the pause blocks.
+#[test]
+fn test_inactive_pool_still_blocked_by_pause() {
+    let s = setup();
+    let pool_id = create_default_pool(&s);
+    let user = Address::generate(&s.env);
+    let amount: i128 = 100_000_000;
+
+    mint_tokens(&s, &user, amount);
+    s.contract_client.deposit(&user, &pool_id, &amount);
+
+    s.contract_client
+        .set_pool_active(&s.admin, &pool_id, &false);
+    s.contract_client.pause_pool(&s.admin, &pool_id);
+
+    assert_eq!(
+        s.contract_client.try_withdraw(&user, &pool_id, &amount),
+        Err(Ok(ContractError::ContractPaused))
+    );
+
+    // Lifting the pause leaves the exit open again while the pool stays inactive.
+    s.contract_client.unpause_pool(&s.admin, &pool_id);
+    s.contract_client.withdraw(&user, &pool_id, &amount);
+    assert_eq!(s.contract_client.get_total_deposits(&pool_id), 0);
 }

@@ -72,16 +72,16 @@ pub enum ContractError {
     InsufficientPriceHistory = 43,
     /// Latest oracle price deviates too far from the recent price reference
     PriceDeviation = 44,
-    /// Property has no on-chain listing metadata
-    PropertyNotListed = 45,
-    /// Property listing is not verified
-    PropertyNotVerified = 46,
-    /// Property listing is inactive (delisted)
-    PropertyNotActive = 47,
-    /// Requested shares exceed the remaining listed share inventory
-    InsufficientSharesAvailable = 48,
     /// The pool is deactivated and does not accept new deposits or borrows
     PoolInactive = 45,
+    /// Property has no on-chain listing metadata
+    PropertyNotListed = 49,
+    /// Property listing is not verified
+    PropertyNotVerified = 50,
+    /// Property listing is inactive (delisted)
+    PropertyNotActive = 51,
+    /// Requested shares exceed the remaining listed share inventory
+    InsufficientSharesAvailable = 52,
 }
 
 pub struct AdminControl;

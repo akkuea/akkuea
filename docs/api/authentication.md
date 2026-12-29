@@ -247,4 +247,4 @@ All the following routes require a valid JWT in the `Authorization` header:
 
 | Variable     | Default                            | Description                                                     |
 | ------------ | ---------------------------------- | --------------------------------------------------------------- |
-| `JWT_SECRET` | _(none — required)_                | Secret key for signing and verifying session JWTs. Must be at least 32 characters; the API refuses to start if unset, shorter than 32 characters, or set to the old dev placeholder. |
+| `JWT_SECRET` | _(none; required)_                | Secret key for signing and verifying session JWTs. Must be at least 32 characters; the API refuses to start if unset, shorter than 32 characters, or set to the old dev placeholder. |

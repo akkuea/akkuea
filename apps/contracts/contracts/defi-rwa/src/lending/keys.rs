@@ -142,7 +142,7 @@ pub enum LendingKey {
     PoolCollateralAllowlist(String),
 
     /// Per-asset oracle guardrail configuration
-    /// Storage: Instance
+    /// Storage: Persistent
     OracleAssetConfig(Address),
 }
 

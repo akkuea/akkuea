@@ -3,7 +3,7 @@ use soroban_sdk::{panic_with_error, Address, Env, Vec};
 
 use crate::access::ContractError;
 
-use super::keys::{LendingKey, OracleAssetConfig};
+use super::keys::{lending_bump, LendingKey, OracleAssetConfig};
 
 /// Default maximum age for price data (1 hour in seconds).
 const DEFAULT_MAX_AGE: u64 = 3600;
@@ -198,23 +198,34 @@ impl PriceOracle {
         config: &OracleAssetConfig,
     ) -> Result<(), ContractError> {
         Self::validate_asset_config(config)?;
-        env.storage()
-            .instance()
-            .set(&LendingKey::OracleAssetConfig(asset.clone()), config);
+        let key = LendingKey::OracleAssetConfig(asset.clone());
+        env.storage().persistent().set(&key, config);
+        env.storage().persistent().extend_ttl(
+            &key,
+            lending_bump::PERSISTENT_BUMP,
+            lending_bump::PERSISTENT_BUMP,
+        );
         Ok(())
     }
 
     /// Read the per-asset oracle configuration, if set.
     pub fn get_asset_config(env: &Env, asset: &Address) -> Option<OracleAssetConfig> {
-        env.storage()
-            .instance()
-            .get(&LendingKey::OracleAssetConfig(asset.clone()))
+        let key = LendingKey::OracleAssetConfig(asset.clone());
+        let config = env.storage().persistent().get(&key);
+        if config.is_some() {
+            env.storage().persistent().extend_ttl(
+                &key,
+                lending_bump::PERSISTENT_BUMP,
+                lending_bump::PERSISTENT_BUMP,
+            );
+        }
+        config
     }
 
     /// Remove the per-asset oracle configuration for `asset`.
     pub fn clear_asset_config(env: &Env, asset: &Address) {
         env.storage()
-            .instance()
+            .persistent()
             .remove(&LendingKey::OracleAssetConfig(asset.clone()));
     }
 

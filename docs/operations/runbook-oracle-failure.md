@@ -17,8 +17,8 @@ An oracle incident manifests as a typed `ContractError` from the Soroban contrac
 | `InvalidPrice`         | 24   | Oracle returned a zero or negative raw price                   |
 | `StalePrice`           | 22   | Price timestamp exceeds the configured `max_age` threshold     |
 | `PriceBelowFloor`      | 25   | Normalized price is below the configured `min_price` floor     |
-| `PriceAboveCeiling`    | 32   | Normalized price is above the configured `max_price` ceiling   |
-| `InvalidOracleConfig`  | 33   | Per-asset oracle config is invalid                             |
+| `PriceAboveCeiling`    | 46   | Normalized price is above the configured `max_price` ceiling   |
+| `InvalidOracleConfig`  | 47   | Per-asset oracle config is invalid                             |
 | `PriceScalingOverflow` | 27   | Decimal normalization overflowed or underflowed                |
 
 Both the pool asset (what is borrowed) and the collateral asset are priced through this guarded path, so an incident on either feed has the same effect. `borrow()`, `liquidate()` and `get_health_factor()` return these errors as typed results.
@@ -57,8 +57,8 @@ Read the error (variant name or contract error code):
 - `InvalidPrice` / `#24` → go to **Scenario C** (bad price feed)
 - `StalePrice` / `#22` → go to **Scenario B** (staleness)
 - `PriceBelowFloor` / `#25` → go to **Scenario C** (price floor breach)
-- `PriceAboveCeiling` / `#32` → go to **Scenario C** (price ceiling breach)
-- `InvalidOracleConfig` / `#33` → correct the per-asset oracle config values
+- `PriceAboveCeiling` / `#46` → go to **Scenario C** (price ceiling breach)
+- `InvalidOracleConfig` / `#47` → correct the per-asset oracle config values
 - `PriceScalingOverflow` / `#27` → go to **Scenario C** (bad decimals / feed scale)
 - Any other error → oracle is not the root cause; check pool status and contract pause state
 

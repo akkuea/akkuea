@@ -3354,6 +3354,40 @@ fn test_oracle_asset_config_set_and_clear_emit_events() {
 }
 
 #[test]
+fn test_oracle_asset_config_stored_in_persistent_storage() {
+    use crate::lending::{lending_bump, LendingKey};
+
+    let t = setup_oracle_test();
+    let client = PropertyTokenContractClient::new(&t.env, &t.contract_id);
+    let config = OracleAssetConfig {
+        max_age: 120,
+        min_price: PRECISION / 10,
+        max_price: 10 * PRECISION,
+    };
+    let key = LendingKey::OracleAssetConfig(t.asset_address.clone());
+
+    client.set_oracle_asset_config(
+        &t.admin,
+        &t.asset_address,
+        &config.max_age,
+        &config.min_price,
+        &config.max_price,
+    );
+
+    t.env.as_contract(&t.contract_id, || {
+        assert!(t.env.storage().persistent().has(&key));
+        assert!(!t.env.storage().instance().has(&key));
+        assert!(t.env.storage().persistent().get_ttl(&key) >= lending_bump::PERSISTENT_BUMP);
+    });
+
+    client.clear_oracle_asset_config(&t.admin, &t.asset_address);
+
+    t.env.as_contract(&t.contract_id, || {
+        assert!(!t.env.storage().persistent().has(&key));
+    });
+}
+
+#[test]
 fn test_oracle_invalid_asset_configs_rejected() {
     let t = setup_oracle_test();
     let client = PropertyTokenContractClient::new(&t.env, &t.contract_id);

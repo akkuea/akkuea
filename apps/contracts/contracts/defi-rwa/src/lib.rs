@@ -376,12 +376,26 @@ impl PropertyTokenContract {
             panic!("Amount must be greater than zero");
         }
 
+        let property = storage::property::PropertyMetadata::load(&env, property_id)
+            .unwrap_or_else(|| panic_with_error!(&env, ContractError::PropertyNotListed));
+        if !storage::property::is_verified(&env, property_id) {
+            panic_with_error!(&env, ContractError::PropertyNotVerified);
+        }
+        if !property.is_active {
+            panic_with_error!(&env, ContractError::PropertyNotActive);
+        }
+        let available_shares = storage::property::get_available_shares(&env, property_id);
+        if amount > available_shares {
+            panic_with_error!(&env, ContractError::InsufficientSharesAvailable);
+        }
+
         require_approved_investor(&env, &recipient);
         let total = get_total_shares(&env, property_id);
         let new_total = total.checked_add(amount).expect("Total shares overflow");
         set_total_shares(&env, property_id, new_total);
         increase_balance(&env, property_id, &recipient, amount)
             .unwrap_or_else(|e| panic_with_error!(&env, e));
+        storage::property::decrease_available_shares(&env, property_id, amount);
 
         let prop_str = u64_to_string(&env, property_id);
         PropertyEvents::shares_minted(&env, prop_str, recipient, amount as i128, new_total as i128);

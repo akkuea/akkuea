@@ -74,10 +74,18 @@ pub enum ContractError {
     PriceDeviation = 44,
     /// The pool is deactivated and does not accept new deposits or borrows
     PoolInactive = 45,
+    /// Property has no on-chain listing metadata
+    PropertyNotListed = 49,
+    /// Property listing is not verified
+    PropertyNotVerified = 50,
+    /// Property listing is inactive (delisted)
+    PropertyNotActive = 51,
+    /// Requested shares exceed the remaining listed share inventory
+    InsufficientSharesAvailable = 52,
     /// Pool risk parameter is out of bounds
-    InvalidRiskParams = 46,
+    InvalidRiskParams = 53,
     /// Interest rate model parameter is out of bounds
-    InvalidInterestModel = 47,
+    InvalidInterestModel = 54,
 }
 
 pub struct AdminControl;

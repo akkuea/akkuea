@@ -332,6 +332,7 @@ fn budget_check_purchase_shares_with_registry() {
 fn budget_check_mint_shares() {
     let s = budget_setup();
     let recipient = Address::generate(&s.env);
+    crate::test::list_property_for_shares(&s.client, &s.admin, 1, 10_000, &s.token_address);
 
     s.env.cost_estimate().budget().reset_unlimited();
     let res = s
@@ -352,6 +353,7 @@ fn budget_check_transfer_shares() {
     let alice = Address::generate(&s.env);
     let bob = Address::generate(&s.env);
 
+    crate::test::list_property_for_shares(&s.client, &s.admin, 1, 10_000, &s.token_address);
     // Mint first so there is something to transfer
     s.client.mint_shares(&s.admin, &1_u64, &alice, &500_u64);
 

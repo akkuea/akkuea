@@ -78,6 +78,14 @@ pub enum ContractError {
     PriceAboveCeiling = 46,
     /// Oracle guardrail configuration values are invalid
     InvalidOracleConfig = 47,
+    /// Property has no on-chain listing metadata
+    PropertyNotListed = 49,
+    /// Property listing is not verified
+    PropertyNotVerified = 50,
+    /// Property listing is inactive (delisted)
+    PropertyNotActive = 51,
+    /// Requested shares exceed the remaining listed share inventory
+    InsufficientSharesAvailable = 52,
 }
 
 pub struct AdminControl;

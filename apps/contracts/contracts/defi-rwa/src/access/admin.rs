@@ -86,6 +86,10 @@ pub enum ContractError {
     PropertyNotActive = 51,
     /// Requested shares exceed the remaining listed share inventory
     InsufficientSharesAvailable = 52,
+    /// Pool risk parameter is out of bounds
+    InvalidRiskParams = 53,
+    /// Interest rate model parameter is out of bounds
+    InvalidInterestModel = 54,
 }
 
 pub struct AdminControl;

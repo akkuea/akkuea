@@ -8,6 +8,10 @@
 # Follow-up: dependency upgrade track.
 # 2026-10-29: added GHSA-qr28-fpjm-wq7f (decode-uri-component). Fixed only in ESM-only 0.5.1,
 # unreachable from query-string 7 under walletconnect 2.21. Follow-up: Privy 3 upgrade.
+# 2027-01-01: added GHSA-8hjf-fpv2-qp3w and GHSA-fqqw-8w82-9whr (html-minifier-terser). No
+# patched release exists. Build-time only: Storybook minifies our own HTML, never user input.
 
 GHSA-mrhx-c7xc-m3w5  # zod (high) - can exhaust memory while validating oversized constrained collections - patched only in 4.6.6; zod 3 is direct in api, shared, webapp and land and transitive via privy, scalar, reown and eslint-plugin-react-hooks; remove once the zod 4 migration (#1290) and those dependencies move off zod 3
 GHSA-qr28-fpjm-wq7f  # decode-uri-component (high) - quadratic DoS decoding percent-encoded runs - patched only in ESM-only 0.5.1; transitive via @privy-io/react-auth 2 -> @walletconnect/utils 2.21 -> query-string 7.1.3 (CJS require, override breaks it); remove with the Privy 3 upgrade
+GHSA-8hjf-fpv2-qp3w  # html-minifier-terser (high) - quadratic DoS on crafted input - transitive via webapp @storybook/nextjs -> html-webpack-plugin 5 -> html-minifier-terser 6.1.0; no patched release, and the fixed html-minifier is ESM only (CJS require, override breaks it); remove once html-webpack-plugin or Storybook moves to a patched minifier
+GHSA-fqqw-8w82-9whr  # html-minifier-terser (high) - template injection through escaped delimiters - transitive via webapp @storybook/nextjs -> html-webpack-plugin 5 -> html-minifier-terser 6.1.0; no patched release, and the fixed html-minifier is ESM only (CJS require, override breaks it); remove once html-webpack-plugin or Storybook moves to a patched minifier

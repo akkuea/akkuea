@@ -74,6 +74,10 @@ pub enum ContractError {
     PriceDeviation = 44,
     /// The pool is deactivated and does not accept new deposits or borrows
     PoolInactive = 45,
+    /// Normalized price is above the configured maximum ceiling
+    PriceAboveCeiling = 46,
+    /// Oracle guardrail configuration values are invalid
+    InvalidOracleConfig = 47,
     /// Property has no on-chain listing metadata
     PropertyNotListed = 49,
     /// Property listing is not verified
